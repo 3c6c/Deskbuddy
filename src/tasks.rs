@@ -180,6 +180,30 @@ pub fn open_tasks(conn: &Connection) -> rusqlite::Result<Vec<Task>> {
     query_tasks(conn, "WHERE status != 'done' ORDER BY title, id", None)
 }
 
+/// The focus target, if any.
+pub fn active(conn: &Connection) -> rusqlite::Result<Option<Task>> {
+    conn.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE status = 'active'"), [], task_row)
+        .optional()
+}
+
+/// Make `id` the focus target (at most one exists); None clears it.
+pub fn set_active(conn: &Connection, id: Option<i64>) -> rusqlite::Result<()> {
+    if let Some(id) = id {
+        let changed = conn.execute(
+            "UPDATE tasks SET status = 'active' WHERE id = ?1 AND status != 'done'",
+            params![id],
+        )?;
+        if changed == 0 {
+            return Ok(()); // no such open task: leave the current target alone
+        }
+    }
+    conn.execute(
+        "UPDATE tasks SET status = 'planned' WHERE status = 'active' AND id IS NOT ?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +315,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(titles(&done(&conn).unwrap()), vec!["b", "a"]);
+    }
+
+    #[test]
+    fn only_one_task_is_the_focus_target() {
+        let conn = db();
+        let a = add(&conn, "a").unwrap().id;
+        let b = add(&conn, "b").unwrap().id;
+        set_active(&conn, Some(a)).unwrap();
+        assert_eq!(active(&conn).unwrap().unwrap().id, a);
+        set_active(&conn, Some(b)).unwrap();
+        assert_eq!(active(&conn).unwrap().unwrap().id, b);
+        assert_eq!(open_tasks(&conn).unwrap()[0].status, "planned");
+        set_active(&conn, None).unwrap();
+        assert!(active(&conn).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_done_task_cannot_become_the_focus_target() {
+        let conn = db();
+        let a = add(&conn, "a").unwrap().id;
+        let b = add(&conn, "b").unwrap().id;
+        set_active(&conn, Some(a)).unwrap();
+        set_done(&conn, b, true).unwrap();
+        set_active(&conn, Some(b)).unwrap();
+        // the current target is left alone
+        assert_eq!(active(&conn).unwrap().unwrap().id, a);
     }
 
 }
