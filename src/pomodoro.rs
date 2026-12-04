@@ -116,6 +116,16 @@ impl Pomodoro {
         }
     }
 
+    /// Back to idle at round 1; a running focus counts as abandoned.
+    pub fn reset(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        if self.state != State::Idle && self.phase == Phase::Focus {
+            events.push(self.focus_ended(false));
+        }
+        self.go_idle(1);
+        events
+    }
+
     /// Advance the clock. One call may cross several phases; every event comes back in order.
     pub fn tick(&mut self, elapsed: Duration) -> Vec<Event> {
         let mut events = Vec::new();
@@ -352,6 +362,31 @@ mod tests {
         p.resume();
         p.resume();
         assert_eq!(p.state(), State::Running);
+    }
+
+    #[test]
+    fn resetting_a_focus_reports_it_abandoned_and_returns_to_round_one() {
+        let mut p = running();
+        p.tick(mins(25));
+        p.tick(mins(5));
+        p.start();
+        p.tick(mins(2));
+        assert_eq!(p.reset(), vec![Event::FocusEnded { completed: false, seconds: 120 }]);
+        assert_eq!(
+            (p.state(), p.phase(), p.round(), p.remaining()),
+            (State::Idle, Phase::Focus, 1, mins(25))
+        );
+    }
+
+    #[test]
+    fn resetting_a_break_or_an_idle_timer_is_silent() {
+        let mut p = Pomodoro::new(settings());
+        assert!(p.reset().is_empty());
+        p.start();
+        p.tick(mins(25));
+        assert_eq!(p.phase(), Phase::ShortBreak);
+        assert!(p.reset().is_empty());
+        assert_eq!((p.state(), p.round()), (State::Idle, 1));
     }
 
 }
