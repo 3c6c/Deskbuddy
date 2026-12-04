@@ -151,7 +151,8 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         status: r.get(3)?,
         // a date that no longer parses reads as "no due date" instead of failing the list
         due: due.and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()),
-        created_at: r.get(5)?,
+        // rows written by hand or old tools may lack it: one such row must not break every list
+        created_at: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
         completed_at: r.get(6)?,
         kind: r.get(7)?,
         remind_time: r.get::<_, Option<String>>(8)?.and_then(|s| NaiveTime::parse_from_str(&s, "%H:%M").ok()),
@@ -224,6 +225,16 @@ pub fn next_reminder(conn: &Connection, now: NaiveDateTime) -> rusqlite::Result<
         |r| r.get(0),
     )?;
     Ok(next.and_then(|s| NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M").ok()))
+}
+
+/// Move a reminder to `at` and arm it again; a done one is left alone.
+pub fn snooze(conn: &Connection, id: i64, at: NaiveDateTime) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE tasks SET due_date = ?1, remind_time = ?2, reminded = 0
+         WHERE id = ?3 AND kind = 'reminder' AND status != 'done'",
+        params![at.date().to_string(), at.format("%H:%M").to_string(), id],
+    )?;
+    Ok(())
 }
 
 pub fn mark_reminded(conn: &Connection, id: i64) -> rusqlite::Result<()> {
@@ -515,6 +526,32 @@ mod tests {
             params![done_at, due, t.id],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_row_without_created_at_still_lists_and_fires() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tasks (title, kind, due_date, remind_time) VALUES ('bare', 'reminder', '2026-12-05', '09:00')",
+            [],
+        )
+        .unwrap();
+        let now = day("2026-12-05").and_hms_opt(9, 0, 0).unwrap();
+        assert_eq!(due_reminders(&conn, now).unwrap().len(), 1);
+        assert_eq!(due_until(&conn, day("2026-12-05")).unwrap().len(), 1, "and it lists under Today");
+    }
+
+    #[test]
+    fn a_snoozed_reminder_fires_again_at_its_new_time() {
+        let conn = open_in_memory().unwrap();
+        let t = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), NaiveTime::from_hms_opt(9, 0, 0)).unwrap();
+        mark_reminded(&conn, t.id).unwrap();
+        let later = day("2026-12-05").and_hms_opt(9, 10, 0).unwrap();
+        snooze(&conn, t.id, later).unwrap();
+        assert!(due_reminders(&conn, later - Duration::minutes(1)).unwrap().is_empty());
+        let due = due_reminders(&conn, later).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].remind_at(), Some(later));
     }
 
     #[test]
