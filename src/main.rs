@@ -166,20 +166,24 @@ impl App {
         }
     }
 
-    /// Fire-and-forget with null stdio — a pipe could be held open forever — but reaped:
-    /// DeskBuddy lives for days, and an unreaped child lingers as a zombie.
     fn notify(head: &str, body: &str) {
-        match Command::new("notify-send")
-            .args(["-a", "DeskBuddy", head, body])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(mut child) => drop(std::thread::spawn(move || {
-                let _ = child.wait();
-            })),
-            Err(_) => eprintln!("desk-buddy: notify-send not found, skipped"),
+        if !spawn_reaped("notify-send", &["-a", "DeskBuddy", head, body]) {
+            eprintln!("desk-buddy: notify-send not found, skipped");
+        }
+    }
+
+    /// The phase-end sound, unless the `sound` setting is off. First player that starts wins.
+    fn chime(&self) {
+        if tasks::get_setting(&self.db, "sound").as_deref() == Some("off") {
+            return;
+        }
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        let played = std::path::Path::new(CHIME).exists()
+            && [("canberra-gtk-play", &["-f", CHIME][..]), ("pw-play", &[CHIME][..]), ("paplay", &[CHIME][..])]
+                .iter()
+                .any(|(player, args)| spawn_reaped(player, args));
+        if !played && !WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!("desk-buddy: no sound player or {CHIME}, chime skipped");
         }
     }
 
@@ -220,6 +224,29 @@ impl App {
     }
 }
 
+const CHIME: &str = "/usr/share/sounds/freedesktop/stereo/complete.oga";
+
+/// Fire-and-forget with null stdio — a pipe could be held open forever — but reaped:
+/// DeskBuddy lives for days, and an unreaped child lingers as a zombie. False if it
+/// could not start.
+fn spawn_reaped(program: &str, args: &[&str]) -> bool {
+    match Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Chime for events from `tick` only: there a phase ran out on its own. Skip, Reset and
+/// Quit end phases through other calls, and the user who pressed them needs no sound.
+fn chime_due(ticked: &[Event]) -> bool {
+    ticked.iter().any(|e| matches!(e, Event::FocusEnded { .. } | Event::BreakEnded(_)))
+}
+
 /// (title, body) for the notification that a focus phase ended into the break `next`.
 fn focus_ended_text(skipped: bool, next: Phase, break_minutes: u64, rounds: u32) -> (String, String) {
     let title = if skipped { "Focus skipped" } else { "Focus complete" }.to_string();
@@ -258,6 +285,9 @@ impl eframe::App for App {
         let now = Instant::now();
         let mut events = self.pomo.tick(now - self.last_tick);
         self.last_tick = now;
+        if chime_due(&events) {
+            self.chime();
+        }
         if self.shared.start_pause.swap(false, Ordering::Relaxed) {
             events.extend(match self.pomo.state() {
                 State::Idle => self.pomo.start(),
@@ -360,6 +390,16 @@ mod tests {
     #[test]
     fn a_finished_break_says_which_round_is_next() {
         assert_eq!(break_over_text(3, 4), "round 3 of 4 · press Start");
+    }
+
+    #[test]
+    fn only_a_phase_that_runs_out_chimes() {
+        let short = Duration::from_secs(10);
+        let mut pomo = Pomodoro::new(Settings { focus: short, short, long: short, rounds: 4 });
+        assert!(!chime_due(&pomo.start()), "a phase starting is silent");
+        assert!(!chime_due(&pomo.tick(Duration::from_secs(5))), "mid-phase is silent");
+        assert!(chime_due(&pomo.tick(Duration::from_secs(5))), "focus ran out");
+        assert!(chime_due(&pomo.tick(Duration::from_secs(10))), "break ran out");
     }
 
     #[test]
