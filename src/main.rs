@@ -302,6 +302,20 @@ impl eframe::App for App {
     }
 }
 
+/// Fixed size, so tiling window managers float it: xmonad, i3, dwm and sway float a
+/// window whose min and max size are equal; the dialog type covers i3, KDE, GNOME, Hyprland.
+fn viewport(show: bool) -> egui::ViewportBuilder {
+    let size = [960.0, 600.0];
+    egui::ViewportBuilder::default()
+        .with_inner_size(size)
+        .with_min_inner_size(size)
+        .with_max_inner_size(size)
+        .with_resizable(false)
+        .with_window_type(egui::X11WindowType::Dialog)
+        .with_title("DeskBuddy")
+        .with_visible(show)
+}
+
 fn main() -> Result<(), String> {
     let show = std::env::args().any(|a| a == "--show");
     let shared = Arc::new(Shared {
@@ -312,14 +326,7 @@ fn main() -> Result<(), String> {
         ctx: Mutex::new(None),
     });
     tray::start(shared.clone());
-    let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 660.0])
-            .with_min_inner_size([480.0, 320.0])
-            .with_title("DeskBuddy")
-            .with_visible(show),
-        ..Default::default()
-    };
+    let native = eframe::NativeOptions { viewport: viewport(show), centered: true, ..Default::default() };
     eframe::run_native(
         "desk-buddy",
         native,
@@ -353,6 +360,15 @@ mod tests {
     #[test]
     fn a_finished_break_says_which_round_is_next() {
         assert_eq!(break_over_text(3, 4), "round 3 of 4 · press Start");
+    }
+
+    #[test]
+    fn the_window_has_a_fixed_size_and_is_a_dialog() {
+        let v = viewport(false);
+        let size = Some(egui::vec2(960.0, 600.0));
+        assert_eq!((v.inner_size, v.min_inner_size, v.max_inner_size), (size, size, size));
+        assert_eq!(v.resizable, Some(false));
+        assert_eq!(v.window_type, Some(egui::X11WindowType::Dialog));
     }
 
     #[test]
