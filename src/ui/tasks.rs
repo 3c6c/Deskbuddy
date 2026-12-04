@@ -163,7 +163,7 @@ impl TasksTab {
                 date_button(ui, today, &mut self.add_due, &mut self.add_pick, !reminder);
                 if reminder {
                     ui.label("Time");
-                    time_input(ui, &mut self.add_time);
+                    time_input(ui, "add-time", &mut self.add_time);
                 }
                 ui.add(egui::TextEdit::singleline(&mut self.add_notes).hint_text("Notes (optional)").desired_width(ui.available_width()));
             });
@@ -312,7 +312,7 @@ impl TasksTab {
                         ui.end_row();
                         if d.reminder {
                             ui.label("Time");
-                            ui.horizontal(|ui| time_input(ui, &mut d.time));
+                            ui.horizontal(|ui| time_input(ui, "edit-time", &mut d.time));
                             ui.end_row();
                         }
                     });
@@ -479,12 +479,19 @@ fn date_button(ui: &mut egui::Ui, today: NaiveDate, due: &mut Option<NaiveDate>,
     }
 }
 
-/// Hour and minute steppers: drag or type; they can't hold an invalid time.
-fn time_input(ui: &mut egui::Ui, (hour, minute): &mut (u32, u32)) {
-    let two = |v: f64, _: std::ops::RangeInclusive<usize>| format!("{:02}", v as u32);
-    ui.add(egui::DragValue::new(hour).range(0..=23).speed(0.1).custom_formatter(two));
+/// Hour and minute dropdowns (minutes in fives): click and pick, never an invalid time.
+fn time_input(ui: &mut egui::Ui, id: &str, (hour, minute): &mut (u32, u32)) {
+    egui::ComboBox::from_id_salt((id, "hour")).width(48.0).selected_text(format!("{hour:02}")).show_ui(ui, |ui| {
+        for h in 0..24 {
+            ui.selectable_value(hour, h, format!("{h:02}"));
+        }
+    });
     ui.label(":");
-    ui.add(egui::DragValue::new(minute).range(0..=59).speed(0.2).custom_formatter(two));
+    egui::ComboBox::from_id_salt((id, "minute")).width(48.0).selected_text(format!("{minute:02}")).show_ui(ui, |ui| {
+        for m in (0..60).step_by(5) {
+            ui.selectable_value(minute, m, format!("{m:02}"));
+        }
+    });
 }
 
 /// A new reminder's default: an hour from now, rounded up to five minutes. The date moves

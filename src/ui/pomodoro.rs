@@ -149,26 +149,22 @@ fn controls(ui: &mut egui::Ui, pomo: &mut Pomodoro, events: &mut Vec<Event>) {
 
 fn settings(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection) {
     let s = pomo.settings();
-    // the drags are in seconds — sub-minute durations make short test cycles possible
-    let (mut focus, mut short, mut long) = (s.focus.as_secs() as i64, s.short.as_secs() as i64, s.long.as_secs() as i64);
-    let mut rounds = s.rounds as i64;
-    let clock = |v: f64, _: RangeInclusive<usize>| {
-        let v = v as i64;
-        if v % 60 == 0 { format!("{} min", v / 60) } else { format!("{}:{:02}", v / 60, v % 60) }
-    };
+    let (mut focus, mut short, mut long) = (s.focus.as_secs(), s.short.as_secs(), s.long.as_secs());
+    let mut rounds = s.rounds;
     let mut sound = tasks::get_setting(db, "sound").as_deref() != Some("off");
-    egui::Grid::new("pomo-settings").num_columns(2).show(ui, |ui| {
-        ui.label("Focus");
-        ui.add(egui::DragValue::new(&mut focus).range(10..=7200).speed(30).custom_formatter(clock));
-        ui.end_row();
-        ui.label("Short break");
-        ui.add(egui::DragValue::new(&mut short).range(10..=7200).speed(30).custom_formatter(clock));
-        ui.end_row();
-        ui.label("Long break");
-        ui.add(egui::DragValue::new(&mut long).range(10..=7200).speed(30).custom_formatter(clock));
-        ui.end_row();
+    egui::Grid::new("pomo-settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+        for (label, secs) in [("Focus", &mut focus), ("Short break", &mut short), ("Long break", &mut long)] {
+            ui.label(label);
+            let shown = if *secs % 60 == 0 { format!("{} min", *secs / 60) } else { format!("{}:{:02}", *secs / 60, *secs % 60) };
+            if let Some(up) = stepper(ui, &shown, *secs > 10, *secs < 7200) {
+                *secs = step(*secs, up);
+            }
+            ui.end_row();
+        }
         ui.label("Rounds");
-        ui.add(egui::DragValue::new(&mut rounds).range(1..=12));
+        if let Some(up) = stepper(ui, &rounds.to_string(), rounds > 1, rounds < 12) {
+            rounds = if up { rounds + 1 } else { rounds - 1 };
+        }
         ui.end_row();
         ui.label("Sound");
         if ui.checkbox(&mut sound, "Chime when a phase ends").changed() {
@@ -177,15 +173,44 @@ fn settings(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection) {
         ui.end_row();
     });
     let new = Settings {
-        focus: Duration::from_secs(u64::try_from(focus).unwrap_or(10).max(10)),
-        short: Duration::from_secs(u64::try_from(short).unwrap_or(10).max(10)),
-        long: Duration::from_secs(u64::try_from(long).unwrap_or(10).max(10)),
-        rounds: u32::try_from(rounds).unwrap_or(1).max(1),
+        focus: Duration::from_secs(focus),
+        short: Duration::from_secs(short),
+        long: Duration::from_secs(long),
+        rounds,
     };
     if new != s {
         pomo.set_settings(new);
         save_settings(db, new);
     }
+}
+
+/// `[−] value [+]`; Some(true) when + was clicked, Some(false) for −.
+fn stepper(ui: &mut egui::Ui, value: &str, down: bool, up: bool) -> Option<bool> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        let size = egui::vec2(28.0, 24.0);
+        if ui.add_enabled(down, egui::Button::new("−").min_size(size)).clicked() {
+            clicked = Some(false);
+        }
+        ui.add_sized([72.0, 24.0], egui::Label::new(value));
+        if ui.add_enabled(up, egui::Button::new("+").min_size(size)).clicked() {
+            clicked = Some(true);
+        }
+    });
+    clicked
+}
+
+/// One step of a duration, in seconds: whole minutes, 10 s below a minute (short test
+/// cycles), between 10 s and 2 h. An odd value lands on the nearest whole minute.
+pub fn step(secs: u64, up: bool) -> u64 {
+    let next = if up {
+        if secs < 60 { (secs + 10).min(60) } else { (secs / 60 + 1) * 60 }
+    } else if secs > 60 {
+        (secs - 1) / 60 * 60
+    } else {
+        secs.saturating_sub(10)
+    };
+    next.clamp(10, 7200)
 }
 
 fn save_settings(db: &Connection, s: Settings) {
@@ -283,6 +308,19 @@ mod tests {
         }
         let start = start.expect("a Start label is drawn");
         assert!(screen.contains_rect(start), "Start at {start:?} is outside {screen:?}");
+    }
+
+    #[test]
+    fn durations_step_by_minutes_and_by_ten_seconds_under_one() {
+        assert_eq!(step(1500, true), 1560);
+        assert_eq!(step(1500, false), 1440);
+        assert_eq!(step(60, false), 50, "under a minute: 10 s steps");
+        assert_eq!(step(50, true), 60);
+        assert_eq!(step(55, true), 60, "back onto the minute");
+        assert_eq!(step(90, false), 60, "an odd value lands on a whole minute");
+        assert_eq!(step(90, true), 120);
+        assert_eq!(step(10, false), 10, "floor");
+        assert_eq!(step(7200, true), 7200, "ceiling");
     }
 
     #[test]
