@@ -1,6 +1,7 @@
 //! The three tabs, plus the mapping from the engine's palette onto egui.
 
 pub mod pomodoro;
+pub mod tasks;
 pub mod theme;
 
 use eframe::egui;
