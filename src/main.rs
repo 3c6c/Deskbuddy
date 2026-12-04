@@ -4,5 +4,6 @@
 mod engine;
 mod pomodoro;
 mod tasks;
+mod ui;
 
 fn main() {}
