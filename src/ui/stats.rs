@@ -71,11 +71,6 @@ impl Range {
         ((self.last - self.start).num_days() / 7 + 1) as usize
     }
 
-    fn cell(&self, day: NaiveDate) -> (usize, usize) {
-        let n = (day - self.start).num_days() as usize;
-        (n / 7, n % 7)
-    }
-
     fn day(&self, col: usize, row: usize) -> Option<NaiveDate> {
         let day = self.start + Duration::days((col * 7 + row) as i64);
         (self.first..=self.last).contains(&day).then_some(day)
@@ -359,9 +354,8 @@ mod tests {
     #[test]
     fn cells_map_to_days_and_back() {
         let r = View::Last12.range(d("2026-12-05"));
-        assert_eq!(r.cell(d("2025-12-06")), (0, 5), "first day: column 0, Saturday row");
-        assert_eq!(r.cell(d("2026-12-05")), (52, 5));
-        assert_eq!(r.day(0, 5), Some(d("2025-12-06")));
+        assert_eq!(r.day(0, 5), Some(d("2025-12-06")), "first day: column 0, Saturday row");
+        assert_eq!(r.day(52, 5), Some(d("2026-12-05")));
         assert_eq!(r.day(0, 0), None, "before the range");
         assert_eq!(r.day(52, 6), None, "after today");
     }
