@@ -21,6 +21,8 @@ struct Shared {
     toggle: AtomicBool,
     start_pause: AtomicBool,
     quit: AtomicBool,
+    /// Where the tray icon was right-clicked, in screen pixels: open the menu there.
+    menu_at: Mutex<Option<(i16, i16)>>,
     /// `tray::IDLE`, `tray::FOCUS` or `tray::BREAK`
     phase: AtomicU8,
     ctx: Mutex<Option<egui::Context>>,
@@ -100,6 +102,8 @@ struct App {
     started: chrono::NaiveDateTime,
     reminder_check: Instant,
     next_reminder: Option<chrono::NaiveDateTime>,
+    /// The tray menu's top-left while it is open, and whether it has had focus yet.
+    menu: Option<(egui::Pos2, bool)>,
 }
 
 impl App {
@@ -139,6 +143,7 @@ impl App {
             // in the past, so the first frame checks at once: missed reminders fire on start
             reminder_check: Instant::now() - Duration::from_secs(2),
             next_reminder: None,
+            menu: None,
         })
     }
 
@@ -201,6 +206,63 @@ impl App {
             None => Duration::from_secs(60),
         };
         ctx.request_repaint_after(wait.min(Duration::from_secs(60)));
+    }
+
+    /// The tray's right-click menu: a small undecorated window of its own, so it shows
+    /// whether the main window is visible or not. Closes on a choice, on Esc, on a second
+    /// right-click, and when it loses focus (a click anywhere else).
+    fn tray_menu(&mut self, ctx: &egui::Context) {
+        if let Some(click) = self.shared.menu_at.lock().unwrap().take() {
+            self.menu = match self.menu {
+                Some(_) => None,
+                None => Some((menu_pos(click, ctx.pixels_per_point()), false)),
+            };
+        }
+        let Some((pos, had_focus)) = self.menu else { return };
+        let size = egui::vec2(MENU_WIDTH, 112.0);
+        let builder = egui::ViewportBuilder::default()
+            .with_title("DeskBuddy menu")
+            .with_position(pos)
+            .with_inner_size(size)
+            // min = max: tiling window managers float it, like the main window
+            .with_min_inner_size(size)
+            .with_max_inner_size(size)
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_window_type(egui::X11WindowType::PopupMenu);
+        let labels = menu_labels(self.visible, self.pomo.state());
+        let fill = ctx.style().visuals.window_fill;
+        let (mut choice, mut focused) = (None, None);
+        let mut escape = false;
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("tray-menu"), builder, |ctx, _| {
+            let frame = egui::Frame::none().fill(fill).inner_margin(6.0);
+            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    if i == 2 {
+                        ui.separator();
+                    }
+                    let item = egui::Button::new(*label).frame(false).min_size(egui::vec2(ui.available_width(), 26.0));
+                    if ui.add(item).clicked() {
+                        choice = Some(i);
+                    }
+                }
+            });
+            focused = ctx.input(|i| i.viewport().focused);
+            escape = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested());
+        });
+        let flag = match choice {
+            Some(0) => Some(&self.shared.toggle),
+            Some(1) => Some(&self.shared.start_pause),
+            Some(_) => Some(&self.shared.quit),
+            None => None,
+        };
+        if let Some(flag) = flag {
+            flag.store(true, Ordering::Relaxed);
+            ctx.request_repaint();
+        }
+        let lost_focus = had_focus && focused == Some(false);
+        self.menu = if flag.is_some() || escape || lost_focus { None } else { Some((pos, had_focus || focused == Some(true))) };
     }
 
     fn hide(&mut self, ctx: &egui::Context) {
@@ -329,6 +391,28 @@ fn frame_delay(ring_on_screen: bool, remaining: Duration) -> Duration {
     }
 }
 
+const MENU_WIDTH: f32 = 180.0;
+
+/// The tray menu's top-left in points: just below the click, its right edge at the click
+/// (tray icons sit at a bar's right end), never off the left edge.
+/// shortcut: assumes a bar at the top of the screen; a bottom bar would push the menu off
+/// screen — flip it above the click if that setup ever matters.
+fn menu_pos((x, y): (i16, i16), pixels_per_point: f32) -> egui::Pos2 {
+    let (x, y) = (f32::from(x) / pixels_per_point, f32::from(y) / pixels_per_point);
+    egui::pos2((x - MENU_WIDTH).max(0.0), y + 12.0)
+}
+
+/// The tray menu's items, worded for what clicking them will do now.
+fn menu_labels(visible: bool, state: State) -> [&'static str; 3] {
+    let window = if visible { "Hide window" } else { "Show window" };
+    let timer = match state {
+        State::Idle => "Start timer",
+        State::Running => "Pause timer",
+        State::Paused => "Resume timer",
+    };
+    [window, timer, "Quit DeskBuddy"]
+}
+
 /// A reminder due more than a minute before the app started fired while it wasn't running.
 fn reminder_head(at: Option<chrono::NaiveDateTime>, started: chrono::NaiveDateTime) -> &'static str {
     match at {
@@ -363,6 +447,7 @@ impl eframe::App for App {
         if self.shared.ctx.lock().unwrap().is_none() {
             *self.shared.ctx.lock().unwrap() = Some(ctx.clone());
         }
+        self.tray_menu(ctx);
         if self.shared.quit.load(Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -475,6 +560,7 @@ fn main() -> Result<(), String> {
         toggle: AtomicBool::new(false),
         start_pause: AtomicBool::new(false),
         quit: AtomicBool::new(false),
+        menu_at: Mutex::new(None),
         phase: AtomicU8::new(tray::IDLE),
         ctx: Mutex::new(None),
     });
@@ -515,6 +601,21 @@ mod tests {
     #[test]
     fn a_finished_break_says_which_round_is_next() {
         assert_eq!(break_over_text(3, 4), "round 3 of 4 · press Start");
+    }
+
+    #[test]
+    fn the_tray_menu_opens_under_the_click_right_aligned() {
+        // 1.5× scale: a click at x 3000 px is 2000 points; the 180-point menu ends there
+        assert_eq!(menu_pos((3000, 30), 1.5), egui::pos2(1820.0, 32.0));
+        // near the left edge it can't go negative
+        assert_eq!(menu_pos((90, 30), 1.5), egui::pos2(0.0, 32.0));
+    }
+
+    #[test]
+    fn the_tray_menu_names_what_each_item_will_do() {
+        assert_eq!(menu_labels(true, State::Idle), ["Hide window", "Start timer", "Quit DeskBuddy"]);
+        assert_eq!(menu_labels(false, State::Running), ["Show window", "Pause timer", "Quit DeskBuddy"]);
+        assert_eq!(menu_labels(false, State::Paused)[1], "Resume timer");
     }
 
     #[test]

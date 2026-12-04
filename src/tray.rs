@@ -116,9 +116,9 @@ fn serve(shared: Arc<Shared>) {
         loop {
             match conn.poll_for_event() {
                 Ok(Some(x11rb::protocol::Event::ButtonPress(ev))) if ev.event == wid => {
-                    // 1 is the left button, 3 the right; the wheel and middle are ignored
+                    // 1 is the left button, 3 the right (the menu); wheel and middle are ignored
                     if ev.detail == 3 {
-                        shared.start_pause.store(true, Ordering::Relaxed);
+                        *shared.menu_at.lock().unwrap() = Some((ev.root_x, ev.root_y));
                     } else if ev.detail == 1 {
                         shared.toggle.store(true, Ordering::Relaxed);
                     }
@@ -145,6 +145,8 @@ fn serve(shared: Arc<Shared>) {
                     if want != shown {
                         shown = want;
                         conn.change_window_attributes(wid, &ChangeWindowAttributesAux::new().background_pixel(want)).unwrap();
+                        // a new background only shows on the next exposure: repaint it now
+                        conn.clear_area(false, wid, 0, 0, 0, 0).ok();
                         conn.flush().ok();
                     }
                     std::thread::sleep(Duration::from_millis(100));
