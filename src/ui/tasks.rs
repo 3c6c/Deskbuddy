@@ -40,6 +40,8 @@ pub struct TasksTab {
     pub view: View,
     add: String,
     draft: Option<Draft>,
+    /// The last add/save/delete failure, shown until the next attempt.
+    err: Option<String>,
 }
 
 impl TasksTab {
@@ -57,6 +59,9 @@ impl TasksTab {
         db_error: Option<&str>,
     ) {
         if let Some(error) = db_error {
+            ui.colored_label(colors.1, error);
+        }
+        if let Some(error) = &self.err {
             ui.colored_label(colors.1, error);
         }
         ui.horizontal(|ui| {
@@ -93,10 +98,11 @@ impl TasksTab {
             );
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if (enter || ui.button("Add").clicked()) && !self.add.trim().is_empty() {
+                self.err = None;
                 match tasks::add(db, &self.add) {
                     Ok(_) => self.add.clear(),
                     Err(e) => {
-                        ui.colored_label(egui::Color32::RED, format!("cannot add: {e}"));
+                        self.err = Some(format!("cannot add: {e}"));
                     }
                 };
                 field.request_focus();
@@ -114,11 +120,14 @@ impl TasksTab {
             for t in rows {
                 ui.horizontal(|ui| {
                     let is_active = t.status == "active";
-                    let focus = ui
-                        .add(egui::Button::new(if is_active { "● Focusing" } else { "Focus" }).selected(is_active))
-                        .on_hover_text("Make this the pomodoro's focus task");
-                    if focus.clicked() && !is_active {
-                        let _ = tasks::set_active(db, Some(t.id));
+                    if t.status != "done" {
+                        // the spec gives done rows only Reopen and Edit
+                        let focus = ui
+                            .add(egui::Button::new(if is_active { "● Focusing" } else { "Focus" }).selected(is_active))
+                            .on_hover_text("Make this the pomodoro's focus task");
+                        if focus.clicked() && !is_active {
+                            let _ = tasks::set_active(db, Some(t.id));
+                        }
                     }
                     ui.label(egui::RichText::new(&t.title).strong());
                     if let Some(due) = t.due {
@@ -187,10 +196,11 @@ impl TasksTab {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!d.title.trim().is_empty(), egui::Button::new("Save")).clicked() {
+                        self.err = None;
                         match tasks::update(db, d.id, &d.title, &d.notes, d.due) {
                             Ok(()) => close = true,
                             Err(e) => {
-                                ui.colored_label(egui::Color32::RED, format!("cannot save: {e}"));
+                                self.err = Some(format!("cannot save: {e}"));
                             }
                         };
                     }
@@ -201,7 +211,10 @@ impl TasksTab {
                     if d.confirm_delete {
                         ui.label("Delete this task? Its sessions stay in the history.");
                         if ui.button("Yes, delete").clicked() {
-                            let _ = tasks::delete(db, d.id);
+                            self.err = None;
+                            if let Err(e) = tasks::delete(db, d.id) {
+                                self.err = Some(format!("cannot delete: {e}"));
+                            }
                             close = true;
                         }
                         if ui.button("No").clicked() {
@@ -268,8 +281,12 @@ impl TasksTab {
                     }
                 });
             });
-        let hovered = window.map(|w| w.response.hovered()).unwrap_or(false);
-        if !hovered && ctx.input(|i| i.pointer.any_pressed()) {
+        // dismiss only on a press OUTSIDE the calendar: `hovered()` is unreliable when
+        // another window drawn later overlaps us (it takes the hover)
+        let (any_pressed, pos) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos()));
+        let wrect = window.as_ref().map(|w| w.response.rect).unwrap_or(egui::Rect::NOTHING);
+        let inside = pos.map(|p| wrect.contains(p)).unwrap_or(false);
+        if any_pressed && !inside {
             d.calendar = None;
         }
     }
