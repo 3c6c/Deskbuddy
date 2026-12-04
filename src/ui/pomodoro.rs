@@ -36,102 +36,110 @@ fn circle(center: egui::Pos2, radius: f32, range: RangeInclusive<f32>) -> Vec<eg
 }
 
 pub fn show(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection, palette: &Option<Palette>, events: &mut Vec<Event>) {
-    ui.centered_and_justified(|ui| ring(ui, pomo, palette));
-    let (accent, muted) = match palette {
-        Some(p) => (p.accent, p.muted),
-        None => (ACCENT, egui::Color32::from_gray(120)),
-    };
-    ui.vertical_centered(|ui| {
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            // focus phases ended this cycle; during a break the round's focus just ended
-            let ended = if pomo.phase() == Phase::Focus { pomo.round() - 1 } else { pomo.round() };
-            for i in 1..=pomo.rounds() {
-                let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-                if i <= ended {
-                    ui.painter().circle_filled(rect.center(), 5.0, accent);
-                } else {
-                    ui.painter().circle_stroke(rect.center(), 5.0, egui::Stroke::new(1.5_f32, muted));
-                }
-            }
-            ui.label(format!("round {} of {}", pomo.round(), pomo.rounds()));
-        });
-        match tasks::active(db).ok().flatten() {
-            Some(task) => ui.label(format!("focusing on: {}", task.title)),
-            None => ui.colored_label(muted, "no task selected"),
-        };
-        ui.add_space(12.0);
-        ui.horizontal(|ui| match pomo.state() {
-            State::Idle => {
-                if ui.button("Start").clicked() {
-                    events.extend(pomo.start());
-                }
-            }
-            State::Running => {
-                if ui.button("Pause").clicked() {
-                    pomo.pause();
-                }
-                skip_and_reset(ui, pomo, events);
-            }
-            State::Paused => {
-                if ui.button("Resume").clicked() {
-                    pomo.resume();
-                }
-                skip_and_reset(ui, pomo, events);
-            }
-        });
-    });
-    ui.separator();
-    ui.horizontal(|ui| {
-        ui.label("Focusing on:");
-        let open = tasks::open_tasks(db).unwrap_or_default();
-        let active = tasks::active(db).ok().flatten();
-        let selected = active.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "(none)".into());
-        egui::ComboBox::from_id_salt("focus-task")
-            .selected_text(selected)
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(active.is_none(), "(none)").clicked() {
-                    let _ = tasks::set_active(db, None);
-                }
-                for task in &open {
-                    let selected = active.as_ref().map(|t| t.id) == Some(task.id);
-                    if ui.selectable_label(selected, &task.title).clicked() {
-                        let _ = tasks::set_active(db, Some(task.id));
+    // the controls live in a bottom panel: content drawn after a centered Ui lays out
+    // below the panel's edge (off screen), so the ring centers itself in what remains
+    egui::TopBottomPanel::bottom("pomodoro-controls")
+        .resizable(false)
+        .show_inside(ui, |ui| {
+            let (accent, muted) = match palette {
+                Some(p) => (p.accent, p.muted),
+                None => (ACCENT, egui::Color32::from_gray(120)),
+            };
+            ui.vertical_centered(|ui| {
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    // focus phases ended this cycle; during a break the round's focus just ended
+                    let ended = if pomo.phase() == Phase::Focus { pomo.round() - 1 } else { pomo.round() };
+                    for i in 1..=pomo.rounds() {
+                        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+                        if i <= ended {
+                            ui.painter().circle_filled(rect.center(), 5.0, accent);
+                        } else {
+                            ui.painter().circle_stroke(rect.center(), 5.0, egui::Stroke::new(1.5_f32, muted));
+                        }
                     }
+                    ui.label(format!("round {} of {}", pomo.round(), pomo.rounds()));
+                });
+                match tasks::active(db).ok().flatten() {
+                    Some(task) => ui.label(format!("focusing on: {}", task.title)),
+                    None => ui.colored_label(muted, "no task selected"),
+                };
+                ui.add_space(12.0);
+                ui.horizontal(|ui| match pomo.state() {
+                    State::Idle => {
+                        if ui.button("Start").clicked() {
+                            events.extend(pomo.start());
+                        }
+                    }
+                    State::Running => {
+                        if ui.button("Pause").clicked() {
+                            pomo.pause();
+                        }
+                        skip_and_reset(ui, pomo, events);
+                    }
+                    State::Paused => {
+                        if ui.button("Resume").clicked() {
+                            pomo.resume();
+                        }
+                        skip_and_reset(ui, pomo, events);
+                    }
+                });
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Focusing on:");
+                let open = tasks::open_tasks(db).unwrap_or_default();
+                let active = tasks::active(db).ok().flatten();
+                let selected = active.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "(none)".into());
+                egui::ComboBox::from_id_salt("focus-task")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(active.is_none(), "(none)").clicked() {
+                            let _ = tasks::set_active(db, None);
+                        }
+                        for task in &open {
+                            let selected = active.as_ref().map(|t| t.id) == Some(task.id);
+                            if ui.selectable_label(selected, &task.title).clicked() {
+                                let _ = tasks::set_active(db, Some(task.id));
+                            }
+                        }
+                    });
+            });
+            ui.separator();
+            egui::CollapsingHeader::new("Settings").show(ui, |ui| {
+                let s = pomo.settings();
+                let (mut focus, mut short, mut long) = (mins(s.focus), mins(s.short), mins(s.long));
+                let mut rounds = s.rounds as i64;
+                egui::Grid::new("pomo-settings").num_columns(2).show(ui, |ui| {
+                    ui.label("Focus");
+                    ui.add(egui::DragValue::new(&mut focus).range(1..=120).suffix(" min"));
+                    ui.end_row();
+                    ui.label("Short break");
+                    ui.add(egui::DragValue::new(&mut short).range(1..=120).suffix(" min"));
+                    ui.end_row();
+                    ui.label("Long break");
+                    ui.add(egui::DragValue::new(&mut long).range(1..=120).suffix(" min"));
+                    ui.end_row();
+                    ui.label("Rounds");
+                    ui.add(egui::DragValue::new(&mut rounds).range(1..=12));
+                    ui.end_row();
+                });
+                let new = Settings {
+                    focus: Duration::from_secs(u64::try_from(focus).unwrap_or(1).max(1) * 60),
+                    short: Duration::from_secs(u64::try_from(short).unwrap_or(1).max(1) * 60),
+                    long: Duration::from_secs(u64::try_from(long).unwrap_or(1).max(1) * 60),
+                    rounds: u32::try_from(rounds).unwrap_or(1).max(1),
+                };
+                if new != s {
+                    pomo.set_settings(new);
+                    save_settings(db, new);
                 }
             });
-    });
-    ui.separator();
-    egui::CollapsingHeader::new("Settings").show(ui, |ui| {
-        let s = pomo.settings();
-        let (mut focus, mut short, mut long) = (mins(s.focus), mins(s.short), mins(s.long));
-        let mut rounds = s.rounds as i64;
-        egui::Grid::new("pomo-settings").num_columns(2).show(ui, |ui| {
-            ui.label("Focus");
-            ui.add(egui::DragValue::new(&mut focus).range(1..=120).suffix(" min"));
-            ui.end_row();
-            ui.label("Short break");
-            ui.add(egui::DragValue::new(&mut short).range(1..=120).suffix(" min"));
-            ui.end_row();
-            ui.label("Long break");
-            ui.add(egui::DragValue::new(&mut long).range(1..=120).suffix(" min"));
-            ui.end_row();
-            ui.label("Rounds");
-            ui.add(egui::DragValue::new(&mut rounds).range(1..=12));
-            ui.end_row();
         });
-        let new = Settings {
-            focus: Duration::from_secs(u64::try_from(focus).unwrap_or(1).max(1) * 60),
-            short: Duration::from_secs(u64::try_from(short).unwrap_or(1).max(1) * 60),
-            long: Duration::from_secs(u64::try_from(long).unwrap_or(1).max(1) * 60),
-            rounds: u32::try_from(rounds).unwrap_or(1).max(1),
-        };
-        if new != s {
-            pomo.set_settings(new);
-            save_settings(db, new);
-        }
-    });
-}
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            ui.centered_and_justified(|ui| ring(ui, pomo, palette));
+        });
+    }
 
 fn mins(d: Duration) -> i64 {
     (d.as_secs() / 60) as i64
