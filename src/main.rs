@@ -281,6 +281,20 @@ fn spawn_reaped(program: &str, args: &[&str]) -> bool {
     }
 }
 
+/// Until the next frame of a running timer. A ring on screen redraws at ~30 fps — at one
+/// frame a second it moved in visible jumps. Otherwise wake when the shown second changes:
+/// the clock shows whole seconds left, so that is when `remaining` drops past one.
+fn frame_delay(ring_on_screen: bool, remaining: Duration) -> Duration {
+    if ring_on_screen {
+        return Duration::from_millis(33);
+    }
+    match remaining.subsec_millis() {
+        0 => Duration::from_secs(1),
+        // a few ms late, so the tick lands past the boundary rather than just before it
+        ms => Duration::from_millis(u64::from(ms) + 5),
+    }
+}
+
 /// Chime for events from `tick` only: there a phase ran out on its own. Skip, Reset and
 /// Quit end phases through other calls, and the user who pressed them needs no sound.
 fn chime_due(ticked: &[Event]) -> bool {
@@ -383,10 +397,11 @@ impl eframe::App for App {
         });
         self.handle(events);
 
-        // ask for the next frame in a second's time while a phase runs, hidden or not:
-        // that is what keeps the clock going when the window is not on screen
+        // keep frames coming while a phase runs, hidden or not: that is what keeps the
+        // clock going when the window is not on screen
         if self.pomo.state() == State::Running {
-            ctx.request_repaint_after(Duration::from_secs(1));
+            let ring_on_screen = self.visible && self.tab == Tab::Pomodoro;
+            ctx.request_repaint_after(frame_delay(ring_on_screen, self.pomo.remaining()));
         }
     }
 
@@ -457,6 +472,15 @@ mod tests {
     #[test]
     fn a_finished_break_says_which_round_is_next() {
         assert_eq!(break_over_text(3, 4), "round 3 of 4 · press Start");
+    }
+
+    #[test]
+    fn the_ring_on_screen_redraws_smoothly_else_on_each_new_second() {
+        let ms = Duration::from_millis;
+        assert_eq!(frame_delay(true, ms(12_400)), ms(33), "visible ring: ~30 fps");
+        // the clock shows whole seconds: 12.4 s left reads 12 until 0.4 s from now
+        assert_eq!(frame_delay(false, ms(12_400)), ms(405));
+        assert_eq!(frame_delay(false, ms(12_000)), ms(1_000));
     }
 
     #[test]
