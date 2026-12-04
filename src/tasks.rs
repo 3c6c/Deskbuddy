@@ -204,6 +204,41 @@ pub fn set_active(conn: &Connection, id: Option<i64>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Log a focus phase. `task_id` is dropped when the task no longer exists, so history
+/// survives a deleted task instead of failing the insert.
+pub fn add_session(
+    conn: &Connection,
+    task_id: Option<i64>,
+    started_at: &str,
+    ended_at: &str,
+    seconds: i64,
+    completed: bool,
+) -> rusqlite::Result<()> {
+    let mut task_id = task_id;
+    if let Some(id) = task_id {
+        if !task_exists(conn, id)? {
+            task_id = None;
+        }
+    }
+    conn.execute(
+        "INSERT INTO sessions (task_id, started_at, ended_at, seconds, completed) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![task_id, started_at, ended_at, seconds, completed],
+    )?;
+    Ok(())
+}
+
+fn task_exists(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM tasks WHERE id = ?1", params![id], |r| r.get(0))?;
+    Ok(n > 0)
+}
+
+/// Deleting keeps the task's sessions; their task_id becomes NULL (ON DELETE SET NULL).
+pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,6 +376,25 @@ mod tests {
         set_active(&conn, Some(b)).unwrap();
         // the current target is left alone
         assert_eq!(active(&conn).unwrap().unwrap().id, a);
+    }
+
+    #[test]
+    fn deleting_a_task_keeps_its_history() {
+        let conn = db();
+        let id = add(&conn, "a").unwrap().id;
+        add_session(&conn, Some(id), "2026-12-04T10:00:00", "2026-12-04T10:25:00", 1500, true).unwrap();
+        delete(&conn, id).unwrap();
+        assert!(open_tasks(&conn).unwrap().is_empty());
+        let task_id: Option<i64> = conn.query_row("SELECT task_id FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(task_id, None);
+    }
+
+    #[test]
+    fn a_session_for_a_missing_task_is_stored_without_one() {
+        let conn = db();
+        add_session(&conn, Some(999), "2026-12-04T10:00:00", "2026-12-04T10:25:00", 1500, true).unwrap();
+        let task_id: Option<i64> = conn.query_row("SELECT task_id FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(task_id, None);
     }
 
 }
