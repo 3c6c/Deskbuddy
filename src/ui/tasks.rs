@@ -91,6 +91,17 @@ impl TasksTab {
         self.dialog(ctx, db, today);
     }
 
+    /// Esc: close the calendar, else the edit dialog (as Cancel). False when neither was
+    /// open, so Esc can hide the window instead.
+    pub fn escape(&mut self) -> bool {
+        match self.draft.as_mut() {
+            Some(d) if d.calendar.is_some() => d.calendar = None,
+            Some(_) => self.draft = None,
+            None => return false,
+        }
+        true
+    }
+
     fn add_row(&mut self, ui: &mut egui::Ui, db: &Connection) {
         ui.horizontal(|ui| {
             // a finite field width: an infinite one pushes the kind toggle and the Add
@@ -379,6 +390,28 @@ pub fn time_range(start: &str, end: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_closes_the_calendar_then_the_dialog_then_nothing() {
+        let mut tab = TasksTab::new();
+        let task = Task {
+            id: 1,
+            title: "t".into(),
+            notes: String::new(),
+            status: "planned".into(),
+            kind: "pomodoro".into(),
+            due: None,
+            created_at: String::new(),
+            completed_at: None,
+        };
+        tab.open(&task);
+        tab.draft.as_mut().unwrap().calendar = Some((2026, 12));
+        assert!(tab.escape());
+        assert!(tab.draft.as_ref().is_some_and(|d| d.calendar.is_none()), "calendar closed, dialog still open");
+        assert!(tab.escape());
+        assert!(tab.draft.is_none(), "dialog closed");
+        assert!(!tab.escape(), "nothing left to close");
+    }
 
     #[test]
     fn a_month_grid_counts_from_sunday() {

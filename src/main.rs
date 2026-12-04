@@ -147,6 +147,11 @@ impl App {
         self.tray_phase();
     }
 
+    fn hide(&mut self, ctx: &egui::Context) {
+        self.visible = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
     fn tray_phase(&self) {
         let phase = match (self.pomo.state(), self.pomo.phase()) {
             (State::Idle, _) => tray::IDLE,
@@ -274,11 +279,20 @@ impl eframe::App for App {
             self.visible = !self.visible;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.visible));
         }
-        // window X button hides instead of quitting (the rail's Quit actually quits)
+        // window X button hides instead of quitting (the sidebar's Quit actually quits)
         if !self.shared.quit.load(Ordering::Relaxed) && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.visible = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hide(ctx);
+        }
+        // Space acts like the tray's right-click, except while typing. Consumed, so a
+        // focused button (Start, after a click) doesn't take it too and undo the toggle.
+        let typing = ctx.wants_keyboard_input();
+        if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            self.shared.start_pause.store(true, Ordering::Relaxed);
+        }
+        // Esc closes the innermost open popup, else hides
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) && !self.tasks_tab.escape() {
+            self.hide(ctx);
         }
 
         // the clock: whatever passed since the last frame
