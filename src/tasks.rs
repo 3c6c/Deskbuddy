@@ -112,6 +112,31 @@ pub fn add(conn: &Connection, title: &str) -> rusqlite::Result<Task> {
     )?)
 }
 
+pub fn update(
+    conn: &Connection,
+    id: i64,
+    title: &str,
+    notes: &str,
+    due: Option<NaiveDate>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE tasks SET title = ?1, notes = ?2, due_date = ?3 WHERE id = ?4",
+        params![title.trim(), notes, due.map(|d| d.to_string()), id],
+    )?;
+    Ok(())
+}
+
+/// Completing stamps `completed_at`; reopening clears it.
+pub fn set_done(conn: &Connection, id: i64, done: bool) -> rusqlite::Result<()> {
+    let sql = if done {
+        "UPDATE tasks SET status = 'done', completed_at = ?1 WHERE id = ?2"
+    } else {
+        "UPDATE tasks SET status = 'planned', completed_at = NULL WHERE id = ?2"
+    };
+    conn.execute(sql, params![now(), id])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +148,11 @@ mod tests {
 
     fn date(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    /// Read one task back by id.
+    fn get(conn: &Connection, id: i64) -> Task {
+        conn.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"), params![id], task_row).unwrap()
     }
 
     #[test]
@@ -146,6 +176,27 @@ mod tests {
         assert_eq!((t.id, t.title.as_str(), t.status.as_str()), (1, "Write the plan", "planned"));
         assert!(t.due.is_none() && t.completed_at.is_none());
         assert_eq!(t.created_at.len(), 19);
+    }
+
+    #[test]
+    fn update_changes_title_notes_and_due_date() {
+        let conn = db();
+        let id = add(&conn, "a").unwrap().id;
+        update(&conn, id, " A ", "notes", Some(date("2026-12-24"))).unwrap();
+        let t = get(&conn, id);
+        assert_eq!((t.title.as_str(), t.notes.as_str(), t.due), ("A", "notes", Some(date("2026-12-24"))));
+        update(&conn, id, "A", "", None).unwrap();
+        assert_eq!(get(&conn, id).due, None);
+    }
+
+    #[test]
+    fn reopening_returns_a_task_to_planned() {
+        let conn = db();
+        let id = add(&conn, "a").unwrap().id;
+        set_done(&conn, id, true).unwrap();
+        set_done(&conn, id, false).unwrap();
+        let t = get(&conn, id);
+        assert_eq!((t.status.as_str(), t.completed_at), ("planned", None));
     }
 
 }
