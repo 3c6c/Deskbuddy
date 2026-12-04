@@ -225,10 +225,10 @@ impl ThemeTab {
         std::thread::spawn(move || {
             let image = match image::open(&path) {
                 // a failed decode becomes a dark placeholder, so the file stays clickable
-                Ok(img) => egui::ColorImage::from_rgb(
-                    [img.width() as usize, img.height() as usize],
-                    &img.thumbnail(440, 248).to_rgb8().into_raw(),
-                ),
+                Ok(img) => {
+                    let t = img.thumbnail(440, 248).to_rgb8();
+                    egui::ColorImage::from_rgb([t.width() as usize, t.height() as usize], &t.into_raw())
+                }
                 Err(_) => egui::ColorImage::from_rgb([8, 8], &[40u8; 8 * 8 * 3]),
             };
             queue.lock().unwrap().push((path, image));
