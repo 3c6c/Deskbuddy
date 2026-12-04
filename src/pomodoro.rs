@@ -108,6 +108,14 @@ impl Pomodoro {
         }
     }
 
+    /// End the current phase now: a focus counts as abandoned, a break as over.
+    pub fn skip(&mut self) -> Vec<Event> {
+        match self.state {
+            State::Idle => Vec::new(),
+            State::Running | State::Paused => self.end_phase(false),
+        }
+    }
+
     /// Advance the clock. One call may cross several phases; every event comes back in order.
     pub fn tick(&mut self, elapsed: Duration) -> Vec<Event> {
         let mut events = Vec::new();
@@ -291,6 +299,59 @@ mod tests {
         p.pause();
         assert!(p.start().is_empty());
         assert_eq!((p.state(), p.round()), (State::Paused, 1));
+    }
+
+    #[test]
+    fn skipping_a_focus_reports_it_abandoned_and_starts_the_break() {
+        let mut p = running();
+        p.tick(mins(3) + Duration::from_secs(30));
+        assert_eq!(
+            p.skip(),
+            vec![
+                Event::FocusEnded { completed: false, seconds: 210 },
+                Event::PhaseStarted(Phase::ShortBreak)
+            ]
+        );
+        assert_eq!(p.state(), State::Running);
+    }
+
+    #[test]
+    fn skipping_a_break_goes_idle_and_advances_the_round() {
+        let mut p = running();
+        p.tick(mins(25));
+        assert_eq!(p.skip(), vec![Event::BreakEnded(Phase::ShortBreak)]);
+        assert_eq!((p.state(), p.round()), (State::Idle, 2));
+    }
+
+    #[test]
+    fn skip_works_while_paused() {
+        let mut p = running();
+        p.tick(mins(1));
+        p.pause();
+        assert_eq!(
+            p.skip(),
+            vec![
+                Event::FocusEnded { completed: false, seconds: 60 },
+                Event::PhaseStarted(Phase::ShortBreak)
+            ]
+        );
+        assert_eq!((p.state(), p.phase()), (State::Running, Phase::ShortBreak));
+    }
+
+    #[test]
+    fn inputs_outside_their_states_change_nothing() {
+        let mut p = Pomodoro::new(settings());
+        p.pause();
+        p.resume();
+        assert!(p.skip().is_empty());
+        assert_eq!((p.state(), p.round()), (State::Idle, 1));
+        p.start();
+        p.pause();
+        assert!(p.start().is_empty());
+        assert_eq!(p.state(), State::Paused);
+        p.resume();
+        p.resume();
+        assert_eq!(p.state(), State::Running);
     }
 
 }
