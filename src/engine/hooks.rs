@@ -2,6 +2,7 @@
 //! warning, never aborts.
 
 use std::path::Path;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 fn run(cmd: &[&str]) -> Option<String> {
@@ -33,6 +34,8 @@ fn polybar() -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        // own process group: else ^C or closing DeskBuddy's terminal kills the bars with it
+        .process_group(0)
         .spawn()
     {
         // DeskBuddy outlives the script: reap it, or it lingers as a zombie
