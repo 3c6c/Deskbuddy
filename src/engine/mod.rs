@@ -4,3 +4,4 @@
 pub mod color;
 pub mod extract;
 pub mod state;
+pub mod edit;
