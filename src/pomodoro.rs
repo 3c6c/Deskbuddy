@@ -171,11 +171,12 @@ impl Pomodoro {
     }
 
     /// The current phase is over, by countdown (`completed`) or by skip. Starts whatever follows.
+    /// The long break is earned by a multi-round cycle: with a single round, every break is short.
     fn end_phase(&mut self, completed: bool) -> Vec<Event> {
         match self.phase {
             Phase::Focus => {
                 let mut events = vec![self.focus_ended(completed)];
-                let next = if self.round >= self.settings.rounds {
+                let next = if self.settings.rounds > 1 && self.round >= self.settings.rounds {
                     Phase::LongBreak
                 } else {
                     Phase::ShortBreak
@@ -430,10 +431,20 @@ mod tests {
 
     #[test]
     fn shrinking_the_rounds_makes_the_current_round_the_last() {
+        // round 2 of a 2-round cycle is the last: its break is the long one
+        let mut p = running();
+        p.tick(mins(25));
+        p.tick(mins(5));
+        p.start();
+        p.tick(mins(10));
+        p.set_settings(Settings { rounds: 2, ..settings() });
+        let events = p.tick(mins(15));
+        assert_eq!(events[1], Event::PhaseStarted(Phase::LongBreak));
+        // a one-round cycle never earns the long break: every break is short
         let mut p = running();
         p.set_settings(Settings { rounds: 1, ..settings() });
         let events = p.tick(mins(25));
-        assert_eq!(events[1], Event::PhaseStarted(Phase::LongBreak));
+        assert_eq!(events[1], Event::PhaseStarted(Phase::ShortBreak));
     }
 
     #[test]
