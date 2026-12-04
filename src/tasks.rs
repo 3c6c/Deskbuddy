@@ -293,6 +293,45 @@ pub fn history(conn: &Connection, since: NaiveDate) -> rusqlite::Result<Vec<Day>
     Ok(group_by_day(sessions))
 }
 
+/// The Pomodoro tab's stats line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Focus minutes today, stopped-early sessions included.
+    pub minutes: i64,
+    /// Completed focus sessions today.
+    pub sessions: i64,
+    /// Consecutive days with a completed session, back from today — or from yesterday
+    /// while today has none yet.
+    pub streak: i64,
+}
+
+pub fn stats(conn: &Connection, today: NaiveDate) -> rusqlite::Result<Stats> {
+    let (seconds, sessions): (i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(seconds), 0), COALESCE(SUM(completed), 0) FROM sessions
+         WHERE substr(started_at, 1, 10) = ?1",
+        params![today.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let days = conn
+        .prepare(
+            "SELECT DISTINCT substr(started_at, 1, 10) FROM sessions
+             WHERE completed = 1 AND substr(started_at, 1, 10) <= ?1 ORDER BY 1 DESC",
+        )?
+        .query_map(params![today.to_string()], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut expect = if sessions > 0 { Some(today) } else { today.pred_opt() };
+    let mut streak = 0;
+    for day in days.iter().filter_map(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()) {
+        if Some(day) == expect {
+            streak += 1;
+            expect = day.pred_opt();
+        } else if Some(day) < expect {
+            break;
+        }
+    }
+    Ok(Stats { minutes: seconds / 60, sessions, streak })
+}
+
 /// Split a newest-first session list into days. A session whose start doesn't parse as
 /// `YYYY-MM-DD` is dropped rather than failing the view.
 fn group_by_day(sessions: Vec<Session>) -> Vec<Day> {
@@ -572,6 +611,45 @@ mod tests {
         let id = add(&conn, "a", "pomodoro").unwrap().id;
         conn.execute("UPDATE tasks SET due_date = 'soon' WHERE id = ?1", params![id]).unwrap();
         assert_eq!(upcoming(&conn, date("2026-12-10")).unwrap()[0].due, None);
+    }
+
+    fn session(conn: &Connection, started: &str, seconds: i64, completed: bool) {
+        add_session(conn, None, started, started, seconds, completed).unwrap();
+    }
+
+    #[test]
+    fn stats_of_an_empty_database_are_zero() {
+        assert_eq!(stats(&db(), date("2026-12-05")).unwrap(), Stats { minutes: 0, sessions: 0, streak: 0 });
+    }
+
+    #[test]
+    fn today_counts_every_minute_but_only_completed_sessions() {
+        let conn = db();
+        session(&conn, "2026-12-05T09:00:00", 1500, true);
+        session(&conn, "2026-12-05T10:00:00", 600, false);
+        session(&conn, "2026-12-04T10:00:00", 1500, true);
+        let s = stats(&conn, date("2026-12-05")).unwrap();
+        assert_eq!((s.minutes, s.sessions), (35, 1));
+    }
+
+    #[test]
+    fn the_streak_runs_back_over_consecutive_days_and_a_gap_ends_it() {
+        let conn = db();
+        for day in ["2026-12-05", "2026-12-04", "2026-12-03", "2026-12-01"] {
+            session(&conn, &format!("{day}T09:00:00"), 1500, true);
+        }
+        // stopped early does not keep a streak alive
+        session(&conn, "2026-12-02T09:00:00", 600, false);
+        assert_eq!(stats(&conn, date("2026-12-05")).unwrap().streak, 3);
+    }
+
+    #[test]
+    fn with_nothing_yet_today_the_streak_counts_from_yesterday() {
+        let conn = db();
+        session(&conn, "2026-12-04T09:00:00", 1500, true);
+        session(&conn, "2026-12-03T09:00:00", 1500, true);
+        assert_eq!(stats(&conn, date("2026-12-05")).unwrap().streak, 2);
+        assert_eq!(stats(&conn, date("2026-12-06")).unwrap().streak, 0);
     }
 
 }
