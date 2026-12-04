@@ -20,6 +20,31 @@ pub struct Task {
     pub completed_at: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub started_at: String,
+    pub ended_at: String,
+    pub seconds: i64,
+    pub completed: bool,
+    /// Title of the focus-target task; None when there was none, or it was deleted.
+    pub task_title: Option<String>,
+}
+
+/// One day of the history view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Day {
+    pub date: NaiveDate,
+    /// Newest first.
+    pub sessions: Vec<Session>,
+}
+
+impl Day {
+    /// Focus time of the day, partial sessions included.
+    pub fn seconds(&self) -> i64 {
+        self.sessions.iter().map(|s| s.seconds).sum()
+    }
+}
+
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS tasks(
     id INTEGER PRIMARY KEY,
@@ -233,6 +258,45 @@ fn task_exists(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     Ok(n > 0)
 }
 
+/// Sessions that started on or after `since`, grouped by day, newest day first.
+pub fn history(conn: &Connection, since: NaiveDate) -> rusqlite::Result<Vec<Day>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.started_at, s.ended_at, s.seconds, s.completed, t.title
+         FROM sessions s LEFT JOIN tasks t ON t.id = s.task_id
+         WHERE s.started_at >= ?1 ORDER BY s.started_at DESC, s.id DESC",
+    )?;
+    let sessions = stmt
+        .query_map(params![since.to_string()], |r| {
+            Ok(Session {
+                started_at: r.get(0)?,
+                ended_at: r.get(1)?,
+                seconds: r.get(2)?,
+                completed: r.get::<_, i64>(3)? == 1,
+                task_title: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(group_by_day(sessions))
+}
+
+/// Split a newest-first session list into days. A session whose start doesn't parse as
+/// `YYYY-MM-DD` is dropped rather than failing the view.
+fn group_by_day(sessions: Vec<Session>) -> Vec<Day> {
+    let mut days: Vec<Day> = Vec::new();
+    for s in sessions {
+        let day = s
+            .started_at
+            .get(..10)
+            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+        let Some(date) = day else { continue };
+        match days.last_mut() {
+            Some(last) if last.date == date => last.sessions.push(s),
+            _ => days.push(Day { date, sessions: vec![s] }),
+        }
+    }
+    days
+}
+
 /// Deleting keeps the task's sessions; their task_id becomes NULL (ON DELETE SET NULL).
 pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
@@ -395,6 +459,37 @@ mod tests {
         add_session(&conn, Some(999), "2026-12-04T10:00:00", "2026-12-04T10:25:00", 1500, true).unwrap();
         let task_id: Option<i64> = conn.query_row("SELECT task_id FROM sessions", [], |r| r.get(0)).unwrap();
         assert_eq!(task_id, None);
+    }
+
+    #[test]
+    fn history_groups_by_day_newest_first_and_sums_the_time() {
+        let conn = db();
+        let id = add(&conn, "a").unwrap().id;
+        add_session(&conn, Some(id), "2026-12-04T14:05:00", "2026-12-04T14:30:00", 1500, true).unwrap();
+        add_session(&conn, None, "2026-12-04T10:00:00", "2026-12-04T10:12:00", 720, false).unwrap();
+        add_session(&conn, Some(id), "2026-12-03T09:00:00", "2026-12-03T09:25:00", 1500, true).unwrap();
+        // before `since`: not part of the view
+        add_session(&conn, Some(id), "2026-11-20T09:00:00", "2026-11-20T09:25:00", 1500, true).unwrap();
+        let days = history(&conn, date("2026-12-01")).unwrap();
+        assert_eq!(
+            days.iter().map(|d| d.date).collect::<Vec<_>>(),
+            vec![date("2026-12-04"), date("2026-12-03")]
+        );
+        assert_eq!(days.iter().map(Day::seconds).collect::<Vec<_>>(), vec![2220, 1500]);
+        assert_eq!(
+            (days[0].sessions[0].task_title.as_deref(), days[0].sessions[1].task_title.as_deref()),
+            (Some("a"), None)
+        );
+    }
+
+    #[test]
+    fn a_deleted_task_s_sessions_still_show_and_lose_their_title() {
+        let conn = db();
+        let id = add(&conn, "a").unwrap().id;
+        add_session(&conn, Some(id), "2026-12-04T10:00:00", "2026-12-04T10:25:00", 1500, true).unwrap();
+        delete(&conn, id).unwrap();
+        let s = history(&conn, date("2026-12-01")).unwrap().remove(0).sessions.remove(0);
+        assert_eq!((s.task_title.as_deref(), s.seconds), (None, 1500));
     }
 
 }
