@@ -7,10 +7,14 @@ mod tasks;
 mod tray;
 mod ui;
 
-use std::sync::atomic::{AtomicBool, AtomicU8};
-use std::sync::Mutex;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
+use pomodoro::{Event, Phase, Pomodoro, Settings, State};
+use ui::Palette;
 
 /// Shared between the UI thread and the tray thread.
 struct Shared {
@@ -30,4 +34,332 @@ impl Shared {
     }
 }
 
-fn main() {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Theme,
+    Pomodoro,
+    Tasks,
+}
+
+impl Tab {
+    fn name(self) -> &'static str {
+        match self {
+            Tab::Theme => "theme",
+            Tab::Pomodoro => "pomodoro",
+            Tab::Tasks => "tasks",
+        }
+    }
+
+    /// Anything unknown opens on the first tab.
+    fn from_name(name: &str) -> Self {
+        match name {
+            "pomodoro" => Tab::Pomodoro,
+            "tasks" => Tab::Tasks,
+            _ => Tab::Theme,
+        }
+    }
+}
+
+struct App {
+    shared: Arc<Shared>,
+    visible: bool,
+    tab: Tab,
+    db: rusqlite::Connection,
+    /// Shown in a red banner on the Tasks tab.
+    db_error: Option<String>,
+    pomo: Pomodoro,
+    /// The focus-target task and the start time of the focus phase in progress.
+    focus: Option<(Option<i64>, String)>,
+    /// Whether the focus phase that just ended completed; the next notification says so.
+    focus_completed: bool,
+    palette: Option<Palette>,
+    last_tick: Instant,
+    theme: ui::theme::ThemeTab,
+    tasks_tab: ui::tasks::TasksTab,
+}
+
+impl App {
+    fn new(shared: Arc<Shared>, visible: bool) -> Result<App, String> {
+        let (db, db_error) = match tasks::open(&tasks::db_path()) {
+            Ok(db) => (db, None),
+            Err(e) => {
+                let db = tasks::open_in_memory().map_err(|fallback| format!("{e}; and no in-memory fallback: {fallback}"))?;
+                (db, Some(format!("database unavailable: {e}")))
+            }
+        };
+        let secs = |key: &str, default: i64| Duration::from_secs(tasks::get_int(&db, key, default).max(1) as u64);
+        let settings = Settings {
+            focus: secs("pomo_focus_sec", 1500),
+            short: secs("pomo_short_sec", 300),
+            long: secs("pomo_long_sec", 900),
+            rounds: tasks::get_int(&db, "pomo_rounds", 4).max(1) as u32,
+        };
+        let tab = Tab::from_name(&tasks::get_setting(&db, "ui_tab").unwrap_or_default());
+        let theme = ui::theme::ThemeTab::new(&db);
+        Ok(App {
+            shared,
+            visible,
+            tab,
+            db,
+            db_error,
+            pomo: Pomodoro::new(settings),
+            focus: None,
+            focus_completed: true,
+            palette: engine::current_colors().as_ref().and_then(Palette::from_colors),
+            last_tick: Instant::now(),
+            theme,
+            tasks_tab: ui::tasks::TasksTab::new(),
+        })
+    }
+
+    /// Turn the machine's events into side effects: session rows, notifications, tray colour.
+    fn handle(&mut self, events: Vec<Event>) {
+        for event in events {
+            match event {
+                Event::PhaseStarted(Phase::Focus) => {
+                    self.focus = Some((self.active_task().map(|t| t.id), tasks::now()));
+                }
+                Event::FocusEnded { completed, seconds } => {
+                    self.focus_completed = completed;
+                    if let Some((task, started)) = self.focus.take() {
+                        if pomodoro::loggable(completed, seconds) {
+                            self.log_session(task, &started, i64::from(seconds), completed);
+                        }
+                    }
+                }
+                // a break starting: the focus that just ended is what this announces
+                Event::PhaseStarted(next) => {
+                    let (head, body) = focus_ended_text(
+                        !self.focus_completed,
+                        next,
+                        self.pomo.total().as_secs() / 60,
+                        self.pomo.rounds(),
+                    );
+                    let body = match self.active_task() {
+                        Some(t) => format!("{body} · {}", t.title),
+                        None => body,
+                    };
+                    Self::notify(&head, &body);
+                }
+                Event::BreakEnded(_) => Self::notify("Break over", &break_over_text(self.pomo.round(), self.pomo.rounds())),
+            }
+        }
+        self.tray_phase();
+    }
+
+    fn tray_phase(&self) {
+        let phase = match (self.pomo.state(), self.pomo.phase()) {
+            (State::Idle, _) => tray::IDLE,
+            (_, Phase::Focus) => tray::FOCUS,
+            _ => tray::BREAK,
+        };
+        self.shared.phase.store(phase, Ordering::Relaxed);
+    }
+
+    fn active_task(&self) -> Option<tasks::Task> {
+        tasks::active(&self.db).ok().flatten()
+    }
+
+    fn log_session(&mut self, task: Option<i64>, started: &str, seconds: i64, completed: bool) {
+        if let Err(e) = tasks::add_session(&self.db, task, started, &tasks::now(), seconds, completed) {
+            self.db_error = Some(format!("session not saved: {e}"));
+        }
+    }
+
+    /// Fire-and-forget with null stdio — a pipe could be held open forever — but reaped:
+    /// DeskBuddy lives for days, and an unreaped child lingers as a zombie.
+    fn notify(head: &str, body: &str) {
+        match Command::new("notify-send")
+            .args(["-a", "DeskBuddy", head, body])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => drop(std::thread::spawn(move || {
+                let _ = child.wait();
+            })),
+            Err(_) => eprintln!("desk-buddy: notify-send not found, skipped"),
+        }
+    }
+
+    /// (warning, error) text colours: the palette's yellow and red, which the engine
+    /// has already contrast-checked against the background.
+    fn status_colors(&self) -> (egui::Color32, egui::Color32) {
+        let p = match &self.palette {
+            Some(p) => p,
+            None => return (egui::Color32::from_rgb(0xc9, 0x8a, 0x00), egui::Color32::from_rgb(0xd0, 0x40, 0x40)),
+        };
+        (p.yellow, p.red)
+    }
+
+    /// The left icon rail: one glyph per tab, Quit at the foot.
+    fn rail(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.vertical_centered(|ui| {
+            for (tab, glyph, name) in [(Tab::Theme, "🎨", "Theme"), (Tab::Pomodoro, "⏰", "Pomodoro"), (Tab::Tasks, "✅", "Tasks")] {
+                if ui.add_sized([40.0, 40.0], egui::Button::new(glyph).selected(self.tab == tab))
+                    .on_hover_text(name)
+                    .clicked()
+                    && self.tab != tab
+                {
+                    self.tab = tab;
+                    let _ = tasks::set_setting(&self.db, "ui_tab", tab.name());
+                }
+            }
+        });
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            if ui.add_sized([40.0, 40.0], egui::Button::new("Quit"))
+                .on_hover_text("Quit DeskBuddy")
+                .clicked()
+            {
+                self.shared.quit.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+}
+
+/// (title, body) for the notification that a focus phase ended into the break `next`.
+fn focus_ended_text(skipped: bool, next: Phase, break_minutes: u64, rounds: u32) -> (String, String) {
+    let title = if skipped { "Focus skipped" } else { "Focus complete" }.to_string();
+    let body = match next {
+        Phase::LongBreak => format!("{rounds} rounds done · long break · {break_minutes} min"),
+        _ => format!("short break · {break_minutes} min"),
+    };
+    (title, body)
+}
+
+fn break_over_text(round: u32, rounds: u32) -> String {
+    format!("round {round} of {rounds} · press Start")
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // first frame: publish the context so the tray thread can wake us
+        if self.shared.ctx.lock().unwrap().is_none() {
+            *self.shared.ctx.lock().unwrap() = Some(ctx.clone());
+        }
+        if self.shared.quit.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.shared.toggle.swap(false, Ordering::Relaxed) {
+            self.visible = !self.visible;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.visible));
+        }
+        // window X button hides instead of quitting (the rail's Quit actually quits)
+        if !self.shared.quit.load(Ordering::Relaxed) && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.visible = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // the clock: whatever passed since the last frame
+        let now = Instant::now();
+        let mut events = self.pomo.tick(now - self.last_tick);
+        self.last_tick = now;
+        if self.shared.start_pause.swap(false, Ordering::Relaxed) {
+            events.extend(match self.pomo.state() {
+                State::Idle => self.pomo.start(),
+                State::Running => {
+                    self.pomo.pause();
+                    Vec::new()
+                }
+                State::Paused => {
+                    self.pomo.resume();
+                    Vec::new()
+                }
+            });
+        }
+
+        let colors = self.status_colors();
+        egui::SidePanel::left("rail").resizable(false).exact_width(56.0).show(ctx, |ui| self.rail(ui));
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            Tab::Theme => {
+                if let Some(c) = self.theme.show(ui, &self.db, colors) {
+                    self.palette = Palette::from_colors(&c);
+                    if let Some(p) = self.palette {
+                        ui::apply_palette(ctx, &p);
+                    }
+                }
+            }
+            Tab::Pomodoro => ui::pomodoro::show(ui, &mut self.pomo, &self.db, &self.palette, &mut events),
+            Tab::Tasks => self.tasks_tab.show(ctx, ui, &self.db, tasks::today(), colors, self.db_error.as_deref()),
+        });
+        self.handle(events);
+
+        // ask for the next frame in a second's time while a phase runs, hidden or not:
+        // that is what keeps the clock going when the window is not on screen
+        if self.pomo.state() == State::Running {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // a focus phase cut short by quitting is logged like any other abandoned one
+        let events = self.pomo.reset();
+        self.handle(events);
+    }
+}
+
+fn main() -> Result<(), String> {
+    let show = std::env::args().any(|a| a == "--show");
+    let shared = Arc::new(Shared {
+        toggle: AtomicBool::new(false),
+        start_pause: AtomicBool::new(false),
+        quit: AtomicBool::new(false),
+        phase: AtomicU8::new(tray::IDLE),
+        ctx: Mutex::new(None),
+    });
+    tray::start(shared.clone());
+    let native = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([980.0, 660.0])
+            .with_min_inner_size([480.0, 320.0])
+            .with_title("DeskBuddy")
+            .with_visible(show),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "desk-buddy",
+        native,
+        Box::new(move |cc| {
+            let app = App::new(shared.clone(), show).map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e))?;
+            if let Some(p) = app.palette {
+                ui::apply_palette(&cc.egui_ctx, &p);
+            }
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_focus_announces_the_break_that_follows() {
+        assert_eq!(
+            focus_ended_text(false, Phase::ShortBreak, 5, 4),
+            ("Focus complete".to_string(), "short break · 5 min".to_string())
+        );
+        assert_eq!(
+            focus_ended_text(true, Phase::LongBreak, 15, 4),
+            ("Focus skipped".to_string(), "4 rounds done · long break · 15 min".to_string())
+        );
+    }
+
+    #[test]
+    fn a_finished_break_says_which_round_is_next() {
+        assert_eq!(break_over_text(3, 4), "round 3 of 4 · press Start");
+    }
+
+    #[test]
+    fn tab_names_survive_a_round_trip() {
+        for tab in [Tab::Theme, Tab::Pomodoro, Tab::Tasks] {
+            assert_eq!(Tab::from_name(tab.name()), tab);
+        }
+        assert_eq!(Tab::from_name("nonsense"), Tab::Theme);
+    }
+}
