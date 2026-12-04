@@ -1,7 +1,7 @@
-//! Tasks tab: Today / Upcoming / Done / History, the edit dialog with its month
-//! calendar, and per-day focus totals.
+//! Tasks tab: the add composer (title, kind, date, reminder time, notes), Today /
+//! Upcoming / Done / History, the edit dialog, the month calendar, per-day focus totals.
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use eframe::egui;
 use rusqlite::Connection;
 
@@ -22,6 +22,15 @@ impl Default for View {
     }
 }
 
+/// A date button's calendar popover.
+#[derive(Clone, Copy, Default)]
+struct Pick {
+    /// The month shown; None while closed.
+    month: Option<(i32, u32)>,
+    /// Where it opens: under the date button.
+    pos: egui::Pos2,
+}
+
 /// The edit dialog's draft: edits reach the database only on Save.
 #[derive(Clone)]
 struct Draft {
@@ -29,10 +38,10 @@ struct Draft {
     title: String,
     notes: String,
     due: Option<NaiveDate>,
-    /// The month the calendar popover shows; None while it is closed.
-    calendar: Option<(i32, u32)>,
-    /// Where to open the calendar, taken from the Due button.
-    due_pos: egui::Pos2,
+    reminder: bool,
+    /// (hour, minute); used for reminders only.
+    time: (u32, u32),
+    pick: Pick,
     confirm_delete: bool,
 }
 
@@ -42,6 +51,13 @@ pub struct TasksTab {
     add: String,
     /// The kind the add row creates: `pomodoro` (focusable) or `reminder`.
     add_kind: String,
+    add_notes: String,
+    add_due: Option<NaiveDate>,
+    /// (hour, minute) of a new reminder.
+    add_time: (u32, u32),
+    add_pick: Pick,
+    /// Where the last added task went, e.g. "Added to Upcoming · Dec 9".
+    added: Option<String>,
     draft: Option<Draft>,
     /// The last add/save/delete failure, shown until the next attempt.
     err: Option<String>,
@@ -76,15 +92,18 @@ impl TasksTab {
             self.view = views[i];
         }
         ui.add_space(4.0);
-        // drawn first so it sits above everything, however it was opened last frame
-        self.calendar(ctx, today);
+        // drawn first so they sit above everything, however they were opened last frame
+        calendar(ctx, "add-calendar", today, &mut self.add_pick, &mut self.add_due);
+        if let Some(d) = self.draft.as_mut() {
+            calendar(ctx, "calendar", today, &mut d.pick, &mut d.due);
+        }
         let view = self.view;
         if view == View::History {
             self.history(ui, db, today, colors);
             return;
         }
         if view != View::Done {
-            self.add_row(ui, db);
+            self.add_row(ui, db, today);
         }
         match rows(db, view, today) {
             Ok(list) => self.list(ui, db, &list, today, colors),
@@ -95,19 +114,25 @@ impl TasksTab {
         self.dialog(ctx, db, today);
     }
 
-    /// Esc: close the calendar, else the edit dialog (as Cancel). False when neither was
+    /// Esc: close a calendar, else the edit dialog (as Cancel). False when nothing was
     /// open, so Esc can hide the window instead.
     pub fn escape(&mut self) -> bool {
+        if self.add_pick.month.take().is_some() {
+            return true;
+        }
         match self.draft.as_mut() {
-            Some(d) if d.calendar.is_some() => d.calendar = None,
+            Some(d) if d.pick.month.is_some() => d.pick.month = None,
             Some(_) => self.draft = None,
             None => return false,
         }
         true
     }
 
-    fn add_row(&mut self, ui: &mut egui::Ui, db: &Connection) {
+    /// The composer: everything a task needs, set before it is added.
+    fn add_row(&mut self, ui: &mut egui::Ui, db: &Connection, today: NaiveDate) {
+        let reminder = self.add_kind == "reminder";
         card(ui, |ui| {
+            let mut submit = false;
             ui.horizontal(|ui| {
                 // a finite field width: an infinite one pushes the kind switch and the Add
                 // button past the panel's edge, where they are invisible and unclickable
@@ -116,27 +141,68 @@ impl TasksTab {
                         .desired_width(ui.available_width() - 290.0)
                         .hint_text("Add a task…"),
                 );
-                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                // reminder tasks are one-shot to-dos: they never become the timer's focus
-                let kind = if self.add_kind == "reminder" { "reminder" } else { "pomodoro" };
-                let picked = ui.scope(|ui| segmented(ui, &["Timer", "Reminder"], usize::from(kind == "reminder")));
-                picked.response.on_hover_text("Reminders can't be the timer's focus task");
+                submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                // reminder tasks are one-shot alerts: they never become the timer's focus
+                let picked = ui.scope(|ui| segmented(ui, &["Timer", "Reminder"], usize::from(reminder)));
+                picked.response.on_hover_text("A reminder alerts you at its date and time; it can't be the timer's focus task");
                 if let Some(i) = picked.inner {
                     self.add_kind = (if i == 1 { "reminder" } else { "pomodoro" }).into();
+                    if i == 1 {
+                        let (date, time) = default_reminder(chrono::Local::now().naive_local());
+                        self.add_due = Some(date);
+                        self.add_time = time;
+                    }
                 }
-                if (enter || primary(ui, "Add").clicked()) && !self.add.trim().is_empty() {
-                    self.err = None;
-                    match tasks::add(db, &self.add, kind) {
-                        Ok(_) => self.add.clear(),
-                        Err(e) => {
-                            self.err = Some(format!("cannot add: {e}"));
-                        }
-                    };
+                submit |= primary(ui, "Add").clicked();
+                if submit {
                     field.request_focus();
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("Date");
+                date_button(ui, today, &mut self.add_due, &mut self.add_pick, !reminder);
+                if reminder {
+                    ui.label("Time");
+                    time_input(ui, &mut self.add_time);
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.add_notes).hint_text("Notes (optional)").desired_width(ui.available_width()));
+            });
+            if let Some(added) = &self.added {
+                ui.label(egui::RichText::new(added).small().weak());
+            }
+            if submit && !self.add.trim().is_empty() {
+                self.submit(db, today);
+            }
         });
         ui.add_space(4.0);
+    }
+
+    fn submit(&mut self, db: &Connection, today: NaiveDate) {
+        self.err = None;
+        let reminder = self.add_kind == "reminder";
+        if reminder && self.add_due.is_none() {
+            self.err = Some("Pick a date for the reminder".into());
+            return;
+        }
+        let time = NaiveTime::from_hms_opt(self.add_time.0, self.add_time.1, 0).filter(|_| reminder);
+        match tasks::add_with(db, &self.add, &self.add_kind, &self.add_notes, self.add_due, time) {
+            Ok(t) => {
+                self.view = landing(t.due, today);
+                let place = if self.view == View::Today { "Today" } else { "Upcoming" };
+                let when = t.due.map(|d| format!(" · {}", chip_text(d, t.remind_time, false, today))).unwrap_or_default();
+                self.added = Some(format!("Added to {place}{when}"));
+                self.add.clear();
+                self.add_notes.clear();
+                if reminder {
+                    let (date, time) = default_reminder(chrono::Local::now().naive_local());
+                    self.add_due = Some(date);
+                    self.add_time = time;
+                } else {
+                    self.add_due = None;
+                }
+            }
+            Err(e) => self.err = Some(format!("cannot add: {e}")),
+        }
     }
 
     fn list(&mut self, ui: &mut egui::Ui, db: &Connection, rows: &[Task], today: NaiveDate, colors: (egui::Color32, egui::Color32)) {
@@ -182,7 +248,7 @@ impl TasksTab {
                 }
                 if let Some(due) = t.due {
                     let overdue = !done && due < today;
-                    let chip = egui::RichText::new(due_text(due, today)).small().color(if overdue { red } else { v.weak_text_color() });
+                    let chip = egui::RichText::new(chip_text(due, t.remind_time, t.reminded, today)).small().color(if overdue { red } else { v.weak_text_color() });
                     egui::Frame::none().fill(v.extreme_bg_color).rounding(10.0).inner_margin(egui::Margin::symmetric(8.0, 2.0)).show(ui, |ui| ui.label(chip));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -213,8 +279,9 @@ impl TasksTab {
             title: t.title.clone(),
             notes: t.notes.clone(),
             due: t.due,
-            calendar: None,
-            due_pos: egui::Pos2::ZERO,
+            reminder: t.kind == "reminder",
+            time: t.remind_time.map(|x| (x.hour(), x.minute())).unwrap_or((9, 0)),
+            pick: Pick::default(),
             confirm_delete: false,
         });
     }
@@ -240,25 +307,23 @@ impl TasksTab {
                         ui.label("Notes");
                         ui.add(egui::TextEdit::multiline(&mut d.notes).desired_rows(3).desired_width(320.0));
                         ui.end_row();
-                        ui.label("Due");
-                        ui.horizontal(|ui| {
-                            let shown = d.due.map(|x| x.to_string()).unwrap_or_else(|| "none".into());
-                            let button = ui.button(shown);
-                            if button.clicked() {
-                                d.calendar = Some(d.due.map(|x| (x.year(), x.month())).unwrap_or((today.year(), today.month())));
-                                d.due_pos = button.rect.left_bottom() + egui::Vec2::new(0.0, 4.0);
-                            }
-                            if d.due.is_some() && ui.small_button("Clear").clicked() {
-                                d.due = None;
-                            }
-                        });
+                        ui.label("Date");
+                        ui.horizontal(|ui| date_button(ui, today, &mut d.due, &mut d.pick, !d.reminder));
                         ui.end_row();
+                        if d.reminder {
+                            ui.label("Time");
+                            ui.horizontal(|ui| time_input(ui, &mut d.time));
+                            ui.end_row();
+                        }
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.add_enabled_ui(!d.title.trim().is_empty(), |ui| primary(ui, "Save")).inner.clicked() {
+                    // a reminder needs its date: without one it could never fire
+                    let ready = !d.title.trim().is_empty() && (!d.reminder || d.due.is_some());
+                    if ui.add_enabled_ui(ready, |ui| primary(ui, "Save")).inner.clicked() {
                         self.err = None;
-                        match tasks::update(db, d.id, &d.title, &d.notes, d.due) {
+                        let time = NaiveTime::from_hms_opt(d.time.0, d.time.1, 0).filter(|_| d.reminder);
+                        match tasks::update(db, d.id, &d.title, &d.notes, d.due, time) {
                             Ok(()) => close = true,
                             Err(e) => {
                                 self.err = Some(format!("cannot save: {e}"));
@@ -288,67 +353,6 @@ impl TasksTab {
             });
         if close {
             self.draft = None;
-        }
-    }
-
-    /// The month calendar. A click anywhere else dismisses it; it opens one frame after
-    /// the Due button so that very click is not the one that dismisses it.
-    fn calendar(&mut self, ctx: &egui::Context, today: NaiveDate) {
-        let Some(d) = self.draft.as_mut() else { return };
-        let Some((year, month)) = d.calendar else { return };
-        let window = egui::Window::new("calendar")
-            .title_bar(false)
-            .order(egui::Order::Foreground)
-            .pivot(egui::Align2::LEFT_TOP)
-            .fixed_pos(d.due_pos)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.small_button("‹").clicked() {
-                        d.calendar = Some(shift_month((year, month), -1));
-                    }
-                    ui.label(format!("{month}/{year}"));
-                    if ui.small_button("›").clicked() {
-                        d.calendar = Some(shift_month((year, month), 1));
-                    }
-                    if ui.small_button("Today").clicked() {
-                        d.due = Some(today);
-                        d.calendar = None;
-                    }
-                    if ui.small_button("None").clicked() {
-                        d.due = None;
-                        d.calendar = None;
-                    }
-                });
-                let Some((offset, days)) = month_grid(year, month) else { return };
-                egui::Grid::new("calendar-days").spacing([4.0, 4.0]).show(ui, |ui| {
-                    for name in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] {
-                        ui.label(name);
-                    }
-                    ui.end_row();
-                    for _ in 0..offset {
-                        ui.label("");
-                    }
-                    for day in 1..=days {
-                        let date = NaiveDate::from_ymd_opt(year, month, day);
-                        if ui.add(egui::Button::new(day.to_string()).selected(d.due == date)).clicked() {
-                            d.due = date;
-                            d.calendar = None;
-                        }
-                        if (offset + day) % 7 == 0 {
-                            ui.end_row();
-                        }
-                    }
-                });
-            });
-        // dismiss only on a press OUTSIDE the calendar: `hovered()` is unreliable when
-        // another window drawn later overlaps us (it takes the hover)
-        let (any_pressed, pos) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos()));
-        let wrect = window.as_ref().map(|w| w.response.rect).unwrap_or(egui::Rect::NOTHING);
-        let inside = pos.map(|p| wrect.contains(p)).unwrap_or(false);
-        if any_pressed && !inside {
-            d.calendar = None;
         }
     }
 
@@ -400,6 +404,116 @@ pub fn due_text(due: NaiveDate, today: NaiveDate) -> String {
         1 => "tomorrow".into(),
         _ => due.format("%b %-d").to_string(),
     }
+}
+
+/// The month calendar. A click anywhere else dismisses it; it opens one frame after
+/// the Due button so that very click is not the one that dismisses it.
+fn calendar(ctx: &egui::Context, id: &str, today: NaiveDate, pick: &mut Pick, due: &mut Option<NaiveDate>) {
+    let Some((year, month)) = pick.month else { return };
+    let window = egui::Window::new(id)
+        .title_bar(false)
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::LEFT_TOP)
+        .fixed_pos(pick.pos)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.small_button("‹").clicked() {
+                    pick.month = Some(shift_month((year, month), -1));
+                }
+                ui.label(format!("{month}/{year}"));
+                if ui.small_button("›").clicked() {
+                    pick.month = Some(shift_month((year, month), 1));
+                }
+                if ui.small_button("Today").clicked() {
+                    *due = Some(today);
+                    pick.month = None;
+                }
+                if ui.small_button("None").clicked() {
+                    *due = None;
+                    pick.month = None;
+                }
+            });
+            let Some((offset, days)) = month_grid(year, month) else { return };
+            egui::Grid::new((id, "days")).spacing([4.0, 4.0]).show(ui, |ui| {
+                for name in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] {
+                    ui.label(name);
+                }
+                ui.end_row();
+                for _ in 0..offset {
+                    ui.label("");
+                }
+                for day in 1..=days {
+                    let date = NaiveDate::from_ymd_opt(year, month, day);
+                    if ui.add(egui::Button::new(day.to_string()).selected(*due == date)).clicked() {
+                        *due = date;
+                        pick.month = None;
+                    }
+                    if (offset + day) % 7 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+        });
+    // dismiss only on a press OUTSIDE the calendar: `hovered()` is unreliable when
+    // another window drawn later overlaps us (it takes the hover)
+    let (any_pressed, pos) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos()));
+    let wrect = window.as_ref().map(|w| w.response.rect).unwrap_or(egui::Rect::NOTHING);
+    let inside = pos.map(|p| wrect.contains(p)).unwrap_or(false);
+    if any_pressed && !inside {
+        pick.month = None;
+    }
+}
+
+/// A date button that opens the calendar under it; Clear when the date is optional.
+fn date_button(ui: &mut egui::Ui, today: NaiveDate, due: &mut Option<NaiveDate>, pick: &mut Pick, clearable: bool) {
+    let shown = due.map(|d| due_text(d, today)).unwrap_or_else(|| "No date".into());
+    let button = ui.button(shown);
+    if button.clicked() {
+        pick.month = Some(due.map(|d| (d.year(), d.month())).unwrap_or((today.year(), today.month())));
+        pick.pos = button.rect.left_bottom() + egui::vec2(0.0, 4.0);
+    }
+    if clearable && due.is_some() && ui.small_button("Clear").clicked() {
+        *due = None;
+    }
+}
+
+/// Hour and minute steppers: drag or type; they can't hold an invalid time.
+fn time_input(ui: &mut egui::Ui, (hour, minute): &mut (u32, u32)) {
+    let two = |v: f64, _: std::ops::RangeInclusive<usize>| format!("{:02}", v as u32);
+    ui.add(egui::DragValue::new(hour).range(0..=23).speed(0.1).custom_formatter(two));
+    ui.label(":");
+    ui.add(egui::DragValue::new(minute).range(0..=59).speed(0.2).custom_formatter(two));
+}
+
+/// A new reminder's default: an hour from now, rounded up to five minutes. The date moves
+/// on with it past midnight.
+pub fn default_reminder(now: NaiveDateTime) -> (NaiveDate, (u32, u32)) {
+    let later = now + chrono::Duration::hours(1);
+    let up = (5 - later.minute() % 5) % 5;
+    let at = later + chrono::Duration::minutes(i64::from(up));
+    (at.date(), (at.hour(), at.minute()))
+}
+
+/// The list a task with this date shows up in.
+pub fn landing(due: Option<NaiveDate>, today: NaiveDate) -> View {
+    match due {
+        Some(d) if d <= today => View::Today,
+        _ => View::Upcoming,
+    }
+}
+
+/// The row's date chip: "today", "Dec 9"; reminders add their time, and "· rang" once fired.
+pub fn chip_text(due: NaiveDate, time: Option<NaiveTime>, rang: bool, today: NaiveDate) -> String {
+    let mut text = due_text(due, today);
+    if let Some(t) = time {
+        text += &t.format(" %H:%M").to_string();
+    }
+    if rang {
+        text += " · rang";
+    }
+    text
 }
 
 fn rows(db: &Connection, view: View, today: NaiveDate) -> rusqlite::Result<Vec<Task>> {
@@ -456,14 +570,51 @@ mod tests {
             due: None,
             created_at: String::new(),
             completed_at: None,
+            remind_time: None,
+            reminded: false,
         };
-        tab.open(&task);
-        tab.draft.as_mut().unwrap().calendar = Some((2026, 12));
+        tab.add_pick.month = Some((2026, 12));
         assert!(tab.escape());
-        assert!(tab.draft.as_ref().is_some_and(|d| d.calendar.is_none()), "calendar closed, dialog still open");
+        assert!(tab.add_pick.month.is_none(), "the add row's calendar closes first");
+        tab.open(&task);
+        tab.draft.as_mut().unwrap().pick.month = Some((2026, 12));
+        assert!(tab.escape());
+        assert!(tab.draft.as_ref().is_some_and(|d| d.pick.month.is_none()), "calendar closed, dialog still open");
         assert!(tab.escape());
         assert!(tab.draft.is_none(), "dialog closed");
         assert!(!tab.escape(), "nothing left to close");
+    }
+
+    fn dt(s: &str) -> chrono::NaiveDateTime {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").unwrap()
+    }
+
+    #[test]
+    fn a_new_reminder_defaults_to_an_hour_from_now_on_a_five_minute_mark() {
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        assert_eq!(default_reminder(dt("2026-12-05T14:37")), (d("2026-12-05"), (15, 40)));
+        assert_eq!(default_reminder(dt("2026-12-05T14:35")), (d("2026-12-05"), (15, 35)));
+        // past midnight the date moves on with it
+        assert_eq!(default_reminder(dt("2026-12-05T23:58")), (d("2026-12-06"), (1, 0)));
+    }
+
+    #[test]
+    fn a_new_task_lands_in_the_view_its_date_puts_it() {
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let today = d("2026-12-05");
+        assert_eq!(landing(Some(today), today), View::Today);
+        assert_eq!(landing(Some(d("2026-12-01")), today), View::Today);
+        assert_eq!(landing(Some(d("2026-12-06")), today), View::Upcoming);
+        assert_eq!(landing(None, today), View::Upcoming);
+    }
+
+    #[test]
+    fn a_reminder_chip_shows_its_time_and_whether_it_rang() {
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let t = chrono::NaiveTime::from_hms_opt(15, 30, 0);
+        assert_eq!(chip_text(d("2026-12-05"), t, false, d("2026-12-05")), "today 15:30");
+        assert_eq!(chip_text(d("2026-12-09"), t, true, d("2026-12-05")), "Dec 9 15:30 · rang");
+        assert_eq!(chip_text(d("2026-12-09"), None, false, d("2026-12-05")), "Dec 9");
     }
 
     #[test]

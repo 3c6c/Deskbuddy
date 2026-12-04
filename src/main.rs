@@ -96,6 +96,10 @@ struct App {
     backdrop: ui::backdrop::Backdrop,
     /// The Pomodoro tab's stats for a day; dropped when a session is logged.
     stats: Option<(chrono::NaiveDate, tasks::Stats)>,
+    /// Reminders due before this were missed while DeskBuddy wasn't running.
+    started: chrono::NaiveDateTime,
+    reminder_check: Instant,
+    next_reminder: Option<chrono::NaiveDateTime>,
 }
 
 impl App {
@@ -131,6 +135,10 @@ impl App {
             tasks_tab: ui::tasks::TasksTab::new(),
             backdrop: ui::backdrop::Backdrop::default(),
             stats: None,
+            started: chrono::Local::now().naive_local(),
+            // in the past, so the first frame checks at once: missed reminders fire on start
+            reminder_check: Instant::now() - Duration::from_secs(2),
+            next_reminder: None,
         })
     }
 
@@ -167,6 +175,32 @@ impl App {
             }
         }
         self.tray_phase();
+    }
+
+    /// Fire the reminders whose time has come (checked once a second) and keep a frame
+    /// booked for the next one: frames stop when the window is hidden and idle, and egui
+    /// keeps only the wake-ups requested in the current frame.
+    fn reminders(&mut self, ctx: &egui::Context) {
+        let now = chrono::Local::now().naive_local();
+        if self.reminder_check.elapsed() >= Duration::from_secs(1) {
+            self.reminder_check = Instant::now();
+            for t in tasks::due_reminders(&self.db, now).unwrap_or_default() {
+                let body = if t.notes.trim().is_empty() { t.title.clone() } else { format!("{} — {}", t.title, t.notes.trim()) };
+                Self::notify(reminder_head(t.remind_at(), self.started), &body);
+                self.chime();
+                // unmarked, it would fire again every second
+                if let Err(e) = tasks::mark_reminded(&self.db, t.id) {
+                    self.db_error = Some(format!("reminder not marked as fired: {e}"));
+                }
+            }
+            self.next_reminder = tasks::next_reminder(&self.db, now).ok().flatten();
+        }
+        // a minute at most: catches reminders added since and clock changes
+        let wait = match self.next_reminder {
+            Some(at) => (at - now).to_std().unwrap_or(Duration::from_secs(1)),
+            None => Duration::from_secs(60),
+        };
+        ctx.request_repaint_after(wait.min(Duration::from_secs(60)));
     }
 
     fn hide(&mut self, ctx: &egui::Context) {
@@ -295,6 +329,14 @@ fn frame_delay(ring_on_screen: bool, remaining: Duration) -> Duration {
     }
 }
 
+/// A reminder due more than a minute before the app started fired while it wasn't running.
+fn reminder_head(at: Option<chrono::NaiveDateTime>, started: chrono::NaiveDateTime) -> &'static str {
+    match at {
+        Some(at) if at < started - chrono::Duration::minutes(1) => "Missed reminder",
+        _ => "Reminder",
+    }
+}
+
 /// Chime for events from `tick` only: there a phase ran out on its own. Skip, Reset and
 /// Quit end phases through other calls, and the user who pressed them needs no sound.
 fn chime_due(ticked: &[Event]) -> bool {
@@ -351,6 +393,7 @@ impl eframe::App for App {
         if chime_due(&events) {
             self.chime();
         }
+        self.reminders(ctx);
         if self.shared.start_pause.swap(false, Ordering::Relaxed) {
             events.extend(match self.pomo.state() {
                 State::Idle => self.pomo.start(),
@@ -472,6 +515,16 @@ mod tests {
     #[test]
     fn a_finished_break_says_which_round_is_next() {
         assert_eq!(break_over_text(3, 4), "round 3 of 4 · press Start");
+    }
+
+    #[test]
+    fn a_reminder_due_before_startup_is_announced_as_missed() {
+        let t = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").unwrap();
+        let started = t("2026-12-05T09:00");
+        assert_eq!(reminder_head(Some(t("2026-12-05T08:30")), started), "Missed reminder");
+        // due in the minute the app started: on time, not missed
+        assert_eq!(reminder_head(Some(t("2026-12-05T09:00")), started), "Reminder");
+        assert_eq!(reminder_head(Some(t("2026-12-05T10:00")), started), "Reminder");
     }
 
     #[test]

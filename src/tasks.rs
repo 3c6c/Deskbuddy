@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{Local, NaiveDate};
+use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::engine::state::home;
@@ -20,6 +20,17 @@ pub struct Task {
     pub due: Option<NaiveDate>,
     pub created_at: String,
     pub completed_at: Option<String>,
+    /// Reminders only: the time on the due date when it fires.
+    pub remind_time: Option<NaiveTime>,
+    /// Reminders only: whether it has fired since its date and time were last set.
+    pub reminded: bool,
+}
+
+impl Task {
+    /// When a reminder fires; None for timer tasks and incomplete reminders.
+    pub fn remind_at(&self) -> Option<NaiveDateTime> {
+        Some(self.due?.and_time(self.remind_time?))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +66,8 @@ CREATE TABLE IF NOT EXISTS tasks(
     status TEXT CHECK(status IN ('planned','active','done')) DEFAULT 'planned',
     kind TEXT NOT NULL DEFAULT 'pomodoro',
     due_date TEXT,
+    remind_time TEXT,
+    reminded INTEGER NOT NULL DEFAULT 0,
     created_at TEXT,
     completed_at TEXT,
     sort_order INTEGER DEFAULT 0);
@@ -73,13 +86,19 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     // per connection, and a no-op inside a transaction — so it runs on its own
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     conn.execute_batch(SCHEMA)?;
-    // databases created before task kinds existed get the column added
-    let has_kind = conn
+    // databases created before a column existed get it added
+    let columns = conn
         .prepare("PRAGMA table_info(tasks)")?
         .query_map([], |r| r.get::<_, String>(1))?
-        .any(|name| name.as_deref() == Ok("kind"));
-    if !has_kind {
-        conn.execute_batch("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'pomodoro';")?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (name, ddl) in [
+        ("kind", "kind TEXT NOT NULL DEFAULT 'pomodoro'"),
+        ("remind_time", "remind_time TEXT"),
+        ("reminded", "reminded INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !columns.iter().any(|c| c == name) {
+            conn.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {ddl};"))?;
+        }
     }
     Ok(())
 }
@@ -121,7 +140,7 @@ pub fn today() -> NaiveDate {
     Local::now().date_naive()
 }
 
-const TASK_COLS: &str = "id, title, notes, status, due_date, created_at, completed_at, kind";
+const TASK_COLS: &str = "id, title, notes, status, due_date, created_at, completed_at, kind, remind_time, reminded";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
     let due: Option<String> = r.get(4)?;
@@ -135,14 +154,30 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         created_at: r.get(5)?,
         completed_at: r.get(6)?,
         kind: r.get(7)?,
+        remind_time: r.get::<_, Option<String>>(8)?.and_then(|s| NaiveTime::parse_from_str(&s, "%H:%M").ok()),
+        reminded: r.get::<_, i64>(9)? != 0,
     })
 }
 
+#[cfg(test)]
 pub fn add(conn: &Connection, title: &str, kind: &str) -> rusqlite::Result<Task> {
+    add_with(conn, title, kind, "", None, None)
+}
+
+/// A whole task in one write. `time` is kept for reminders only.
+pub fn add_with(
+    conn: &Connection,
+    title: &str,
+    kind: &str,
+    notes: &str,
+    due: Option<NaiveDate>,
+    time: Option<NaiveTime>,
+) -> rusqlite::Result<Task> {
     let kind = if kind == "reminder" { "reminder" } else { "pomodoro" };
+    let time = time.filter(|_| kind == "reminder").map(|t| t.format("%H:%M").to_string());
     conn.execute(
-        "INSERT INTO tasks (title, kind, created_at) VALUES (?1, ?2, ?3)",
-        params![title.trim(), kind, now()],
+        "INSERT INTO tasks (title, kind, notes, due_date, remind_time, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![title.trim(), kind, notes, due.map(|d| d.to_string()), time, now()],
     )?;
     Ok(conn.query_row(
         &format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"),
@@ -157,11 +192,42 @@ pub fn update(
     title: &str,
     notes: &str,
     due: Option<NaiveDate>,
+    time: Option<NaiveTime>,
 ) -> rusqlite::Result<()> {
+    // a new date or time re-arms a reminder that already fired (the right side reads the old row)
     conn.execute(
-        "UPDATE tasks SET title = ?1, notes = ?2, due_date = ?3 WHERE id = ?4",
-        params![title.trim(), notes, due.map(|d| d.to_string()), id],
+        "UPDATE tasks SET title = ?1, notes = ?2, due_date = ?3,
+             remind_time = CASE WHEN kind = 'reminder' THEN ?4 END,
+             reminded = CASE WHEN due_date IS ?3 AND remind_time IS ?4 THEN reminded ELSE 0 END
+         WHERE id = ?5",
+        params![title.trim(), notes, due.map(|d| d.to_string()), time.map(|t| t.format("%H:%M").to_string()), id],
     )?;
+    Ok(())
+}
+
+/// Open reminders whose date and time have come and that haven't fired yet.
+pub fn due_reminders(conn: &Connection, now: NaiveDateTime) -> rusqlite::Result<Vec<Task>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TASK_COLS} FROM tasks WHERE kind = 'reminder' AND status != 'done' AND reminded = 0
+         AND due_date || 'T' || remind_time <= ?1 ORDER BY due_date, remind_time, id"
+    ))?;
+    let rows = stmt.query_map(params![now.format("%Y-%m-%dT%H:%M").to_string()], task_row)?.collect();
+    rows
+}
+
+/// When the next unfired reminder after `now` is due: the app sleeps until then.
+pub fn next_reminder(conn: &Connection, now: NaiveDateTime) -> rusqlite::Result<Option<NaiveDateTime>> {
+    let next: Option<String> = conn.query_row(
+        "SELECT MIN(due_date || 'T' || remind_time) FROM tasks
+         WHERE kind = 'reminder' AND status != 'done' AND reminded = 0 AND due_date || 'T' || remind_time > ?1",
+        params![now.format("%Y-%m-%dT%H:%M").to_string()],
+        |r| r.get(0),
+    )?;
+    Ok(next.and_then(|s| NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M").ok()))
+}
+
+pub fn mark_reminded(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("UPDATE tasks SET reminded = 1 WHERE id = ?1", params![id])?;
     Ok(())
 }
 
@@ -409,7 +475,7 @@ mod tests {
             ("someday", None),
         ] {
             let id = add(conn, title, "pomodoro").unwrap().id;
-            update(conn, id, title, "", due).unwrap();
+            update(conn, id, title, "", due, None).unwrap();
         }
         set_done(conn, add(conn, "finished", "pomodoro").unwrap().id, true).unwrap();
     }
@@ -441,10 +507,10 @@ mod tests {
     fn update_changes_title_notes_and_due_date() {
         let conn = db();
         let id = add(&conn, "a", "pomodoro").unwrap().id;
-        update(&conn, id, " A ", "notes", Some(date("2026-12-24"))).unwrap();
+        update(&conn, id, " A ", "notes", Some(date("2026-12-24")), None).unwrap();
         let t = get(&conn, id);
         assert_eq!((t.title.as_str(), t.notes.as_str(), t.due), ("A", "notes", Some(date("2026-12-24"))));
-        update(&conn, id, "A", "", None).unwrap();
+        update(&conn, id, "A", "", None, None).unwrap();
         assert_eq!(get(&conn, id).due, None);
     }
 
@@ -650,6 +716,70 @@ mod tests {
         session(&conn, "2026-12-03T09:00:00", 1500, true);
         assert_eq!(stats(&conn, date("2026-12-05")).unwrap().streak, 2);
         assert_eq!(stats(&conn, date("2026-12-06")).unwrap().streak, 0);
+    }
+
+    fn at(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").unwrap()
+    }
+
+    fn time(s: &str) -> Option<NaiveTime> {
+        NaiveTime::parse_from_str(s, "%H:%M").ok()
+    }
+
+    #[test]
+    fn a_task_is_added_whole_in_one_write() {
+        let conn = db();
+        let t = add_with(&conn, " Call mum ", "reminder", "about Sunday", Some(date("2026-12-09")), time("15:30")).unwrap();
+        assert_eq!((t.title.as_str(), t.kind.as_str(), t.notes.as_str()), ("Call mum", "reminder", "about Sunday"));
+        assert_eq!((t.due, t.remind_time, t.reminded), (Some(date("2026-12-09")), time("15:30"), false));
+        assert_eq!(t.remind_at(), Some(at("2026-12-09T15:30")));
+        // a timer task never carries a reminder time
+        let t = add_with(&conn, "Write", "pomodoro", "", Some(date("2026-12-09")), time("15:30")).unwrap();
+        assert_eq!((t.remind_time, t.remind_at()), (None, None));
+    }
+
+    #[test]
+    fn only_open_unfired_reminders_whose_time_passed_are_due() {
+        let conn = db();
+        let due = add_with(&conn, "due", "reminder", "", Some(date("2026-12-05")), time("10:00")).unwrap();
+        add_with(&conn, "later", "reminder", "", Some(date("2026-12-05")), time("10:01")).unwrap();
+        let done = add_with(&conn, "done", "reminder", "", Some(date("2026-12-04")), time("09:00")).unwrap();
+        set_done(&conn, done.id, true).unwrap();
+        add_with(&conn, "timer", "pomodoro", "", Some(date("2026-12-04")), None).unwrap();
+        let now = at("2026-12-05T10:00");
+        assert_eq!(titles(&due_reminders(&conn, now).unwrap()), vec!["due"]);
+        mark_reminded(&conn, due.id).unwrap();
+        assert!(due_reminders(&conn, now).unwrap().is_empty(), "fires once");
+        assert_eq!(next_reminder(&conn, now).unwrap(), Some(at("2026-12-05T10:01")));
+    }
+
+    #[test]
+    fn rescheduling_a_reminder_lets_it_fire_again() {
+        let conn = db();
+        let t = add_with(&conn, "r", "reminder", "", Some(date("2026-12-05")), time("10:00")).unwrap();
+        mark_reminded(&conn, t.id).unwrap();
+        // saving without a change keeps it fired
+        update(&conn, t.id, "r2", "", Some(date("2026-12-05")), time("10:00")).unwrap();
+        assert!(get(&conn, t.id).reminded);
+        update(&conn, t.id, "r2", "", Some(date("2026-12-05")), time("11:00")).unwrap();
+        assert!(!get(&conn, t.id).reminded);
+        assert_eq!(get(&conn, t.id).remind_time, time("11:00"));
+    }
+
+    #[test]
+    fn an_old_database_gains_the_new_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks(id INTEGER PRIMARY KEY, title TEXT NOT NULL, notes TEXT DEFAULT '',
+             status TEXT DEFAULT 'planned', due_date TEXT, created_at TEXT, completed_at TEXT,
+             sort_order INTEGER DEFAULT 0);
+             INSERT INTO tasks (title, created_at) VALUES ('old', '2026-01-01T00:00:00');",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        let t = get(&conn, 1);
+        assert_eq!((t.kind.as_str(), t.remind_time, t.reminded), ("pomodoro", None, false));
+        init(&conn).unwrap(); // a second open changes nothing
     }
 
 }

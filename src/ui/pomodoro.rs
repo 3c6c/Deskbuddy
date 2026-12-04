@@ -43,6 +43,7 @@ pub fn show(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection, palette: &O
     // Ui lays out below the panel's edge (off screen), so the ring card takes what remains
     egui::TopBottomPanel::bottom("pomodoro-bottom")
         .resizable(false)
+        .show_separator_line(false)
         .frame(egui::Frame::none().inner_margin(egui::Margin { top: 8.0, ..Default::default() }))
         .show_inside(ui, |ui| {
             card(ui, |ui| {
