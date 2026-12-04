@@ -137,6 +137,49 @@ pub fn set_done(conn: &Connection, id: i64, done: bool) -> rusqlite::Result<()> 
     Ok(())
 }
 
+fn query_tasks(
+    conn: &Connection,
+    sql: &str,
+    today: Option<NaiveDate>,
+) -> rusqlite::Result<Vec<Task>> {
+    let mut stmt = conn.prepare(&format!("SELECT {TASK_COLS} FROM tasks {sql}"))?;
+    let rows: rusqlite::Result<Vec<Task>> = match today {
+        Some(d) => stmt.query_map(params![d.to_string()], task_row)?.collect(),
+        None => stmt.query_map([], task_row)?.collect(),
+    };
+    rows
+}
+
+/// Today: open tasks due today or earlier.
+pub fn due_until(conn: &Connection, today: NaiveDate) -> rusqlite::Result<Vec<Task>> {
+    query_tasks(
+        conn,
+        "WHERE status != 'done' AND due_date IS NOT NULL AND due_date <= ?1 \
+         ORDER BY due_date, created_at, id",
+        Some(today),
+    )
+}
+
+/// Upcoming: open tasks due later, or with no due date (those last).
+pub fn upcoming(conn: &Connection, today: NaiveDate) -> rusqlite::Result<Vec<Task>> {
+    query_tasks(
+        conn,
+        "WHERE status != 'done' AND (due_date IS NULL OR due_date > ?1) \
+         ORDER BY due_date IS NULL, due_date, created_at, id",
+        Some(today),
+    )
+}
+
+/// Done, newest completion first.
+pub fn done(conn: &Connection) -> rusqlite::Result<Vec<Task>> {
+    query_tasks(conn, "WHERE status = 'done' ORDER BY completed_at DESC, id DESC", None)
+}
+
+/// Every open task by title — the pomodoro's task selector.
+pub fn open_tasks(conn: &Connection) -> rusqlite::Result<Vec<Task>> {
+    query_tasks(conn, "WHERE status != 'done' ORDER BY title, id", None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +196,24 @@ mod tests {
     /// Read one task back by id.
     fn get(conn: &Connection, id: i64) -> Task {
         conn.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"), params![id], task_row).unwrap()
+    }
+
+    fn titles(tasks: &[Task]) -> Vec<&str> {
+        tasks.iter().map(|t| t.title.as_str()).collect()
+    }
+
+    /// Five tasks around `today`: overdue, today, tomorrow, undated, and one done.
+    fn sample(conn: &Connection, today: NaiveDate) {
+        for (title, due) in [
+            ("overdue", Some(today - Duration::days(1))),
+            ("today", Some(today)),
+            ("tomorrow", Some(today + Duration::days(1))),
+            ("someday", None),
+        ] {
+            let id = add(conn, title).unwrap().id;
+            update(conn, id, title, "", due).unwrap();
+        }
+        set_done(conn, add(conn, "finished").unwrap().id, true).unwrap();
     }
 
     #[test]
@@ -197,6 +258,39 @@ mod tests {
         set_done(&conn, id, false).unwrap();
         let t = get(&conn, id);
         assert_eq!((t.status.as_str(), t.completed_at), ("planned", None));
+    }
+
+    #[test]
+    fn today_lists_open_tasks_due_today_or_earlier() {
+        let conn = db();
+        sample(&conn, date("2026-12-10"));
+        assert_eq!(titles(&due_until(&conn, date("2026-12-10")).unwrap()), vec!["overdue", "today"]);
+    }
+
+    #[test]
+    fn upcoming_lists_later_tasks_then_undated_ones() {
+        let conn = db();
+        sample(&conn, date("2026-12-10"));
+        assert_eq!(
+            titles(&upcoming(&conn, date("2026-12-10")).unwrap()),
+            vec!["tomorrow", "someday"]
+        );
+    }
+
+    #[test]
+    fn done_lists_newest_completion_first() {
+        let conn = db();
+        let a = add(&conn, "a").unwrap().id;
+        let b = add(&conn, "b").unwrap().id;
+        set_done(&conn, a, true).unwrap();
+        set_done(&conn, b, true).unwrap();
+        // `now()` has one-second resolution: backdate a so the order is not a coin toss
+        conn.execute(
+            "UPDATE tasks SET completed_at = '2026-01-01T00:00:00' WHERE id = ?1",
+            params![a],
+        )
+        .unwrap();
+        assert_eq!(titles(&done(&conn).unwrap()), vec!["b", "a"]);
     }
 
 }
