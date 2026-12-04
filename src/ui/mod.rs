@@ -119,7 +119,10 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .stroke(egui::Stroke::new(1.0_f32, v.text_color().gamma_multiply(0.1)))
         .rounding(12.0)
         .inner_margin(12.0)
-        .show(ui, add)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui)
+        })
         .inner
 }
 

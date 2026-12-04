@@ -10,7 +10,13 @@ use rusqlite::Connection;
 
 use crate::engine::{self, Colors};
 use crate::tasks;
-use crate::ui::color32;
+use crate::ui::backdrop::cover_uv;
+use crate::ui::{card, color32, segmented};
+
+/// A wallpaper tile: 16:10, the file name in the strip below it.
+const TILE: egui::Vec2 = egui::vec2(180.0, 112.5);
+const NAME_STRIP: f32 = 22.0;
+const GAP: f32 = 12.0;
 
 type Decoded = (PathBuf, egui::ColorImage);
 /// `(text, is_error)`: engine warnings in yellow, a failed apply in red.
@@ -61,40 +67,49 @@ impl ThemeTab {
     pub fn show(&mut self, ui: &mut egui::Ui, db: &Connection, colors: (egui::Color32, egui::Color32)) -> Option<Colors> {
         let ctx = ui.ctx().clone();
         self.drain(&ctx, db);
-        ui.horizontal(|ui| {
-            ui.label(format!("📁 {}", self.dir.display()));
-            if ui.button("Change…").clicked() {
-                let picked = self.picked_dir.clone();
-                std::thread::spawn(move || {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        *picked.lock().unwrap() = Some(dir);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let name = self.current.as_deref().map(file_stem).unwrap_or_else(|| "No theme applied".into());
+                ui.heading(name);
+                ui.add_space(8.0);
+                if let Some(i) = segmented(ui, &["Dark", "Light"], usize::from(self.light)) {
+                    if (i == 1) != self.light {
+                        self.set_base(i == 1, db, &ctx);
                     }
-                    ctx.request_repaint();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(self.dir.display().to_string()).small().weak());
+                if ui.small_button("Change…").clicked() {
+                    let (picked, ctx) = (self.picked_dir.clone(), ctx.clone());
+                    std::thread::spawn(move || {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            *picked.lock().unwrap() = Some(dir);
+                        }
+                        ctx.request_repaint();
+                    });
+                }
+                if ui.small_button("Refresh").clicked() {
+                    self.rescan();
+                }
+            });
+            self.strip(ui);
+            let mut dismiss = false;
+            if let Some((text, is_error)) = &self.status {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        for line in text.lines() {
+                            ui.colored_label(if *is_error { colors.1 } else { colors.0 }, line);
+                        }
+                    });
+                    dismiss = ui.add(egui::Button::new("Dismiss").frame(false)).clicked();
                 });
             }
-            if ui.button("Refresh").clicked() {
-                self.rescan();
-            }
-            if let Some(a) = &self.applying {
-                ui.spinner();
-                ui.label(format!("applying {}…", file_stem(a)));
+            if dismiss {
+                self.status = None;
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Base:");
-            if ui.radio(!self.light, "Dark").clicked() {
-                self.set_base(false, db, ui.ctx());
-            }
-            if ui.radio(self.light, "Light").clicked() {
-                self.set_base(true, db, ui.ctx());
-            }
-        });
-        self.strip(ui);
-        if let Some((text, is_error)) = &self.status {
-            for line in text.lines() {
-                ui.colored_label(if *is_error { colors.1 } else { colors.0 }, line);
-            }
-        }
+        ui.add_space(8.0);
         self.grid(ui);
         self.just_applied.take()
     }
@@ -159,14 +174,15 @@ impl ThemeTab {
 
     fn strip(&self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Palette:");
             for key in [
                 "bg", "fg", "muted", "border", "surface", "accent", "on_accent", "accent_bright",
                 "red", "yellow", "green", "cyan", "blue", "magenta",
             ] {
                 if let Some(hex) = self.colors.get(key) {
-                    ui.add_sized([18.0, 18.0], egui::Button::new("").fill(color32(hex)))
-                        .on_hover_text(format!("{key} {hex}"));
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 9.0, color32(hex));
+                    ui.painter().circle_stroke(rect.center(), 9.0, egui::Stroke::new(1.0_f32, ui.visuals().text_color().gamma_multiply(0.2)));
+                    response.on_hover_text(format!("{key} · {hex}"));
                 }
             }
         });
@@ -174,42 +190,65 @@ impl ThemeTab {
 
     fn grid(&mut self, ui: &mut egui::Ui) {
         if self.walls.is_empty() {
-            ui.centered_and_justified(|ui| ui.label("no wallpapers found in this directory"));
+            ui.centered_and_justified(|ui| ui.label(egui::RichText::new("No wallpapers in this folder. Pick another with Change….").weak()));
             return;
         }
         let walls = self.walls.clone(); // snapshot: the loop body mutates self
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for chunk in walls.chunks(4) {
+        let columns = (((ui.available_width() + GAP) / (TILE.x + GAP)).floor() as usize).max(1);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for row in walls.chunks(columns) {
                 ui.horizontal(|ui| {
-                    for path in chunk {
-                        self.thumbnail(ui, path.clone());
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    for path in row {
+                        self.tile(ui, path.clone());
                     }
                 });
-                ui.add_space(12.0);
+                ui.add_space(4.0);
             }
         });
     }
 
-    fn thumbnail(&mut self, ui: &mut egui::Ui, path: PathBuf) {
+    /// One wallpaper: cover-cropped thumbnail, name below; lifts on hover, carries the
+    /// "Applied" badge when current and a spinner while applying.
+    fn tile(&mut self, ui: &mut egui::Ui, path: PathBuf) {
         let ctx = ui.ctx().clone();
         self.request_thumb(&ctx, path.clone());
         let is_current = self.current.as_deref() == Some(path.as_path());
         let is_applying = self.applying.as_deref() == Some(path.as_path());
         let name = file_stem(&path);
-        let response = match self.thumbs.get(&path) {
-            // add_sized does not scale image widgets — max_size does
-            Some(texture) => ui.add(
-                egui::Image::from_texture(texture)
-                    .max_size(egui::Vec2::new(220.0, 124.0))
-                    .sense(egui::Sense::click())
-                    .tint(if is_applying { egui::Color32::from_gray(160) } else { egui::Color32::WHITE }),
-            ),
-            None => ui.add_sized([220.0, 124.0], egui::Button::new("…")),
+        let (rect, response) = ui.allocate_exact_size(TILE + egui::vec2(0.0, NAME_STRIP), egui::Sense::click());
+        let lift = ctx.animate_bool_with_time(response.id, response.hovered(), 0.12);
+        let image = egui::Rect::from_min_size(rect.min, TILE).expand(3.0 * lift);
+        let v = ui.visuals().clone();
+        match self.thumbs.get(&path) {
+            Some(t) => egui::Image::from_texture(t)
+                .uv(cover_uv(t.size_vec2(), TILE))
+                .rounding(8.0)
+                .tint(if is_applying { egui::Color32::from_gray(140) } else { egui::Color32::WHITE })
+                .paint_at(ui, image),
+            None => {
+                ui.painter().rect_filled(image, 8.0, v.extreme_bg_color);
+            }
         }
-        .on_hover_text(&name);
+        let border = if is_current {
+            egui::Stroke::new(2.0_f32, v.selection.bg_fill)
+        } else {
+            egui::Stroke::new(1.0_f32, v.text_color().gamma_multiply(0.1 + 0.3 * lift))
+        };
+        ui.painter().rect_stroke(image, 8.0, border);
         if is_current {
-            ui.painter().rect_stroke(response.rect, 3.0, egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0x29, 0xbf, 0x64)));
+            let badge = egui::Rect::from_min_size(image.min + egui::vec2(8.0, 8.0), egui::vec2(62.0, 20.0));
+            ui.painter().rect_filled(badge, 10.0, v.selection.bg_fill);
+            ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, "Applied", egui::FontId::proportional(12.0), v.selection.stroke.color);
         }
+        if is_applying {
+            egui::Spinner::new().size(28.0).paint_at(ui, egui::Rect::from_center_size(image.center(), egui::Vec2::splat(28.0)));
+        }
+        let label = egui::pos2(rect.left() + 2.0, rect.top() + TILE.y + 4.0);
+        let shown = elide(&name, 26);
+        ui.painter().text(label, egui::Align2::LEFT_TOP, &shown, egui::FontId::proportional(12.0), v.text_color());
+        // the full name only when the strip cut it: a tooltip always on covers the next row
+        let response = if shown != name { response.on_hover_text(&name) } else { response };
         if response.clicked() {
             self.apply(ctx, path);
         }
@@ -288,6 +327,14 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// At most `max` characters, the last one an ellipsis when cut.
+fn elide(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max - 1).chain(['…']).collect()
+}
+
 fn file_stem(path: &Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string()
 }
@@ -312,6 +359,13 @@ mod tests {
         let names: Vec<String> = scan(&d).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec!["a.jpg", "b.png", "d.webp", "e.PNG"]);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn long_names_are_cut_with_an_ellipsis() {
+        assert_eq!(elide("short", 8), "short");
+        assert_eq!(elide("exactly8", 8), "exactly8");
+        assert_eq!(elide("much-too-long", 8), "much-to…");
     }
 
     #[test]
