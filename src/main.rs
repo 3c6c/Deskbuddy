@@ -3,5 +3,6 @@
 
 mod engine;
 mod pomodoro;
+mod tasks;
 
 fn main() {}
