@@ -1,0 +1,388 @@
+//! The Stats tab: a year of finished tasks as a grid of day squares, GitHub style.
+
+use std::collections::BTreeMap;
+
+use chrono::{Datelike, Duration, NaiveDate, NaiveTime};
+use eframe::egui;
+use rusqlite::Connection;
+
+use super::{card, icon, Icon};
+use crate::tasks::{self, Counts, Task};
+
+/// What the grid covers: the 12 months up to today, or one calendar year.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Last12,
+    Year(i32),
+}
+
+impl View {
+    fn range(self, today: NaiveDate) -> Range {
+        let (first, last) = match self {
+            View::Last12 => (today - Duration::days(364), today),
+            View::Year(y) => (NaiveDate::from_ymd_opt(y, 1, 1).unwrap(), NaiveDate::from_ymd_opt(y, 12, 31).unwrap()),
+        };
+        Range { start: first - Duration::days(i64::from(first.weekday().num_days_from_monday())), first, last }
+    }
+
+    /// ‹: Last 12 months → this year → the year before …
+    fn back(self, today: NaiveDate) -> View {
+        match self {
+            View::Last12 => View::Year(today.year()),
+            View::Year(y) => View::Year(y - 1),
+        }
+    }
+
+    /// ›: … → this year → Last 12 months.
+    fn forward(self, today: NaiveDate) -> Option<View> {
+        match self {
+            View::Last12 => None,
+            View::Year(y) if y >= today.year() => Some(View::Last12),
+            View::Year(y) => Some(View::Year(y + 1)),
+        }
+    }
+
+    fn year(self, today: NaiveDate) -> i32 {
+        match self {
+            View::Last12 => today.year() + 1,
+            View::Year(y) => y,
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            View::Last12 => "Last 12 months".into(),
+            View::Year(y) => y.to_string(),
+        }
+    }
+}
+
+/// The days shown, `first` to `last`; columns are weeks from the Monday `start`, rows
+/// Monday to Sunday.
+#[derive(Clone, Copy, Debug)]
+struct Range {
+    start: NaiveDate,
+    first: NaiveDate,
+    last: NaiveDate,
+}
+
+impl Range {
+    fn columns(&self) -> usize {
+        ((self.last - self.start).num_days() / 7 + 1) as usize
+    }
+
+    fn cell(&self, day: NaiveDate) -> (usize, usize) {
+        let n = (day - self.start).num_days() as usize;
+        (n / 7, n % 7)
+    }
+
+    fn day(&self, col: usize, row: usize) -> Option<NaiveDate> {
+        let day = self.start + Duration::days((col * 7 + row) as i64);
+        (self.first..=self.last).contains(&day).then_some(day)
+    }
+}
+
+/// Fixed thresholds, so a colour means the same in every year: 0, 1, 2, 3–4, 5+.
+fn shade(done: i64) -> usize {
+    match done {
+        i64::MIN..=0 => 0,
+        1 => 1,
+        2 => 2,
+        3 | 4 => 3,
+        _ => 4,
+    }
+}
+
+/// (current, longest) runs of days with a finished task. Today not done yet doesn't
+/// break the current one: it counts up to yesterday.
+fn streaks(days: &BTreeMap<NaiveDate, i64>, today: NaiveDate) -> (i64, i64) {
+    let mut day = if days.contains_key(&today) { today } else { today - Duration::days(1) };
+    let mut current = 0;
+    while days.contains_key(&day) {
+        current += 1;
+        day -= Duration::days(1);
+    }
+    let (mut longest, mut run, mut prev) = (0, 0, None);
+    for &d in days.keys() {
+        run = if prev == Some(d - Duration::days(1)) { run + 1 } else { 1 };
+        longest = longest.max(run);
+        prev = Some(d);
+    }
+    (current, longest)
+}
+
+fn plural(n: i64, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+fn hours(secs: i64) -> String {
+    let m = secs / 60;
+    if m < 60 { format!("{m} min") } else { format!("{} h {} m", m / 60, m % 60) }
+}
+
+/// Everything the tab shows, read once per change rather than every frame.
+struct Cache {
+    /// (today, the connection's total changes, selected day): any write or a new day reloads.
+    key: (NaiveDate, u64, NaiveDate),
+    days: BTreeMap<NaiveDate, i64>,
+    counts: Counts,
+    week_focus: i64,
+    day_tasks: Vec<Task>,
+    day_focus: (i64, i64),
+}
+
+fn load(db: &Connection, today: NaiveDate, selected: NaiveDate, key: (NaiveDate, u64, NaiveDate)) -> rusqlite::Result<Cache> {
+    let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+    Ok(Cache {
+        key,
+        days: tasks::done_days(db)?,
+        counts: tasks::counts(db, today)?,
+        week_focus: tasks::focus_between(db, monday, today)?.0,
+        day_tasks: tasks::done_on(db, selected)?,
+        day_focus: tasks::focus_between(db, selected, selected)?,
+    })
+}
+
+pub struct StatsTab {
+    view: View,
+    /// The day listed under the grid; None follows today.
+    selected: Option<NaiveDate>,
+    cache: Option<Cache>,
+}
+
+impl StatsTab {
+    pub fn new() -> Self {
+        StatsTab { view: View::Last12, selected: None, cache: None }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, db: &Connection, today: NaiveDate) {
+        let selected = self.selected.unwrap_or(today);
+        let key = (today, db.total_changes(), selected);
+        if self.cache.as_ref().map(|c| c.key) != Some(key) {
+            match load(db, today, selected, key) {
+                Ok(c) => self.cache = Some(c),
+                Err(e) => {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("Couldn't read stats: {e}"));
+                    return;
+                }
+            }
+        }
+        let Some(c) = self.cache.take() else { return };
+        self.tiles(ui, &c, today);
+        ui.add_space(8.0);
+        card(ui, |ui| self.grid(ui, &c, today, selected));
+        ui.add_space(8.0);
+        card(ui, |ui| details(ui, &c, today, selected));
+        self.cache = Some(c);
+    }
+
+    fn tiles(&self, ui: &mut egui::Ui, c: &Cache, today: NaiveDate) {
+        let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+        let week: i64 = c.days.range(monday..=today).map(|(_, n)| n).sum();
+        let (streak, longest) = streaks(&c.days, today);
+        let tiles = [
+            ("Done this week", week.to_string()),
+            ("Focus this week", hours(c.week_focus)),
+            ("Streak", plural(streak, "day")),
+            ("Longest streak", plural(longest, "day")),
+        ];
+        ui.columns(4, |cols| {
+            for (ui, (label, value)) in cols.iter_mut().zip(tiles) {
+                card(ui, |ui| {
+                    ui.label(egui::RichText::new(label).small().weak());
+                    ui.label(egui::RichText::new(value).size(22.0).strong());
+                });
+            }
+        });
+    }
+
+    fn grid(&mut self, ui: &mut egui::Ui, c: &Cache, today: NaiveDate, selected: NaiveDate) {
+        let r = self.view.range(today);
+        let in_range: i64 = c.days.range(r.first..=r.last).map(|(_, n)| n).sum();
+        let earliest = c.days.keys().next().map_or(today.year(), |d| d.year()).min(today.year());
+        ui.horizontal(|ui| {
+            let back = self.view.back(today);
+            if ui.add_enabled(back.year(today) >= earliest, egui::Button::new("‹")).clicked() {
+                self.view = back;
+            }
+            ui.add_sized([112.0, 20.0], egui::Label::new(egui::RichText::new(self.view.label()).strong()));
+            let forward = self.view.forward(today);
+            if ui.add_enabled(forward.is_some(), egui::Button::new("›")).clicked() {
+                self.view = forward.unwrap_or(self.view);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(format!("{} done", plural(in_range, "task"))).weak());
+            });
+        });
+
+        let accent = ui.visuals().selection.bg_fill;
+        let base = ui.visuals().widgets.inactive.bg_fill;
+        let shades = [0.0, 0.3, 0.55, 0.8, 1.0].map(|t| base.lerp_to_gamma(accent, t));
+        let weak = ui.visuals().weak_text_color();
+        let font = egui::FontId::proportional(11.0);
+
+        let (label_w, month_h, cols) = (30.0, 16.0, r.columns());
+        let pitch = ((ui.available_width() - label_w) / cols as f32).floor().min(18.0);
+        let size = pitch - 3.0;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), month_h + pitch * 7.0), egui::Sense::click());
+        let painter = ui.painter_at(rect);
+        let origin = rect.min + egui::vec2(label_w, month_h);
+        for (row, name) in [(0, "Mon"), (2, "Wed"), (4, "Fri")] {
+            let y = origin.y + row as f32 * pitch + size / 2.0;
+            painter.text(egui::pos2(rect.min.x, y), egui::Align2::LEFT_CENTER, name, font.clone(), weak);
+        }
+        let mut last_label = f32::MIN;
+        for col in 0..cols {
+            let x = origin.x + col as f32 * pitch;
+            // a month is labelled over the week its 1st falls in
+            if let Some(first) = (0..7).filter_map(|row| r.day(col, row)).find(|d| d.day() == 1) {
+                if x - last_label > 28.0 {
+                    painter.text(egui::pos2(x, rect.min.y), egui::Align2::LEFT_TOP, first.format("%b"), font.clone(), weak);
+                    last_label = x;
+                }
+            }
+            for row in 0..7 {
+                let Some(day) = r.day(col, row) else { continue };
+                let cell = egui::Rect::from_min_size(egui::pos2(x, origin.y + row as f32 * pitch), egui::vec2(size, size));
+                painter.rect_filled(cell, 2.0, shades[shade(c.days.get(&day).copied().unwrap_or(0))]);
+                if day == selected {
+                    painter.rect_stroke(cell.expand(1.0), 2.0, egui::Stroke::new(1.5_f32, ui.visuals().text_color()));
+                }
+            }
+        }
+        let hovered = response.hover_pos().and_then(|p| {
+            let v = p - origin;
+            if v.x < 0.0 || v.y < 0.0 {
+                return None;
+            }
+            let (col, row) = ((v.x / pitch) as usize, (v.y / pitch) as usize);
+            (col < cols && row < 7).then(|| r.day(col, row)).flatten()
+        });
+        if let Some(day) = hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let n = c.days.get(&day).copied().unwrap_or(0);
+            let text = format!("{} · {} done", day.format("%a, %b %-d %Y"), plural(n, "task"));
+            if response.on_hover_text_at_pointer(text).clicked() {
+                self.selected = (day != today).then_some(day);
+            }
+        }
+
+        ui.horizontal(|ui| {
+            let k = c.counts;
+            ui.label(egui::RichText::new(format!(
+                "{} open · {} overdue · {} upcoming · {} done all-time",
+                k.open,
+                k.overdue,
+                plural(k.reminders, "reminder"),
+                k.done
+            ))
+            .small()
+            .weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new("more").small().weak());
+                for color in shades.iter().rev() {
+                    let (cell, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+                    ui.painter().rect_filled(cell, 2.0, *color);
+                }
+                ui.label(egui::RichText::new("less").small().weak());
+            });
+        });
+    }
+}
+
+/// The selected day's finished tasks and focus, under the grid.
+fn details(ui: &mut egui::Ui, c: &Cache, today: NaiveDate, selected: NaiveDate) {
+    let title = if selected == today { format!("Today · {}", selected.format("%A, %b %-d")) } else { selected.format("%A, %b %-d %Y").to_string() };
+    ui.label(egui::RichText::new(title).strong());
+    let (secs, sessions) = c.day_focus;
+    if c.day_tasks.is_empty() && secs == 0 {
+        ui.label(egui::RichText::new("Nothing finished this day.").weak());
+        return;
+    }
+    let check = ui.visuals().selection.bg_fill;
+    egui::ScrollArea::vertical().max_height(ui.available_height().max(40.0)).auto_shrink([false, true]).show(ui, |ui| {
+        for t in &c.day_tasks {
+            ui.horizontal(|ui| {
+                let (spot, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                icon(ui.painter(), spot.center(), Icon::Check, check);
+                ui.label(&t.title);
+                let at = t.completed_at.as_deref().and_then(|s| s.get(11..19)).and_then(|s| NaiveTime::parse_from_str(s, "%H:%M:%S").ok());
+                if let Some(at) = at {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(at.format("%-I:%M %p").to_string()).weak());
+                    });
+                }
+            });
+        }
+        if secs > 0 {
+            ui.horizontal(|ui| {
+                let (spot, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                icon(ui.painter(), spot.center(), Icon::Clock, check);
+                ui.label(format!("{} · {}", plural(sessions, "focus session"), hours(secs)));
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    fn d(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn shades_have_fixed_thresholds() {
+        let shades: Vec<usize> = (0..8).map(shade).collect();
+        assert_eq!(shades, [0, 1, 2, 3, 3, 4, 4, 4]);
+    }
+
+    #[test]
+    fn last_twelve_months_end_today_and_start_on_a_monday() {
+        // 2026-12-05 is a Saturday
+        let r = View::Last12.range(d("2026-12-05"));
+        assert_eq!((r.first, r.last), (d("2025-12-06"), d("2026-12-05")));
+        assert_eq!(r.start, d("2025-12-01"), "the Monday of the first week");
+        assert_eq!(r.columns(), 53);
+    }
+
+    #[test]
+    fn a_year_view_covers_jan_to_dec() {
+        let r = View::Year(2025).range(d("2026-12-05"));
+        assert_eq!((r.first, r.last, r.start), (d("2025-01-01"), d("2025-12-31"), d("2024-12-30")));
+        assert_eq!(r.columns(), 53);
+    }
+
+    #[test]
+    fn cells_map_to_days_and_back() {
+        let r = View::Last12.range(d("2026-12-05"));
+        assert_eq!(r.cell(d("2025-12-06")), (0, 5), "first day: column 0, Saturday row");
+        assert_eq!(r.cell(d("2026-12-05")), (52, 5));
+        assert_eq!(r.day(0, 5), Some(d("2025-12-06")));
+        assert_eq!(r.day(0, 0), None, "before the range");
+        assert_eq!(r.day(52, 6), None, "after today");
+    }
+
+    #[test]
+    fn the_switcher_steps_through_years_and_back_to_last_twelve_months() {
+        let today = d("2026-12-05");
+        assert_eq!(View::Last12.back(today), View::Year(2026), "‹ from Last 12 is this year");
+        assert_eq!(View::Year(2026).back(today), View::Year(2025));
+        assert_eq!(View::Year(2025).forward(today), Some(View::Year(2026)));
+        assert_eq!(View::Year(2026).forward(today), Some(View::Last12));
+        assert_eq!(View::Last12.forward(today), None);
+    }
+
+    #[test]
+    fn streaks_count_days_in_a_row() {
+        let days: BTreeMap<NaiveDate, i64> =
+            ["2026-11-20", "2026-11-21", "2026-11-22", "2026-12-03", "2026-12-04"].iter().map(|s| (d(s), 1)).collect();
+        // nothing today yet: the streak still counts to yesterday
+        assert_eq!(streaks(&days, d("2026-12-05")), (2, 3));
+        assert_eq!(streaks(&days, d("2026-12-06")), (0, 3), "a missed day breaks it");
+        assert_eq!(streaks(&BTreeMap::new(), d("2026-12-05")), (0, 0));
+    }
+}

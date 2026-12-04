@@ -3,6 +3,7 @@
 
 pub mod backdrop;
 pub mod pomodoro;
+pub mod stats;
 pub mod tasks;
 pub mod theme;
 
@@ -151,6 +152,7 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], selected: usize) -> Option
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    Grid,
     Palette,
     Clock,
     Check,
@@ -162,6 +164,11 @@ pub fn icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: egui
     let stroke = egui::Stroke::new(1.6_f32, color);
     let at = |x: f32, y: f32| center + egui::vec2(x, y);
     match icon {
+        Icon::Grid => {
+            for (x, y) in [(-3.5, -3.5), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
+                painter.rect_stroke(egui::Rect::from_center_size(at(x, y), egui::vec2(5.0, 5.0)), 1.0, stroke);
+            }
+        }
         Icon::Palette => {
             painter.circle_stroke(center, 7.0, stroke);
             for (x, y) in [(-3.0, -2.5), (2.5, -3.0), (3.5, 2.0)] {

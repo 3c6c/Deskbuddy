@@ -38,6 +38,7 @@ impl Shared {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
+    Stats,
     Theme,
     Pomodoro,
     Tasks,
@@ -47,6 +48,7 @@ impl Tab {
     /// What the sidebar shows.
     fn label(self) -> &'static str {
         match self {
+            Tab::Stats => "Stats",
             Tab::Theme => "Theme",
             Tab::Pomodoro => "Timer",
             Tab::Tasks => "Tasks",
@@ -55,28 +57,13 @@ impl Tab {
 
     fn icon(self) -> ui::Icon {
         match self {
+            Tab::Stats => ui::Icon::Grid,
             Tab::Theme => ui::Icon::Palette,
             Tab::Pomodoro => ui::Icon::Clock,
             Tab::Tasks => ui::Icon::Check,
         }
     }
 
-    fn name(self) -> &'static str {
-        match self {
-            Tab::Theme => "theme",
-            Tab::Pomodoro => "pomodoro",
-            Tab::Tasks => "tasks",
-        }
-    }
-
-    /// Anything unknown opens on the first tab.
-    fn from_name(name: &str) -> Self {
-        match name {
-            "pomodoro" => Tab::Pomodoro,
-            "tasks" => Tab::Tasks,
-            _ => Tab::Theme,
-        }
-    }
 }
 
 struct App {
@@ -95,6 +82,7 @@ struct App {
     last_tick: Instant,
     theme: ui::theme::ThemeTab,
     tasks_tab: ui::tasks::TasksTab,
+    stats_tab: ui::stats::StatsTab,
     backdrop: ui::backdrop::Backdrop,
     /// The Pomodoro tab's stats for a day; dropped when a session is logged.
     stats: Option<(chrono::NaiveDate, tasks::Stats)>,
@@ -122,12 +110,12 @@ impl App {
             long: secs("pomo_long_sec", 900),
             rounds: tasks::get_int(&db, "pomo_rounds", 4).max(1) as u32,
         };
-        let tab = Tab::from_name(&tasks::get_setting(&db, "ui_tab").unwrap_or_default());
         let theme = ui::theme::ThemeTab::new(&db);
         Ok(App {
             shared,
             visible,
-            tab,
+            // Stats is the home screen: every start opens there
+            tab: Tab::Stats,
             db,
             db_error,
             pomo: Pomodoro::new(settings),
@@ -137,6 +125,7 @@ impl App {
             last_tick: Instant::now(),
             theme,
             tasks_tab: ui::tasks::TasksTab::new(),
+            stats_tab: ui::stats::StatsTab::new(),
             backdrop: ui::backdrop::Backdrop::default(),
             stats: None,
             started: chrono::Local::now().naive_local(),
@@ -327,7 +316,7 @@ impl App {
         ui.add_space(16.0);
         let (accent, text) = (ui.visuals().selection.bg_fill, ui.visuals().text_color());
         let width = ui.available_width();
-        let rows: Vec<(Tab, egui::Response)> = [Tab::Theme, Tab::Pomodoro, Tab::Tasks]
+        let rows: Vec<(Tab, egui::Response)> = [Tab::Stats, Tab::Pomodoro, Tab::Tasks, Tab::Theme]
             .into_iter()
             .map(|tab| (tab, ui.allocate_response(egui::vec2(width, 40.0), egui::Sense::click())))
             .collect();
@@ -348,7 +337,6 @@ impl App {
         for (tab, response) in rows {
             if response.clicked() && self.tab != tab {
                 self.tab = tab;
-                let _ = tasks::set_setting(&self.db, "ui_tab", tab.name());
             }
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -500,6 +488,7 @@ impl eframe::App for App {
         egui::SidePanel::left("sidebar").resizable(false).exact_width(150.0).frame(side).show(ctx, |ui| self.sidebar(ui));
         let central = egui::Frame::none().inner_margin(16.0);
         egui::CentralPanel::default().frame(central).show(ctx, |ui| match self.tab {
+            Tab::Stats => self.stats_tab.show(ui, &self.db, tasks::today()),
             Tab::Theme => {
                 if let Some(c) = self.theme.show(ui, &self.db, colors) {
                     self.palette = Palette::from_colors(&c);
@@ -654,13 +643,5 @@ mod tests {
         assert_eq!((v.inner_size, v.min_inner_size, v.max_inner_size), (size, size, size));
         assert_eq!(v.resizable, Some(false));
         assert_eq!(v.window_type, Some(egui::X11WindowType::Dialog));
-    }
-
-    #[test]
-    fn tab_names_survive_a_round_trip() {
-        for tab in [Tab::Theme, Tab::Pomodoro, Tab::Tasks] {
-            assert_eq!(Tab::from_name(tab.name()), tab);
-        }
-        assert_eq!(Tab::from_name("nonsense"), Tab::Theme);
     }
 }

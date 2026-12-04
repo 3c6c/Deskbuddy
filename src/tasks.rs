@@ -398,6 +398,59 @@ pub fn stats(conn: &Connection, today: NaiveDate) -> rusqlite::Result<Stats> {
     Ok(Stats { minutes: seconds / 60, sessions, streak })
 }
 
+/// Tasks finished per day, all time: the Stats grid and its streaks.
+pub fn done_days(conn: &Connection) -> rusqlite::Result<std::collections::BTreeMap<NaiveDate, i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT substr(completed_at, 1, 10), COUNT(*) FROM tasks
+         WHERE status = 'done' AND completed_at IS NOT NULL GROUP BY 1",
+    )?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // a completed_at that doesn't parse is left off the grid rather than failing it
+    Ok(rows.into_iter().filter_map(|(d, n)| Some((NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()?, n))).collect())
+}
+
+/// The tasks finished on `day`, earliest first.
+pub fn done_on(conn: &Connection, day: NaiveDate) -> rusqlite::Result<Vec<Task>> {
+    query_tasks(conn, "WHERE status = 'done' AND substr(completed_at, 1, 10) = ?1 ORDER BY completed_at", Some(day))
+}
+
+/// Focus seconds and completed sessions from `from` to `to`, both days included.
+pub fn focus_between(conn: &Connection, from: NaiveDate, to: NaiveDate) -> rusqlite::Result<(i64, i64)> {
+    conn.query_row(
+        "SELECT COALESCE(SUM(seconds), 0), COALESCE(SUM(completed), 0) FROM sessions
+         WHERE substr(started_at, 1, 10) BETWEEN ?1 AND ?2",
+        params![from.to_string(), to.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
+/// The Stats tab's status line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Not done.
+    pub open: i64,
+    /// Not done, due before today.
+    pub overdue: i64,
+    /// Not done reminders that haven't fired yet.
+    pub reminders: i64,
+    /// Done, all time.
+    pub done: i64,
+}
+
+pub fn counts(conn: &Connection, today: NaiveDate) -> rusqlite::Result<Counts> {
+    conn.query_row(
+        "SELECT COALESCE(SUM(status != 'done'), 0),
+                COALESCE(SUM(status != 'done' AND due_date < ?1), 0),
+                COALESCE(SUM(status != 'done' AND kind = 'reminder' AND reminded = 0), 0),
+                COALESCE(SUM(status = 'done'), 0)
+         FROM tasks",
+        params![today.to_string()],
+        |r| Ok(Counts { open: r.get(0)?, overdue: r.get(1)?, reminders: r.get(2)?, done: r.get(3)? }),
+    )
+}
+
 /// Split a newest-first session list into days. A session whose start doesn't parse as
 /// `YYYY-MM-DD` is dropped rather than failing the view.
 fn group_by_day(sessions: Vec<Session>) -> Vec<Day> {
@@ -448,6 +501,67 @@ pub fn get_int(conn: &Connection, key: &str, default: i64) -> i64 {
 mod tests {
     use super::*;
     use chrono::Duration;
+
+    fn day(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    /// A task finished at `at`, and one still open, due `due`.
+    fn seed(conn: &Connection, title: &str, done_at: Option<&str>, due: Option<&str>) {
+        let t = add(conn, title, "pomodoro").unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = CASE WHEN ?1 IS NULL THEN 'planned' ELSE 'done' END,
+             completed_at = ?1, due_date = ?2 WHERE id = ?3",
+            params![done_at, due, t.id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn done_days_counts_finished_tasks_per_day() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "a", Some("2026-12-01T09:00:00"), None);
+        seed(&conn, "b", Some("2026-12-01T17:30:00"), None);
+        seed(&conn, "c", Some("2026-12-03T08:00:00"), None);
+        seed(&conn, "open", None, None);
+        let days = done_days(&conn).unwrap();
+        assert_eq!(days.into_iter().collect::<Vec<_>>(), [(day("2026-12-01"), 2), (day("2026-12-03"), 1)]);
+    }
+
+    #[test]
+    fn done_on_lists_one_days_finished_tasks_in_order() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "late", Some("2026-12-01T17:30:00"), None);
+        seed(&conn, "early", Some("2026-12-01T09:00:00"), None);
+        seed(&conn, "other day", Some("2026-12-02T09:00:00"), None);
+        let titles: Vec<String> = done_on(&conn, day("2026-12-01")).unwrap().into_iter().map(|t| t.title).collect();
+        assert_eq!(titles, ["early", "late"]);
+    }
+
+    #[test]
+    fn focus_between_sums_sessions_in_the_date_range() {
+        let conn = open_in_memory().unwrap();
+        add_session(&conn, None, "2026-11-30T10:00:00", "", 1500, true).unwrap();
+        add_session(&conn, None, "2026-12-01T10:00:00", "", 1500, true).unwrap();
+        add_session(&conn, None, "2026-12-02T10:00:00", "", 600, false).unwrap();
+        add_session(&conn, None, "2026-12-03T10:00:00", "", 1500, true).unwrap();
+        // inclusive both ends; a stopped-early session counts its time, not as a session
+        assert_eq!(focus_between(&conn, day("2026-12-01"), day("2026-12-02")).unwrap(), (2100, 1));
+    }
+
+    #[test]
+    fn counts_split_tasks_by_status() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "done", Some("2026-12-01T09:00:00"), None);
+        seed(&conn, "overdue", None, Some("2026-12-04"));
+        seed(&conn, "due today", None, Some("2026-12-05"));
+        seed(&conn, "someday", None, None);
+        add_with(&conn, "ring", "reminder", "", Some(day("2026-12-06")), NaiveTime::from_hms_opt(9, 0, 0)).unwrap();
+        let rang = add_with(&conn, "rang", "reminder", "", Some(day("2026-12-05")), NaiveTime::from_hms_opt(8, 0, 0)).unwrap();
+        mark_reminded(&conn, rang.id).unwrap();
+        let c = counts(&conn, day("2026-12-05")).unwrap();
+        assert_eq!(c, Counts { open: 5, overdue: 1, reminders: 1, done: 1 });
+    }
 
     fn db() -> Connection {
         open_in_memory().unwrap()
