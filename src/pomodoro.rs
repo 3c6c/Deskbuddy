@@ -96,6 +96,18 @@ impl Pomodoro {
         self.begin(Phase::Focus)
     }
 
+    pub fn pause(&mut self) {
+        if self.state == State::Running {
+            self.state = State::Paused;
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if self.state == State::Paused {
+            self.state = State::Running;
+        }
+    }
+
     /// Advance the clock. One call may cross several phases; every event comes back in order.
     pub fn tick(&mut self, elapsed: Duration) -> Vec<Event> {
         let mut events = Vec::new();
@@ -257,6 +269,28 @@ mod tests {
         p.tick(mins(25));
         assert_eq!(p.tick(mins(15)), vec![Event::BreakEnded(Phase::LongBreak)]);
         assert_eq!((p.state(), p.phase(), p.round()), (State::Idle, Phase::Focus, 1));
+    }
+
+    #[test]
+    fn pause_freezes_the_countdown_and_resume_continues_it() {
+        let mut p = running();
+        p.tick(mins(5));
+        p.pause();
+        assert_eq!(p.state(), State::Paused);
+        assert!(p.tick(mins(30)).is_empty());
+        assert_eq!(p.remaining(), mins(20));
+        p.resume();
+        assert_eq!(p.state(), State::Running);
+        assert_eq!(p.tick(mins(20)), vec![focus_done(1500), Event::PhaseStarted(Phase::ShortBreak)]);
+    }
+
+    #[test]
+    fn start_is_ignored_while_running_or_paused() {
+        let mut p = running();
+        assert!(p.start().is_empty());
+        p.pause();
+        assert!(p.start().is_empty());
+        assert_eq!((p.state(), p.round()), (State::Paused, 1));
     }
 
 }
