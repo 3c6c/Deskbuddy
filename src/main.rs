@@ -96,6 +96,9 @@ struct App {
     menu: Option<(egui::Pos2, bool)>,
     /// Whether dunst is paused for the running focus, and by whom.
     dnd: Dnd,
+    /// For asking X how long since the last key or mouse input; None without X.
+    x: Option<(x11rb::rust_connection::RustConnection, u32)>,
+    idle_check: Instant,
 }
 
 impl App {
@@ -143,6 +146,11 @@ impl App {
             next_reminder: None,
             menu: None,
             dnd: Dnd::Off,
+            x: x11rb::connect(None).ok().map(|(conn, screen)| {
+                let root = x11rb::connection::Connection::setup(&conn).roots[screen].root;
+                (conn, root)
+            }),
+            idle_check: Instant::now(),
         })
     }
 
@@ -338,6 +346,29 @@ impl App {
         }
     }
 
+    /// Once a second during a running focus: away (no input) for 5 minutes pauses it,
+    /// and those minutes don't count as focus.
+    fn away_check(&mut self) {
+        let focusing = self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus;
+        if !focusing || self.idle_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.idle_check = Instant::now();
+        let Some(idle) = self.idle() else { return };
+        if idle >= AWAY && self.pomo.away(idle) {
+            let body = format!("You were away {} min, so it doesn't count. Press Space to resume.", idle.as_secs() / 60);
+            Self::notify("Focus paused", &body);
+            self.tray_phase();
+        }
+    }
+
+    fn idle(&self) -> Option<Duration> {
+        use x11rb::protocol::screensaver::ConnectionExt;
+        let (conn, root) = self.x.as_ref()?;
+        let info = conn.screensaver_query_info(*root).ok()?.reply().ok()?;
+        Some(Duration::from_millis(info.ms_since_user_input.into()))
+    }
+
     /// Pause dunst while a focus runs, when the setting allows.
     fn do_not_disturb(&mut self) {
         let focusing = self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus;
@@ -423,6 +454,9 @@ const CHIME: &str = "/usr/share/sounds/freedesktop/stereo/complete.oga";
 /// Fire-and-forget with null stdio — a pipe could be held open forever — but reaped:
 /// DeskBuddy lives for days, and an unreaped child lingers as a zombie. False if it
 /// could not start.
+/// No input for this long pauses a running focus.
+const AWAY: Duration = Duration::from_secs(300);
+
 /// Do Not Disturb, as far as DeskBuddy is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dnd {
@@ -632,6 +666,7 @@ impl eframe::App for App {
         });
         self.handle(events);
         self.reminder_actions();
+        self.away_check();
         self.do_not_disturb();
 
         // keep frames coming while a phase runs, hidden or not: that is what keeps the

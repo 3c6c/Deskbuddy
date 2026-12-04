@@ -10,4 +10,4 @@ image = "0.25"
 rfd = "0.15"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1"
-x11rb = "0.14.0"
+x11rb = { version = "0.14.0", features = ["screensaver"] }

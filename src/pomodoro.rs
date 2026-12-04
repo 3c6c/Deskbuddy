@@ -117,6 +117,17 @@ impl Pomodoro {
         }
     }
 
+    /// The user was away for `idle` during a running focus: pause it and give that time
+    /// back, so it isn't counted as focus. True when it paused.
+    pub fn away(&mut self, idle: Duration) -> bool {
+        if self.state != State::Running || self.phase != Phase::Focus {
+            return false;
+        }
+        self.state = State::Paused;
+        self.remaining = (self.remaining + idle).min(self.total);
+        true
+    }
+
     /// End the current phase now: a focus counts as abandoned, a break as over.
     pub fn skip(&mut self) -> Vec<Event> {
         match self.state {
@@ -232,6 +243,33 @@ mod tests {
         let mut p = Pomodoro::new(settings());
         p.start();
         p
+    }
+
+    #[test]
+    fn away_pauses_a_focus_and_gives_the_idle_time_back() {
+        let mut p = running();
+        p.tick(mins(12));
+        assert!(p.away(mins(5)));
+        assert_eq!(p.state(), State::Paused);
+        assert_eq!(p.remaining(), mins(18), "13 left + 5 given back");
+        assert!(!p.away(mins(5)), "already paused");
+    }
+
+    #[test]
+    fn away_never_gives_back_more_than_the_phase() {
+        let mut p = running();
+        p.tick(mins(2));
+        p.away(mins(9));
+        assert_eq!(p.remaining(), mins(25));
+    }
+
+    #[test]
+    fn away_leaves_breaks_alone() {
+        let mut p = running();
+        p.tick(mins(25));
+        assert_eq!(p.phase(), Phase::ShortBreak);
+        assert!(!p.away(mins(5)));
+        assert_eq!(p.state(), State::Running);
     }
 
     fn focus_done(seconds: u32) -> Event {
