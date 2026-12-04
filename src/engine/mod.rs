@@ -2,3 +2,4 @@
 //! The config safety contract lives in `edit.rs`. See docs/superpowers/specs/.
 
 pub mod color;
+pub mod extract;
