@@ -1,5 +1,7 @@
-//! The three tabs, plus the mapping from the engine's palette onto egui.
+//! The three tabs, the mapping from the engine's palette onto egui, and the shared look:
+//! style pass, glass cards, buttons, segmented switches and painted icons.
 
+pub mod backdrop;
 pub mod pomodoro;
 pub mod tasks;
 pub mod theme;
@@ -58,8 +60,11 @@ impl Palette {
 /// repaints the desktop reads as broken. Called at startup and after each apply.
 pub fn apply_palette(ctx: &egui::Context, p: &Palette) {
     let mut v = if p.light { egui::Visuals::light() } else { egui::Visuals::dark() };
-    v.panel_fill = p.bg;
-    v.window_fill = p.surface;
+    // panels are see-through: the backdrop and the glass cards carry the background
+    v.panel_fill = egui::Color32::TRANSPARENT;
+    // dialogs, popups and the cards' base: opaque theme background
+    v.window_fill = p.bg;
+    v.window_rounding = egui::Rounding::same(12.0);
     v.extreme_bg_color = p.surface;
     v.faint_bg_color = p.border;
     v.code_bg_color = p.surface;
@@ -78,10 +83,101 @@ pub fn apply_palette(ctx: &egui::Context, p: &Palette) {
         w.weak_bg_fill = p.surface;
         w.bg_fill = p.surface;
     }
+    v.widgets.hovered.weak_bg_fill = p.surface.lerp_to_gamma(p.accent, 0.25);
+    v.widgets.active.weak_bg_fill = p.surface.lerp_to_gamma(p.accent, 0.4);
     v.widgets.hovered.bg_stroke.color = p.accent;
     v.widgets.active.bg_stroke.color = p.accent;
+    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.rounding = egui::Rounding::same(8.0);
+    }
     // both themes, so nothing flips back to the stock palette
     ctx.all_styles_mut(|s| s.visuals = v.clone());
+}
+
+/// Type sizes and spacing, palette or not. Called once at startup.
+pub fn apply_style(ctx: &egui::Context) {
+    use egui::{FontFamily::Proportional, FontId, TextStyle};
+    ctx.all_styles_mut(|s| {
+        s.text_styles = [
+            (TextStyle::Heading, FontId::new(22.0, Proportional)),
+            (TextStyle::Body, FontId::new(14.0, Proportional)),
+            (TextStyle::Button, FontId::new(14.0, Proportional)),
+            (TextStyle::Small, FontId::new(12.0, Proportional)),
+            (TextStyle::Monospace, FontId::new(13.0, egui::FontFamily::Monospace)),
+        ]
+        .into();
+        s.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        s.spacing.button_padding = egui::vec2(12.0, 6.0);
+    });
+}
+
+/// A glass card: the theme background, mostly opaque, over the blurred backdrop.
+pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let v = ui.visuals();
+    egui::Frame::none()
+        .fill(v.window_fill.gamma_multiply(0.78))
+        .stroke(egui::Stroke::new(1.0_f32, v.text_color().gamma_multiply(0.1)))
+        .rounding(12.0)
+        .inner_margin(12.0)
+        .show(ui, add)
+        .inner
+}
+
+/// The accent-filled button for a screen's main action.
+pub fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let v = ui.visuals();
+    let (fill, on) = (v.selection.bg_fill, v.selection.stroke.color);
+    ui.add(egui::Button::new(egui::RichText::new(text).size(16.0).color(on)).fill(fill).min_size(egui::vec2(120.0, 36.0)))
+}
+
+/// Joined toggle buttons; the selected one is accent-filled. Returns the clicked index.
+pub fn segmented(ui: &mut egui::Ui, options: &[&str], selected: usize) -> Option<usize> {
+    let on = ui.visuals().selection.stroke.color;
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (i, label) in options.iter().enumerate() {
+            let text = if i == selected { egui::RichText::new(*label).color(on) } else { egui::RichText::new(*label) };
+            if ui.add(egui::Button::new(text).selected(i == selected).min_size(egui::vec2(0.0, 28.0))).clicked() {
+                clicked = Some(i);
+            }
+        }
+    });
+    clicked
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Palette,
+    Clock,
+    Check,
+    Bell,
+}
+
+/// Small line icons, drawn instead of emoji: egui's emoji fonts lack most of them.
+pub fn icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.6_f32, color);
+    let at = |x: f32, y: f32| center + egui::vec2(x, y);
+    match icon {
+        Icon::Palette => {
+            painter.circle_stroke(center, 7.0, stroke);
+            for (x, y) in [(-3.0, -2.5), (2.5, -3.0), (3.5, 2.0)] {
+                painter.circle_filled(at(x, y), 1.4, color);
+            }
+        }
+        Icon::Clock => {
+            painter.circle_stroke(center, 7.0, stroke);
+            painter.line_segment([center, at(0.0, -4.5)], stroke);
+            painter.line_segment([center, at(3.5, 0.0)], stroke);
+        }
+        Icon::Check => {
+            painter.add(egui::Shape::line(vec![at(-6.0, 0.0), at(-2.0, 4.5), at(6.0, -5.0)], stroke));
+        }
+        Icon::Bell => {
+            painter.add(egui::Shape::line(vec![at(-5.0, 3.0), at(-4.0, -2.0), at(0.0, -5.0), at(4.0, -2.0), at(5.0, 3.0), at(-5.0, 3.0)], stroke));
+            painter.circle_filled(at(0.0, 5.0), 1.3, color);
+        }
+    }
 }
 
 #[cfg(test)]
