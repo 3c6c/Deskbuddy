@@ -152,6 +152,7 @@ fn settings(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection) {
     let (mut focus, mut short, mut long) = (s.focus.as_secs(), s.short.as_secs(), s.long.as_secs());
     let mut rounds = s.rounds;
     let mut sound = tasks::get_setting(db, "sound").as_deref() != Some("off");
+    let mut dnd = tasks::get_setting(db, "dnd").as_deref() != Some("off");
     egui::Grid::new("pomo-settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
         for (label, secs) in [("Focus", &mut focus), ("Short break", &mut short), ("Long break", &mut long)] {
             ui.label(label);
@@ -169,6 +170,11 @@ fn settings(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection) {
         ui.label("Sound");
         if ui.checkbox(&mut sound, "Chime when a phase ends").changed() {
             let _ = tasks::set_setting(db, "sound", if sound { "on" } else { "off" });
+        }
+        ui.end_row();
+        ui.label("Notifications");
+        if ui.checkbox(&mut dnd, "Do Not Disturb while focusing").changed() {
+            let _ = tasks::set_setting(db, "dnd", if dnd { "on" } else { "off" });
         }
         ui.end_row();
     });

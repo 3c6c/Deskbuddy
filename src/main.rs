@@ -23,6 +23,8 @@ struct Shared {
     quit: AtomicBool,
     /// Where the tray icon was right-clicked, in screen pixels: open the menu there.
     menu_at: Mutex<Option<(i16, i16)>>,
+    /// Reminder notifications answered with an action: (task id, snoozed — else done).
+    reminder_actions: Mutex<Vec<(i64, bool)>>,
     /// `tray::IDLE`, `tray::FOCUS` or `tray::BREAK`
     phase: AtomicU8,
     ctx: Mutex<Option<egui::Context>>,
@@ -92,6 +94,8 @@ struct App {
     next_reminder: Option<chrono::NaiveDateTime>,
     /// The tray menu's top-left while it is open, and whether it has had focus yet.
     menu: Option<(egui::Pos2, bool)>,
+    /// Whether dunst is paused for the running focus, and by whom.
+    dnd: Dnd,
 }
 
 impl App {
@@ -111,6 +115,11 @@ impl App {
             rounds: tasks::get_int(&db, "pomo_rounds", 4).max(1) as u32,
         };
         let theme = ui::theme::ThemeTab::new(&db);
+        // dunst still at our level means DeskBuddy died mid-focus: don't keep holding
+        // the user's notifications
+        if dunst_level() == Some(DND_LEVEL) {
+            set_dunst_level(0);
+        }
         Ok(App {
             shared,
             visible,
@@ -133,6 +142,7 @@ impl App {
             reminder_check: Instant::now() - Duration::from_secs(2),
             next_reminder: None,
             menu: None,
+            dnd: Dnd::Off,
         })
     }
 
@@ -178,9 +188,14 @@ impl App {
         let now = chrono::Local::now().naive_local();
         if self.reminder_check.elapsed() >= Duration::from_secs(1) {
             self.reminder_check = Instant::now();
-            for t in tasks::due_reminders(&self.db, now).unwrap_or_default() {
+            let due = tasks::due_reminders(&self.db, now).unwrap_or_else(|e| {
+                // said, not swallowed: an unreadable row once silenced every reminder
+                self.db_error = Some(format!("reminders not checked: {e}"));
+                Vec::new()
+            });
+            for t in due {
                 let body = if t.notes.trim().is_empty() { t.title.clone() } else { format!("{} — {}", t.title, t.notes.trim()) };
-                Self::notify(reminder_head(t.remind_at(), self.started), &body);
+                self.notify_reminder(t.id, reminder_head(t.remind_at(), self.started), &body);
                 self.chime();
                 // unmarked, it would fire again every second
                 if let Err(e) = tasks::mark_reminded(&self.db, t.id) {
@@ -279,6 +294,61 @@ impl App {
         }
     }
 
+    /// A reminder stays up (critical: dunst also shows it through Do Not Disturb) with
+    /// Snooze and Done actions; the answer comes back through `Shared`, as it may come
+    /// long after.
+    fn notify_reminder(&self, id: i64, head: &str, body: &str) {
+        let child = Command::new("notify-send")
+            .args(["-a", "DeskBuddy", "-u", "critical", "-A", "snooze=Snooze 10 min", "-A", "done=Done", head, body])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(child) = child else {
+            eprintln!("desk-buddy: notify-send not found, skipped");
+            return;
+        };
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let Ok(out) = child.wait_with_output() else { return };
+            let snoozed = match String::from_utf8_lossy(&out.stdout).trim() {
+                "snooze" => true,
+                "done" => false,
+                _ => return, // dismissed or expired
+            };
+            shared.reminder_actions.lock().unwrap().push((id, snoozed));
+            shared.repaint();
+        });
+    }
+
+    /// Apply what was picked on reminder notifications.
+    fn reminder_actions(&mut self) {
+        let actions = std::mem::take(&mut *self.shared.reminder_actions.lock().unwrap());
+        for (id, snoozed) in actions {
+            let result = if snoozed {
+                tasks::snooze(&self.db, id, snooze_at(chrono::Local::now().naive_local()))
+            } else {
+                tasks::set_done(&self.db, id, true)
+            };
+            if let Err(e) = result {
+                self.db_error = Some(format!("reminder not updated: {e}"));
+            }
+            // look for the next reminder now: a snooze may be the soonest
+            self.reminder_check = Instant::now() - Duration::from_secs(2);
+        }
+    }
+
+    /// Pause dunst while a focus runs, when the setting allows.
+    fn do_not_disturb(&mut self) {
+        let focusing = self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus;
+        let enabled = || tasks::get_setting(&self.db, "dnd").as_deref() != Some("off");
+        let (next, level) = dnd(self.dnd, focusing, enabled(), dunst_level);
+        if let Some(level) = level {
+            set_dunst_level(level);
+        }
+        self.dnd = next;
+    }
+
     fn notify(head: &str, body: &str) {
         if !spawn_reaped("notify-send", &["-a", "DeskBuddy", head, body]) {
             eprintln!("desk-buddy: notify-send not found, skipped");
@@ -353,6 +423,54 @@ const CHIME: &str = "/usr/share/sounds/freedesktop/stereo/complete.oga";
 /// Fire-and-forget with null stdio — a pipe could be held open forever — but reaped:
 /// DeskBuddy lives for days, and an unreaped child lingers as a zombie. False if it
 /// could not start.
+/// Do Not Disturb, as far as DeskBuddy is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dnd {
+    Off,
+    /// We paused dunst: undo it when the focus stops.
+    Ours,
+    /// Not pausing this focus (setting off, no dunst, or already paused by someone else).
+    Skip,
+}
+
+/// dunst's pause level while focusing: holds normal notifications (they get through from
+/// 30, this setup's `override_pause_level`) and lets critical ones (60) — reminders — through.
+const DND_LEVEL: u32 = 50;
+
+/// The next DND state and, when dunst's level should change, the level to set.
+/// `level` reads dunst's current one; it's only asked when a focus starts.
+fn dnd(state: Dnd, focusing: bool, enabled: bool, level: impl FnOnce() -> Option<u32>) -> (Dnd, Option<u32>) {
+    match (state, focusing) {
+        (Dnd::Off, true) if !enabled => (Dnd::Skip, None),
+        (Dnd::Off, true) => match level() {
+            Some(0) => (Dnd::Ours, Some(DND_LEVEL)),
+            _ => (Dnd::Skip, None),
+        },
+        (Dnd::Ours, false) => (Dnd::Off, Some(0)),
+        (Dnd::Skip, false) => (Dnd::Off, None),
+        (state, _) => (state, None),
+    }
+}
+
+fn dunst_level() -> Option<u32> {
+    let out = Command::new("dunstctl").arg("get-pause-level").stderr(Stdio::null()).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+fn set_dunst_level(level: u32) {
+    if !spawn_reaped("dunstctl", &["set-pause-level", &level.to_string()]) {
+        eprintln!("desk-buddy: dunstctl not found, Do Not Disturb skipped");
+    }
+}
+
+/// Ten minutes on, rounded up to a whole minute (reminder times are HH:MM).
+fn snooze_at(now: chrono::NaiveDateTime) -> chrono::NaiveDateTime {
+    use chrono::Timelike;
+    let at = now + chrono::Duration::minutes(10);
+    let whole = at.with_second(0).unwrap().with_nanosecond(0).unwrap();
+    if whole < at { whole + chrono::Duration::minutes(1) } else { whole }
+}
+
 fn spawn_reaped(program: &str, args: &[&str]) -> bool {
     match Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         Ok(mut child) => {
@@ -513,6 +631,8 @@ impl eframe::App for App {
             Tab::Tasks => self.tasks_tab.show(ctx, ui, &self.db, tasks::today(), colors, self.db_error.as_deref()),
         });
         self.handle(events);
+        self.reminder_actions();
+        self.do_not_disturb();
 
         // keep frames coming while a phase runs, hidden or not: that is what keeps the
         // clock going when the window is not on screen
@@ -526,6 +646,7 @@ impl eframe::App for App {
         // a focus phase cut short by quitting is logged like any other abandoned one
         let events = self.pomo.reset();
         self.handle(events);
+        self.do_not_disturb();
     }
 }
 
@@ -550,6 +671,7 @@ fn main() -> Result<(), String> {
         start_pause: AtomicBool::new(false),
         quit: AtomicBool::new(false),
         menu_at: Mutex::new(None),
+        reminder_actions: Mutex::new(Vec::new()),
         phase: AtomicU8::new(tray::IDLE),
         ctx: Mutex::new(None),
     });
@@ -605,6 +727,29 @@ mod tests {
         assert_eq!(menu_labels(true, State::Idle), ["Hide window", "Start timer", "Quit DeskBuddy"]);
         assert_eq!(menu_labels(false, State::Running), ["Show window", "Pause timer", "Quit DeskBuddy"]);
         assert_eq!(menu_labels(false, State::Paused)[1], "Resume timer");
+    }
+
+    #[test]
+    fn do_not_disturb_pauses_dunst_only_if_nobody_else_had() {
+        // a focus starts, dunst unpaused: pause it, and own that
+        assert_eq!(dnd(Dnd::Off, true, true, || Some(0)), (Dnd::Ours, Some(DND_LEVEL)));
+        // the user had paused dunst: leave it, and don't ask again this focus
+        assert_eq!(dnd(Dnd::Off, true, true, || Some(100)), (Dnd::Skip, None));
+        assert_eq!(dnd(Dnd::Off, true, true, || None), (Dnd::Skip, None), "no dunstctl");
+        assert_eq!(dnd(Dnd::Off, true, false, || unreachable!()), (Dnd::Skip, None), "setting off");
+        assert_eq!(dnd(Dnd::Ours, true, true, || unreachable!()), (Dnd::Ours, None), "already paused");
+        // the focus ends: restore only what we changed
+        assert_eq!(dnd(Dnd::Ours, false, true, || unreachable!()), (Dnd::Off, Some(0)));
+        assert_eq!(dnd(Dnd::Skip, false, true, || unreachable!()), (Dnd::Off, None));
+        assert_eq!(dnd(Dnd::Off, false, true, || unreachable!()), (Dnd::Off, None));
+    }
+
+    #[test]
+    fn a_snooze_lands_ten_minutes_on_rounded_up_to_the_minute() {
+        let at = |s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").unwrap();
+        assert_eq!(snooze_at(at("2026-12-05T15:45:00")), at("2026-12-05T15:55:00"));
+        assert_eq!(snooze_at(at("2026-12-05T15:45:20")), at("2026-12-05T15:56:00"));
+        assert_eq!(snooze_at(at("2026-12-05T23:55:30")), at("2026-12-06T00:06:00"));
     }
 
     #[test]
