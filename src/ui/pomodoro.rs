@@ -108,26 +108,35 @@ pub fn show(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection, palette: &O
             ui.separator();
             egui::CollapsingHeader::new("Settings").show(ui, |ui| {
                 let s = pomo.settings();
-                let (mut focus, mut short, mut long) = (mins(s.focus), mins(s.short), mins(s.long));
+                // the drags are in seconds — sub-minute durations make short test cycles possible
+                let (mut focus, mut short, mut long) = (
+                    s.focus.as_secs() as i64,
+                    s.short.as_secs() as i64,
+                    s.long.as_secs() as i64,
+                );
                 let mut rounds = s.rounds as i64;
+                let clock = |v: f64, _: RangeInclusive<usize>| {
+                    let v = v as i64;
+                    if v % 60 == 0 { format!("{} min", v / 60) } else { format!("{}:{:02}", v / 60, v % 60) }
+                };
                 egui::Grid::new("pomo-settings").num_columns(2).show(ui, |ui| {
                     ui.label("Focus");
-                    ui.add(egui::DragValue::new(&mut focus).range(1..=120).suffix(" min"));
+                    ui.add(egui::DragValue::new(&mut focus).range(10..=7200).speed(30).custom_formatter(clock));
                     ui.end_row();
                     ui.label("Short break");
-                    ui.add(egui::DragValue::new(&mut short).range(1..=120).suffix(" min"));
+                    ui.add(egui::DragValue::new(&mut short).range(10..=7200).speed(30).custom_formatter(clock));
                     ui.end_row();
                     ui.label("Long break");
-                    ui.add(egui::DragValue::new(&mut long).range(1..=120).suffix(" min"));
+                    ui.add(egui::DragValue::new(&mut long).range(10..=7200).speed(30).custom_formatter(clock));
                     ui.end_row();
                     ui.label("Rounds");
                     ui.add(egui::DragValue::new(&mut rounds).range(1..=12));
                     ui.end_row();
                 });
                 let new = Settings {
-                    focus: Duration::from_secs(u64::try_from(focus).unwrap_or(1).max(1) * 60),
-                    short: Duration::from_secs(u64::try_from(short).unwrap_or(1).max(1) * 60),
-                    long: Duration::from_secs(u64::try_from(long).unwrap_or(1).max(1) * 60),
+                    focus: Duration::from_secs(u64::try_from(focus).unwrap_or(10).max(10)),
+                    short: Duration::from_secs(u64::try_from(short).unwrap_or(10).max(10)),
+                    long: Duration::from_secs(u64::try_from(long).unwrap_or(10).max(10)),
                     rounds: u32::try_from(rounds).unwrap_or(1).max(1),
                 };
                 if new != s {
@@ -140,10 +149,6 @@ pub fn show(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection, palette: &O
             ui.centered_and_justified(|ui| ring(ui, pomo, palette));
         });
     }
-
-fn mins(d: Duration) -> i64 {
-    (d.as_secs() / 60) as i64
-}
 
 fn save_settings(db: &Connection, s: Settings) {
     for (key, value) in [("pomo_focus_sec", s.focus.as_secs()), ("pomo_short_sec", s.short.as_secs()), ("pomo_long_sec", s.long.as_secs())] {
