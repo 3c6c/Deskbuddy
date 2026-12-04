@@ -39,6 +39,11 @@ impl Default for Settings {
     }
 }
 
+/// A focus phase is worth a session row when it completed, or ran a minute.
+pub fn loggable(completed: bool, seconds: u32) -> bool {
+    completed || seconds >= 60
+}
+
 pub struct Pomodoro {
     settings: Settings,
     state: State,
@@ -86,6 +91,10 @@ impl Pomodoro {
 
     pub fn rounds(&self) -> u32 {
         self.settings.rounds
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings
     }
 
     pub fn start(&mut self) -> Vec<Event> {
@@ -139,6 +148,15 @@ impl Pomodoro {
             self.remaining -= left;
         }
         events
+    }
+
+    /// Durations apply to phases started from now on; `rounds` is read when a focus ends.
+    pub fn set_settings(&mut self, s: Settings) {
+        self.settings = sane(s);
+        if self.state == State::Idle {
+            self.remaining = self.settings.focus;
+            self.total = self.remaining;
+        }
     }
 
     fn begin(&mut self, phase: Phase) -> Vec<Event> {
@@ -387,6 +405,60 @@ mod tests {
         assert_eq!(p.phase(), Phase::ShortBreak);
         assert!(p.reset().is_empty());
         assert_eq!((p.state(), p.round()), (State::Idle, 1));
+    }
+
+    #[test]
+    fn new_settings_apply_to_later_phases_and_leave_the_running_one_alone() {
+        let mut p = running();
+        p.tick(mins(5));
+        p.set_settings(Settings { focus: mins(50), short: mins(10), long: mins(30), rounds: 3 });
+        assert_eq!(p.remaining(), mins(20));
+        assert_eq!(
+            p.tick(mins(20)),
+            vec![focus_done(1500), Event::PhaseStarted(Phase::ShortBreak)]
+        );
+        assert_eq!(p.remaining(), mins(10));
+        assert_eq!(p.rounds(), 3);
+    }
+
+    #[test]
+    fn new_settings_while_idle_change_the_upcoming_focus() {
+        let mut p = Pomodoro::new(settings());
+        p.set_settings(Settings { focus: mins(50), ..settings() });
+        assert_eq!((p.remaining(), p.total()), (mins(50), mins(50)));
+    }
+
+    #[test]
+    fn shrinking_the_rounds_makes_the_current_round_the_last() {
+        let mut p = running();
+        p.set_settings(Settings { rounds: 1, ..settings() });
+        let events = p.tick(mins(25));
+        assert_eq!(events[1], Event::PhaseStarted(Phase::LongBreak));
+    }
+
+    #[test]
+    fn zero_durations_cannot_spin_forever() {
+        let zero = Duration::ZERO;
+        let mut p = Pomodoro::new(Settings { focus: zero, short: zero, long: zero, rounds: 0 });
+        assert_eq!(p.rounds(), 1);
+        p.start();
+        assert_eq!(p.tick(Duration::from_secs(3600)).len(), 3);
+        assert_eq!(p.state(), State::Idle);
+    }
+
+    #[test]
+    fn a_focus_is_logged_when_complete_or_at_least_a_minute_long() {
+        assert!(loggable(true, 0));
+        assert!(!loggable(false, 59));
+        assert!(loggable(false, 60));
+    }
+
+    #[test]
+    fn default_settings_are_25_5_and_15_minutes_times_4() {
+        assert_eq!(
+            Settings::default(),
+            Settings { focus: mins(25), short: mins(5), long: mins(15), rounds: 4 }
+        );
     }
 
 }
