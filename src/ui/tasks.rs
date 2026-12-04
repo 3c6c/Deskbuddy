@@ -39,8 +39,8 @@ struct Draft {
     notes: String,
     due: Option<NaiveDate>,
     reminder: bool,
-    /// (hour, minute); used for reminders only.
-    time: (u32, u32),
+    /// Used for reminders only.
+    time: TimeInput,
     pick: Pick,
     confirm_delete: bool,
 }
@@ -53,8 +53,8 @@ pub struct TasksTab {
     add_kind: String,
     add_notes: String,
     add_due: Option<NaiveDate>,
-    /// (hour, minute) of a new reminder.
-    add_time: (u32, u32),
+    /// The time of a new reminder.
+    add_time: TimeInput,
     add_pick: Pick,
     /// Where the last added task went, e.g. "Added to Upcoming · Dec 9".
     added: Option<String>,
@@ -150,7 +150,7 @@ impl TasksTab {
                     if i == 1 {
                         let (date, time) = default_reminder(chrono::Local::now().naive_local());
                         self.add_due = Some(date);
-                        self.add_time = time;
+                        self.add_time = TimeInput::from(time);
                     }
                 }
                 submit |= primary(ui, "Add").clicked();
@@ -163,7 +163,7 @@ impl TasksTab {
                 date_button(ui, today, &mut self.add_due, &mut self.add_pick, !reminder);
                 if reminder {
                     ui.label("Time");
-                    time_input(ui, "add-time", &mut self.add_time);
+                    time_input(ui, &mut self.add_time);
                 }
                 ui.add(egui::TextEdit::singleline(&mut self.add_notes).hint_text("Notes (optional)").desired_width(ui.available_width()));
             });
@@ -184,7 +184,14 @@ impl TasksTab {
             self.err = Some("Pick a date for the reminder".into());
             return;
         }
-        let time = NaiveTime::from_hms_opt(self.add_time.0, self.add_time.1, 0).filter(|_| reminder);
+        let time = match (reminder, self.add_time.value()) {
+            (false, _) => None,
+            (true, Some(t)) => Some(t),
+            (true, None) => {
+                self.err = Some("Enter the time: hour 1–12, minute 0–59".into());
+                return;
+            }
+        };
         match tasks::add_with(db, &self.add, &self.add_kind, &self.add_notes, self.add_due, time) {
             Ok(t) => {
                 self.view = landing(t.due, today);
@@ -196,7 +203,7 @@ impl TasksTab {
                 if reminder {
                     let (date, time) = default_reminder(chrono::Local::now().naive_local());
                     self.add_due = Some(date);
-                    self.add_time = time;
+                    self.add_time = TimeInput::from(time);
                 } else {
                     self.add_due = None;
                 }
@@ -280,7 +287,7 @@ impl TasksTab {
             notes: t.notes.clone(),
             due: t.due,
             reminder: t.kind == "reminder",
-            time: t.remind_time.map(|x| (x.hour(), x.minute())).unwrap_or((9, 0)),
+            time: TimeInput::from(t.remind_time.unwrap_or(NaiveTime::MIN + chrono::Duration::hours(9))),
             pick: Pick::default(),
             confirm_delete: false,
         });
@@ -312,17 +319,17 @@ impl TasksTab {
                         ui.end_row();
                         if d.reminder {
                             ui.label("Time");
-                            ui.horizontal(|ui| time_input(ui, "edit-time", &mut d.time));
+                            ui.horizontal(|ui| time_input(ui, &mut d.time));
                             ui.end_row();
                         }
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
                     // a reminder needs its date: without one it could never fire
-                    let ready = !d.title.trim().is_empty() && (!d.reminder || d.due.is_some());
+                    let ready = !d.title.trim().is_empty() && (!d.reminder || (d.due.is_some() && d.time.value().is_some()));
                     if ui.add_enabled_ui(ready, |ui| primary(ui, "Save")).inner.clicked() {
                         self.err = None;
-                        let time = NaiveTime::from_hms_opt(d.time.0, d.time.1, 0).filter(|_| d.reminder);
+                        let time = d.time.value().filter(|_| d.reminder);
                         match tasks::update(db, d.id, &d.title, &d.notes, d.due, time) {
                             Ok(()) => close = true,
                             Err(e) => {
@@ -479,28 +486,67 @@ fn date_button(ui: &mut egui::Ui, today: NaiveDate, due: &mut Option<NaiveDate>,
     }
 }
 
-/// Hour and minute dropdowns (minutes in fives): click and pick, never an invalid time.
-fn time_input(ui: &mut egui::Ui, id: &str, (hour, minute): &mut (u32, u32)) {
-    egui::ComboBox::from_id_salt((id, "hour")).width(48.0).selected_text(format!("{hour:02}")).show_ui(ui, |ui| {
-        for h in 0..24 {
-            ui.selectable_value(hour, h, format!("{h:02}"));
+/// A time as typed: hour (1–12) and minute (0–59) fields and an AM/PM switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeInput {
+    pub hour: String,
+    pub minute: String,
+    pub pm: bool,
+}
+
+impl Default for TimeInput {
+    fn default() -> Self {
+        TimeInput::from(NaiveTime::MIN + chrono::Duration::hours(9))
+    }
+}
+
+impl From<NaiveTime> for TimeInput {
+    fn from(t: NaiveTime) -> Self {
+        let hour = match t.hour() % 12 {
+            0 => 12,
+            h => h,
+        };
+        TimeInput { hour: hour.to_string(), minute: format!("{:02}", t.minute()), pm: t.hour() >= 12 }
+    }
+}
+
+impl TimeInput {
+    /// None until the fields hold a real time; an empty minute means :00.
+    pub fn value(&self) -> Option<NaiveTime> {
+        let hour: u32 = self.hour.trim().parse().ok().filter(|h| (1..=12).contains(h))?;
+        let minute: u32 = match self.minute.trim() {
+            "" => 0,
+            m => m.parse().ok()?,
+        };
+        // 12 AM is midnight, 12 PM noon
+        NaiveTime::from_hms_opt(hour % 12 + if self.pm { 12 } else { 0 }, minute, 0)
+    }
+}
+
+/// Hour : minute and AM | PM. Digits only; a hint shows while the fields aren't a time.
+fn time_input(ui: &mut egui::Ui, t: &mut TimeInput) {
+    for (i, (text, hint)) in [(&mut t.hour, "h"), (&mut t.minute, "mm")].into_iter().enumerate() {
+        if i == 1 {
+            ui.label(":");
         }
-    });
-    ui.label(":");
-    egui::ComboBox::from_id_salt((id, "minute")).width(48.0).selected_text(format!("{minute:02}")).show_ui(ui, |ui| {
-        for m in (0..60).step_by(5) {
-            ui.selectable_value(minute, m, format!("{m:02}"));
-        }
-    });
+        ui.add(egui::TextEdit::singleline(text).desired_width(26.0).char_limit(2).hint_text(hint));
+        text.retain(|c| c.is_ascii_digit());
+    }
+    if let Some(i) = segmented(ui, &["AM", "PM"], usize::from(t.pm)) {
+        t.pm = i == 1;
+    }
+    if t.value().is_none() {
+        ui.label(egui::RichText::new("not a time").small().color(ui.visuals().error_fg_color));
+    }
 }
 
 /// A new reminder's default: an hour from now, rounded up to five minutes. The date moves
 /// on with it past midnight.
-pub fn default_reminder(now: NaiveDateTime) -> (NaiveDate, (u32, u32)) {
+pub fn default_reminder(now: NaiveDateTime) -> (NaiveDate, NaiveTime) {
     let later = now + chrono::Duration::hours(1);
     let up = (5 - later.minute() % 5) % 5;
     let at = later + chrono::Duration::minutes(i64::from(up));
-    (at.date(), (at.hour(), at.minute()))
+    (at.date(), at.time())
 }
 
 /// The list a task with this date shows up in.
@@ -511,11 +557,12 @@ pub fn landing(due: Option<NaiveDate>, today: NaiveDate) -> View {
     }
 }
 
-/// The row's date chip: "today", "Dec 9"; reminders add their time, and "· rang" once fired.
+/// The row's date chip: "today", "Dec 9"; reminders add their time ("3:30 PM", as it was
+/// entered), and "· rang" once fired.
 pub fn chip_text(due: NaiveDate, time: Option<NaiveTime>, rang: bool, today: NaiveDate) -> String {
     let mut text = due_text(due, today);
     if let Some(t) = time {
-        text += &t.format(" %H:%M").to_string();
+        text += &t.format(" %-I:%M %p").to_string();
     }
     if rang {
         text += " · rang";
@@ -599,10 +646,34 @@ mod tests {
     #[test]
     fn a_new_reminder_defaults_to_an_hour_from_now_on_a_five_minute_mark() {
         let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
-        assert_eq!(default_reminder(dt("2026-12-05T14:37")), (d("2026-12-05"), (15, 40)));
-        assert_eq!(default_reminder(dt("2026-12-05T14:35")), (d("2026-12-05"), (15, 35)));
+        let hm = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        assert_eq!(default_reminder(dt("2026-12-05T14:37")), (d("2026-12-05"), hm(15, 40)));
+        assert_eq!(default_reminder(dt("2026-12-05T14:35")), (d("2026-12-05"), hm(15, 35)));
         // past midnight the date moves on with it
-        assert_eq!(default_reminder(dt("2026-12-05T23:58")), (d("2026-12-06"), (1, 0)));
+        assert_eq!(default_reminder(dt("2026-12-05T23:58")), (d("2026-12-06"), hm(1, 0)));
+    }
+
+    #[test]
+    fn hour_minute_and_am_pm_read_as_a_time() {
+        let t = |h: &str, m: &str, pm: bool| TimeInput { hour: h.into(), minute: m.into(), pm }.value();
+        let hm = |h, m| NaiveTime::from_hms_opt(h, m, 0);
+        assert_eq!(t("3", "30", true), hm(15, 30));
+        assert_eq!(t("03", "05", false), hm(3, 5));
+        assert_eq!(t("12", "00", false), hm(0, 0), "12 AM is midnight");
+        assert_eq!(t("12", "15", true), hm(12, 15), "12 PM is noon");
+        assert_eq!(t("9", "", false), hm(9, 0), "an empty minute is :00");
+        assert_eq!(t(" 9 ", " 5 ", true), hm(21, 5));
+        for (h, m) in [("13", "00"), ("0", "00"), ("", "30"), ("9", "60"), ("x", "1")] {
+            assert_eq!(t(h, m, false), None, "{h}:{m}");
+        }
+    }
+
+    #[test]
+    fn a_time_fills_the_three_fields() {
+        let at = |h, m| TimeInput::from(NaiveTime::from_hms_opt(h, m, 0).unwrap());
+        assert_eq!(at(15, 30), TimeInput { hour: "3".into(), minute: "30".into(), pm: true });
+        assert_eq!(at(0, 5), TimeInput { hour: "12".into(), minute: "05".into(), pm: false });
+        assert_eq!(at(12, 0), TimeInput { hour: "12".into(), minute: "00".into(), pm: true });
     }
 
     #[test]
@@ -619,8 +690,8 @@ mod tests {
     fn a_reminder_chip_shows_its_time_and_whether_it_rang() {
         let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
         let t = chrono::NaiveTime::from_hms_opt(15, 30, 0);
-        assert_eq!(chip_text(d("2026-12-05"), t, false, d("2026-12-05")), "today 15:30");
-        assert_eq!(chip_text(d("2026-12-09"), t, true, d("2026-12-05")), "Dec 9 15:30 · rang");
+        assert_eq!(chip_text(d("2026-12-05"), t, false, d("2026-12-05")), "today 3:30 PM");
+        assert_eq!(chip_text(d("2026-12-09"), t, true, d("2026-12-05")), "Dec 9 3:30 PM · rang");
         assert_eq!(chip_text(d("2026-12-09"), None, false, d("2026-12-05")), "Dec 9");
     }
 
