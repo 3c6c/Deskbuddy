@@ -2,5 +2,6 @@
 //! resident window. See docs/superpowers/specs/.
 
 mod engine;
+mod pomodoro;
 
 fn main() {}

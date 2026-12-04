@@ -1,0 +1,234 @@
+//! Pomodoro state machine. Pure: time enters as elapsed deltas through `tick`, and
+//! phase changes come back as events for the caller to act on (log, notify, tray).
+
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Focus,
+    ShortBreak,
+    LongBreak,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    PhaseStarted(Phase),
+    FocusEnded { completed: bool, seconds: u32 },
+    BreakEnded(Phase),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Idle,
+    Running,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub focus: Duration,
+    pub short: Duration,
+    pub long: Duration,
+    pub rounds: u32,
+}
+
+impl Default for Settings {
+    /// 25 / 5 / 15 minutes, 4 rounds.
+    fn default() -> Self {
+        Self { focus: mins(25), short: mins(5), long: mins(15), rounds: 4 }
+    }
+}
+
+pub struct Pomodoro {
+    settings: Settings,
+    state: State,
+    phase: Phase,
+    round: u32,
+    remaining: Duration,
+    total: Duration,
+}
+
+impl Pomodoro {
+    pub fn new(settings: Settings) -> Self {
+        let settings = sane(settings);
+        Self {
+            settings,
+            state: State::Idle,
+            phase: Phase::Focus,
+            round: 1,
+            remaining: settings.focus,
+            total: settings.focus,
+        }
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// The running phase; `Focus` when idle, i.e. what `start` will begin.
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub fn remaining(&self) -> Duration {
+        self.remaining
+    }
+
+    /// Full length of the current phase.
+    pub fn total(&self) -> Duration {
+        self.total
+    }
+
+    /// 1-based.
+    pub fn round(&self) -> u32 {
+        self.round
+    }
+
+    pub fn rounds(&self) -> u32 {
+        self.settings.rounds
+    }
+
+    pub fn start(&mut self) -> Vec<Event> {
+        if self.state != State::Idle {
+            return Vec::new();
+        }
+        self.state = State::Running;
+        self.begin(Phase::Focus)
+    }
+
+    /// Advance the clock. One call may cross several phases; every event comes back in order.
+    pub fn tick(&mut self, elapsed: Duration) -> Vec<Event> {
+        let mut events = Vec::new();
+        let mut left = elapsed;
+        while self.state == State::Running && left >= self.remaining {
+            left -= self.remaining;
+            self.remaining = Duration::ZERO;
+            events.extend(self.end_phase(true));
+        }
+        if self.state == State::Running {
+            self.remaining -= left;
+        }
+        events
+    }
+
+    fn begin(&mut self, phase: Phase) -> Vec<Event> {
+        self.phase = phase;
+        self.total = match phase {
+            Phase::Focus => self.settings.focus,
+            Phase::ShortBreak => self.settings.short,
+            Phase::LongBreak => self.settings.long,
+        };
+        self.remaining = self.total;
+        vec![Event::PhaseStarted(phase)]
+    }
+
+    /// The current phase is over, by countdown (`completed`) or by skip. Starts whatever follows.
+    fn end_phase(&mut self, completed: bool) -> Vec<Event> {
+        match self.phase {
+            Phase::Focus => {
+                let mut events = vec![self.focus_ended(completed)];
+                let next = Phase::ShortBreak;
+                self.state = State::Running;
+                events.extend(self.begin(next));
+                events
+            }
+            over @ (Phase::ShortBreak | Phase::LongBreak) => {
+                self.go_idle(self.round + 1);
+                vec![Event::BreakEnded(over)]
+            }
+        }
+    }
+
+    fn focus_ended(&self, completed: bool) -> Event {
+        Event::FocusEnded { completed, seconds: (self.total - self.remaining).as_secs() as u32 }
+    }
+
+    fn go_idle(&mut self, round: u32) {
+        self.state = State::Idle;
+        self.phase = Phase::Focus;
+        self.round = round;
+        self.total = self.settings.focus;
+        self.remaining = self.total;
+    }
+}
+
+fn mins(n: u64) -> Duration {
+    Duration::from_secs(n * 60)
+}
+
+/// Guards: a zero-length phase would let `tick` loop forever, and a cycle needs a round.
+fn sane(s: Settings) -> Settings {
+    Settings {
+        focus: s.focus.max(Duration::from_secs(1)),
+        short: s.short.max(Duration::from_secs(1)),
+        long: s.long.max(Duration::from_secs(1)),
+        rounds: s.rounds.max(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings { focus: mins(25), short: mins(5), long: mins(15), rounds: 2 }
+    }
+
+    /// A timer in the first focus round, just started.
+    fn running() -> Pomodoro {
+        let mut p = Pomodoro::new(settings());
+        p.start();
+        p
+    }
+
+    fn focus_done(seconds: u32) -> Event {
+        Event::FocusEnded { completed: true, seconds }
+    }
+
+    #[test]
+    fn start_begins_the_first_focus_round() {
+        let mut p = Pomodoro::new(settings());
+        assert_eq!(p.state(), State::Idle);
+        assert_eq!(p.start(), vec![Event::PhaseStarted(Phase::Focus)]);
+        assert_eq!(
+            (p.state(), p.phase(), p.round(), p.remaining(), p.total()),
+            (State::Running, Phase::Focus, 1, mins(25), mins(25))
+        );
+    }
+
+    #[test]
+    fn focus_counting_to_zero_completes_it_and_starts_a_short_break() {
+        let mut p = running();
+        assert!(p.tick(mins(10)).is_empty());
+        assert_eq!(p.remaining(), mins(15));
+        assert_eq!(
+            p.tick(mins(15)),
+            vec![focus_done(1500), Event::PhaseStarted(Phase::ShortBreak)]
+        );
+        assert_eq!((p.state(), p.phase(), p.remaining()), (State::Running, Phase::ShortBreak, mins(5)));
+    }
+
+    #[test]
+    fn one_tick_may_cross_several_phases_and_reports_them_in_order() {
+        let mut p = running();
+        assert_eq!(
+            p.tick(mins(25) + mins(2)),
+            vec![focus_done(1500), Event::PhaseStarted(Phase::ShortBreak)]
+        );
+        assert_eq!(p.remaining(), mins(3));
+        // the rest of the break, then nine minutes nobody was watching: nothing starts by itself
+        assert_eq!(p.tick(mins(3) + mins(9)), vec![Event::BreakEnded(Phase::ShortBreak)]);
+        assert_eq!((p.state(), p.round(), p.remaining()), (State::Idle, 2, mins(25)));
+    }
+
+    #[test]
+    fn a_finished_break_does_not_start_the_next_focus() {
+        let mut p = running();
+        p.tick(mins(25));
+        assert_eq!(p.tick(mins(5)), vec![Event::BreakEnded(Phase::ShortBreak)]);
+        assert_eq!(p.state(), State::Idle);
+        assert!(p.tick(mins(40)).is_empty());
+        assert_eq!((p.phase(), p.remaining()), (Phase::Focus, mins(25)));
+    }
+
+}
