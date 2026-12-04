@@ -127,13 +127,17 @@ impl Pomodoro {
         match self.phase {
             Phase::Focus => {
                 let mut events = vec![self.focus_ended(completed)];
-                let next = Phase::ShortBreak;
+                let next = if self.round >= self.settings.rounds {
+                    Phase::LongBreak
+                } else {
+                    Phase::ShortBreak
+                };
                 self.state = State::Running;
                 events.extend(self.begin(next));
                 events
             }
             over @ (Phase::ShortBreak | Phase::LongBreak) => {
-                self.go_idle(self.round + 1);
+                self.go_idle(if over == Phase::LongBreak { 1 } else { self.round + 1 });
                 vec![Event::BreakEnded(over)]
             }
         }
@@ -229,6 +233,30 @@ mod tests {
         assert_eq!(p.state(), State::Idle);
         assert!(p.tick(mins(40)).is_empty());
         assert_eq!((p.phase(), p.remaining()), (Phase::Focus, mins(25)));
+    }
+
+    #[test]
+    fn the_last_round_earns_a_long_break() {
+        let mut p = running();
+        p.tick(mins(25));
+        p.tick(mins(5));
+        assert_eq!(p.start(), vec![Event::PhaseStarted(Phase::Focus)]);
+        assert_eq!(
+            p.tick(mins(25)),
+            vec![focus_done(1500), Event::PhaseStarted(Phase::LongBreak)]
+        );
+        assert_eq!(p.remaining(), mins(15));
+    }
+
+    #[test]
+    fn a_finished_long_break_returns_to_round_one() {
+        let mut p = running();
+        p.tick(mins(25));
+        p.tick(mins(5));
+        p.start();
+        p.tick(mins(25));
+        assert_eq!(p.tick(mins(15)), vec![Event::BreakEnded(Phase::LongBreak)]);
+        assert_eq!((p.state(), p.phase(), p.round()), (State::Idle, Phase::Focus, 1));
     }
 
 }
