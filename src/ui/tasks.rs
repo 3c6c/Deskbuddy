@@ -93,9 +93,11 @@ impl TasksTab {
 
     fn add_row(&mut self, ui: &mut egui::Ui, db: &Connection) {
         ui.horizontal(|ui| {
+            // a finite field width: an infinite one pushes the kind toggle and the Add
+            // button past the panel's edge, where they are invisible and unclickable
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.add)
-                    .desired_width(f32::INFINITY)
+                    .desired_width(ui.available_width() - 150.0)
                     .hint_text("Add a task…"),
             );
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
