@@ -6,6 +6,7 @@ use eframe::egui;
 use rusqlite::Connection;
 
 use crate::tasks::{self, Task};
+use crate::ui::{card, icon, primary, segmented, Icon};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -66,12 +67,15 @@ impl TasksTab {
         if let Some(error) = &self.err {
             ui.colored_label(colors.1, error);
         }
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.view, View::Today, "Today");
-            ui.selectable_value(&mut self.view, View::Upcoming, "Upcoming");
-            ui.selectable_value(&mut self.view, View::Done, "Done");
-            ui.selectable_value(&mut self.view, View::History, "History");
-        });
+        let count = |list: rusqlite::Result<Vec<Task>>| list.map(|l| l.len()).unwrap_or(0);
+        let today_label = format!("Today {}", count(tasks::due_until(db, today)));
+        let upcoming_label = format!("Upcoming {}", count(tasks::upcoming(db, today)));
+        let views = [View::Today, View::Upcoming, View::Done, View::History];
+        let selected = views.iter().position(|v| *v == self.view).unwrap_or(0);
+        if let Some(i) = segmented(ui, &[&today_label, &upcoming_label, "Done", "History"], selected) {
+            self.view = views[i];
+        }
+        ui.add_space(4.0);
         // drawn first so it sits above everything, however it was opened last frame
         self.calendar(ctx, today);
         let view = self.view;
@@ -103,75 +107,104 @@ impl TasksTab {
     }
 
     fn add_row(&mut self, ui: &mut egui::Ui, db: &Connection) {
-        ui.horizontal(|ui| {
-            // a finite field width: an infinite one pushes the kind toggle and the Add
-            // button past the panel's edge, where they are invisible and unclickable
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.add)
-                    .desired_width(ui.available_width() - 150.0)
-                    .hint_text("Add a task…"),
-            );
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            // reminder tasks are one-shot to-dos: they never become the pomodoro's focus
-            let kind = if self.add_kind == "reminder" { "reminder" } else { "pomodoro" };
-            if ui
-                .small_button(kind)
-                .on_hover_text("Reminder tasks cannot be the pomodoro's focus target")
-                .clicked()
-            {
-                self.add_kind = (if kind == "reminder" { "pomodoro" } else { "reminder" }).into();
-            }
-            if (enter || ui.button("Add").clicked()) && !self.add.trim().is_empty() {
-                self.err = None;
-                match tasks::add(db, &self.add, kind) {
-                    Ok(_) => self.add.clear(),
-                    Err(e) => {
-                        self.err = Some(format!("cannot add: {e}"));
-                    }
-                };
-                field.request_focus();
-            }
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                // a finite field width: an infinite one pushes the kind switch and the Add
+                // button past the panel's edge, where they are invisible and unclickable
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.add)
+                        .desired_width(ui.available_width() - 290.0)
+                        .hint_text("Add a task…"),
+                );
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                // reminder tasks are one-shot to-dos: they never become the timer's focus
+                let kind = if self.add_kind == "reminder" { "reminder" } else { "pomodoro" };
+                let picked = ui.scope(|ui| segmented(ui, &["Timer", "Reminder"], usize::from(kind == "reminder")));
+                picked.response.on_hover_text("Reminders can't be the timer's focus task");
+                if let Some(i) = picked.inner {
+                    self.add_kind = (if i == 1 { "reminder" } else { "pomodoro" }).into();
+                }
+                if (enter || primary(ui, "Add").clicked()) && !self.add.trim().is_empty() {
+                    self.err = None;
+                    match tasks::add(db, &self.add, kind) {
+                        Ok(_) => self.add.clear(),
+                        Err(e) => {
+                            self.err = Some(format!("cannot add: {e}"));
+                        }
+                    };
+                    field.request_focus();
+                }
+            });
         });
+        ui.add_space(4.0);
     }
 
     fn list(&mut self, ui: &mut egui::Ui, db: &Connection, rows: &[Task], today: NaiveDate, colors: (egui::Color32, egui::Color32)) {
         if rows.is_empty() {
-            ui.label("Nothing here.");
+            empty(ui, match self.view {
+                View::Today => "Nothing due today. Add a task above, or check Upcoming.",
+                View::Upcoming => "Nothing upcoming.",
+                _ => "Nothing done yet.",
+            });
             return;
         }
-        let text = ui.visuals().text_color();
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for t in rows {
-                ui.horizontal(|ui| {
-                    let is_active = t.status == "active";
-                    if t.status != "done" {
-                        // the spec gives done rows only Reopen and Edit
+                self.row(ui, db, t, today, colors.1);
+                ui.add_space(2.0);
+            }
+        });
+    }
+
+    /// One task: check circle, title (bell on reminders), due chip; Focus and Edit at the right.
+    fn row(&mut self, ui: &mut egui::Ui, db: &Connection, t: &Task, today: NaiveDate, red: egui::Color32) {
+        let v = ui.visuals().clone();
+        let (done, is_active) = (t.status == "done", t.status == "active");
+        let content = card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, check) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                let c = rect.center();
+                if done {
+                    ui.painter().circle_filled(c, 9.0, v.selection.bg_fill);
+                    icon(ui.painter(), c, Icon::Check, v.selection.stroke.color);
+                } else {
+                    let fill = if check.hovered() { v.selection.bg_fill.gamma_multiply(0.3) } else { egui::Color32::TRANSPARENT };
+                    ui.painter().circle(c, 9.0, fill, egui::Stroke::new(1.5_f32, v.text_color().gamma_multiply(0.6)));
+                }
+                if check.on_hover_text(if done { "Reopen" } else { "Mark done" }).clicked() {
+                    let _ = tasks::set_done(db, t.id, !done);
+                }
+                let title = egui::RichText::new(&t.title);
+                ui.label(if done { title.strikethrough().weak() } else { title });
+                if t.kind == "reminder" {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    icon(ui.painter(), rect.center(), Icon::Bell, v.weak_text_color());
+                }
+                if let Some(due) = t.due {
+                    let overdue = !done && due < today;
+                    let chip = egui::RichText::new(due_text(due, today)).small().color(if overdue { red } else { v.weak_text_color() });
+                    egui::Frame::none().fill(v.extreme_bg_color).rounding(10.0).inner_margin(egui::Margin::symmetric(8.0, 2.0)).show(ui, |ui| ui.label(chip));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Edit").clicked() {
+                        self.open(t);
+                    }
+                    // done rows and reminders can't be the focus target
+                    if !done && t.kind == "pomodoro" {
                         let focus = ui
                             .add(egui::Button::new(if is_active { "● Focusing" } else { "Focus" }).selected(is_active))
-                            .on_hover_text("Make this the pomodoro's focus task");
+                            .on_hover_text("Make this the timer's focus task");
                         if focus.clicked() && !is_active {
                             let _ = tasks::set_active(db, Some(t.id));
                         }
                     }
-                    ui.label(egui::RichText::new(&t.title).strong());
-                    if let Some(due) = t.due {
-                        let overdue = t.status != "done" && due < today;
-                        let shown = if due == today { "today".to_string() } else { due.to_string() };
-                        ui.colored_label(if overdue { colors.1 } else { text }, shown);
-                    }
-                    if t.status == "done" {
-                        if ui.small_button("Reopen").clicked() {
-                            let _ = tasks::set_done(db, t.id, false);
-                        }
-                    } else if ui.small_button("Done").clicked() {
-                        let _ = tasks::set_done(db, t.id, true);
-                    }
-                    if ui.small_button("Edit").clicked() {
-                        self.open(t);
-                    }
                 });
-            }
+            });
+            ui.min_rect()
         });
+        if ui.rect_contains_pointer(content) {
+            ui.painter().rect_filled(content.expand(12.0), 12.0, v.text_color().gamma_multiply(0.04));
+        }
     }
 
     fn open(&mut self, t: &Task) {
@@ -189,9 +222,13 @@ impl TasksTab {
     fn dialog(&mut self, ctx: &egui::Context, db: &Connection, today: NaiveDate) {
         let Some(d) = self.draft.as_mut() else { return };
         let mut close = false;
+        // dim the window behind the dialog: above the panels, below every window
+        let dim = egui::LayerId::new(egui::Order::PanelResizeLine, egui::Id::new("dialog-dim"));
+        ctx.layer_painter(dim).rect_filled(ctx.screen_rect(), 0.0, egui::Color32::from_black_alpha(110));
         egui::Window::new("Task")
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 egui::Grid::new("task-fields")
                     .num_columns(2)
@@ -219,7 +256,7 @@ impl TasksTab {
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!d.title.trim().is_empty(), egui::Button::new("Save")).clicked() {
+                    if ui.add_enabled_ui(!d.title.trim().is_empty(), |ui| primary(ui, "Save")).inner.clicked() {
                         self.err = None;
                         match tasks::update(db, d.id, &d.title, &d.notes, d.due) {
                             Ok(()) => close = true,
@@ -324,25 +361,44 @@ impl TasksTab {
             }
         };
         if days.is_empty() {
-            ui.label("No focus sessions in the last 30 days.");
+            empty(ui, "No sessions yet. Start a focus on the Timer tab.");
             return;
         }
         let weak = ui.visuals().weak_text_color();
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for day in days {
-                ui.add_space(10.0);
-                let header = format!("{} · {} focused", day.date.format("%a %-d %b"), minutes(day.seconds()));
-                ui.label(egui::RichText::new(header).strong());
-                for s in &day.sessions {
-                    ui.horizontal(|ui| {
-                        ui.monospace(time_range(&s.started_at, &s.ended_at));
-                        ui.label(s.task_title.clone().unwrap_or_else(|| "(deleted task)".into()));
-                        let spent = minutes(s.seconds);
-                        ui.colored_label(weak, if s.completed { spent } else { format!("{spent} · stopped early") });
-                    });
-                }
+                let done = day.sessions.iter().filter(|s| s.completed).count();
+                let sessions = if done == 1 { "1 session".to_string() } else { format!("{done} sessions") };
+                card(ui, |ui| {
+                    ui.label(egui::RichText::new(format!("{} · {} · {sessions}", day.date.format("%a %b %-d"), minutes(day.seconds()))).strong());
+                    for s in &day.sessions {
+                        ui.horizontal(|ui| {
+                            let task = s.task_title.clone().unwrap_or_else(|| "—".into());
+                            ui.label(format!("{} · {} · {task}", start_clock(&s.started_at), minutes(s.seconds)));
+                            if !s.completed {
+                                ui.label(egui::RichText::new("stopped early").small().color(weak));
+                            }
+                        });
+                    }
+                });
+                ui.add_space(4.0);
             }
         });
+    }
+}
+
+/// A tab's empty state: one dimmed line, centred.
+fn empty(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(40.0);
+    ui.vertical_centered(|ui| ui.label(egui::RichText::new(text).weak()));
+}
+
+/// "today", "tomorrow", else "Dec 9".
+pub fn due_text(due: NaiveDate, today: NaiveDate) -> String {
+    match (due - today).num_days() {
+        0 => "today".into(),
+        1 => "tomorrow".into(),
+        _ => due.format("%b %-d").to_string(),
     }
 }
 
@@ -379,12 +435,9 @@ pub fn minutes(seconds: i64) -> String {
     }
 }
 
-/// "14:05–14:30" from two `YYYY-MM-DDTHH:MM:SS` stamps.
-pub fn time_range(start: &str, end: &str) -> String {
-    fn clock(stamp: &str) -> &str {
-        stamp.get(11..16).unwrap_or("??:??")
-    }
-    format!("{}–{}", clock(start), clock(end))
+/// "14:05" from a `YYYY-MM-DDTHH:MM:SS` stamp.
+pub fn start_clock(stamp: &str) -> &str {
+    stamp.get(11..16).unwrap_or("??:??")
 }
 
 #[cfg(test)]
@@ -437,7 +490,17 @@ mod tests {
     }
 
     #[test]
-    fn a_time_range_cuts_the_stamps_down_to_the_clock() {
-        assert_eq!(time_range("2026-12-04T14:05:00", "2026-12-04T14:30:00"), "14:05–14:30");
+    fn a_stamp_cuts_down_to_its_clock() {
+        assert_eq!(start_clock("2026-12-04T14:05:00"), "14:05");
+        assert_eq!(start_clock("garbage"), "??:??");
+    }
+
+    #[test]
+    fn due_dates_read_relative_to_today() {
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        assert_eq!(due_text(d("2026-12-05"), d("2026-12-05")), "today");
+        assert_eq!(due_text(d("2026-12-06"), d("2026-12-05")), "tomorrow");
+        assert_eq!(due_text(d("2026-12-09"), d("2026-12-05")), "Dec 9");
+        assert_eq!(due_text(d("2026-12-01"), d("2026-12-05")), "Dec 1");
     }
 }
