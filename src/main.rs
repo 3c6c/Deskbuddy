@@ -94,6 +94,8 @@ struct App {
     theme: ui::theme::ThemeTab,
     tasks_tab: ui::tasks::TasksTab,
     backdrop: ui::backdrop::Backdrop,
+    /// The Pomodoro tab's stats for a day; dropped when a session is logged.
+    stats: Option<(chrono::NaiveDate, tasks::Stats)>,
 }
 
 impl App {
@@ -128,6 +130,7 @@ impl App {
             theme,
             tasks_tab: ui::tasks::TasksTab::new(),
             backdrop: ui::backdrop::Backdrop::default(),
+            stats: None,
         })
     }
 
@@ -185,6 +188,7 @@ impl App {
     }
 
     fn log_session(&mut self, task: Option<i64>, started: &str, seconds: i64, completed: bool) {
+        self.stats = None;
         if let Err(e) = tasks::add_session(&self.db, task, started, &tasks::now(), seconds, completed) {
             self.db_error = Some(format!("session not saved: {e}"));
         }
@@ -363,7 +367,18 @@ impl eframe::App for App {
                     self.backdrop.load(ctx, engine::current().map(|(wp, _)| wp));
                 }
             }
-            Tab::Pomodoro => ui::pomodoro::show(ui, &mut self.pomo, &self.db, &self.palette, &mut events),
+            Tab::Pomodoro => {
+                let today = tasks::today();
+                let stats = match self.stats {
+                    Some((day, stats)) if day == today => stats,
+                    _ => {
+                        let stats = tasks::stats(&self.db, today).unwrap_or_default();
+                        self.stats = Some((today, stats));
+                        stats
+                    }
+                };
+                ui::pomodoro::show(ui, &mut self.pomo, &self.db, &self.palette, stats, &mut events)
+            }
             Tab::Tasks => self.tasks_tab.show(ctx, ui, &self.db, tasks::today(), colors, self.db_error.as_deref()),
         });
         self.handle(events);
