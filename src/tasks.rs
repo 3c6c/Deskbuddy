@@ -15,6 +15,8 @@ pub struct Task {
     pub notes: String,
     /// `planned`, `active` (the focus target) or `done`.
     pub status: String,
+    /// `pomodoro` (focusable) or `reminder`.
+    pub kind: String,
     pub due: Option<NaiveDate>,
     pub created_at: String,
     pub completed_at: Option<String>,
@@ -51,6 +53,7 @@ CREATE TABLE IF NOT EXISTS tasks(
     title TEXT NOT NULL,
     notes TEXT DEFAULT '',
     status TEXT CHECK(status IN ('planned','active','done')) DEFAULT 'planned',
+    kind TEXT NOT NULL DEFAULT 'pomodoro',
     due_date TEXT,
     created_at TEXT,
     completed_at TEXT,
@@ -69,7 +72,16 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 fn init(conn: &Connection) -> rusqlite::Result<()> {
     // per connection, and a no-op inside a transaction — so it runs on its own
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-    conn.execute_batch(SCHEMA)
+    conn.execute_batch(SCHEMA)?;
+    // databases created before task kinds existed get the column added
+    let has_kind = conn
+        .prepare("PRAGMA table_info(tasks)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .any(|name| name.as_deref() == Ok("kind"));
+    if !has_kind {
+        conn.execute_batch("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'pomodoro';")?;
+    }
+    Ok(())
 }
 
 /// Open the database at `path`, creating the file and the schema when absent.
@@ -109,7 +121,7 @@ pub fn today() -> NaiveDate {
     Local::now().date_naive()
 }
 
-const TASK_COLS: &str = "id, title, notes, status, due_date, created_at, completed_at";
+const TASK_COLS: &str = "id, title, notes, status, due_date, created_at, completed_at, kind";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
     let due: Option<String> = r.get(4)?;
@@ -122,13 +134,15 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         due: due.and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()),
         created_at: r.get(5)?,
         completed_at: r.get(6)?,
+        kind: r.get(7)?,
     })
 }
 
-pub fn add(conn: &Connection, title: &str) -> rusqlite::Result<Task> {
+pub fn add(conn: &Connection, title: &str, kind: &str) -> rusqlite::Result<Task> {
+    let kind = if kind == "reminder" { "reminder" } else { "pomodoro" };
     conn.execute(
-        "INSERT INTO tasks (title, created_at) VALUES (?1, ?2)",
-        params![title.trim(), now()],
+        "INSERT INTO tasks (title, kind, created_at) VALUES (?1, ?2, ?3)",
+        params![title.trim(), kind, now()],
     )?;
     Ok(conn.query_row(
         &format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"),
@@ -200,9 +214,9 @@ pub fn done(conn: &Connection) -> rusqlite::Result<Vec<Task>> {
     query_tasks(conn, "WHERE status = 'done' ORDER BY completed_at DESC, id DESC", None)
 }
 
-/// Every open task by title — the pomodoro's task selector.
+/// Every open pomodoro task by title — the pomodoro's task selector.
 pub fn open_tasks(conn: &Connection) -> rusqlite::Result<Vec<Task>> {
-    query_tasks(conn, "WHERE status != 'done' ORDER BY title, id", None)
+    query_tasks(conn, "WHERE status != 'done' AND kind = 'pomodoro' ORDER BY title, id", None)
 }
 
 /// The focus target, if any.
@@ -215,7 +229,7 @@ pub fn active(conn: &Connection) -> rusqlite::Result<Option<Task>> {
 pub fn set_active(conn: &Connection, id: Option<i64>) -> rusqlite::Result<()> {
     if let Some(id) = id {
         let changed = conn.execute(
-            "UPDATE tasks SET status = 'active' WHERE id = ?1 AND status != 'done'",
+            "UPDATE tasks SET status = 'active' WHERE id = ?1 AND status != 'done' AND kind = 'pomodoro'",
             params![id],
         )?;
         if changed == 0 {
@@ -355,10 +369,10 @@ mod tests {
             ("tomorrow", Some(today + Duration::days(1))),
             ("someday", None),
         ] {
-            let id = add(conn, title).unwrap().id;
+            let id = add(conn, title, "pomodoro").unwrap().id;
             update(conn, id, title, "", due).unwrap();
         }
-        set_done(conn, add(conn, "finished").unwrap().id, true).unwrap();
+        set_done(conn, add(conn, "finished", "pomodoro").unwrap().id, true).unwrap();
     }
 
     #[test]
@@ -378,7 +392,7 @@ mod tests {
     #[test]
     fn add_returns_a_planned_task_with_a_timestamp() {
         let conn = db();
-        let t = add(&conn, "  Write the plan  ").unwrap();
+        let t = add(&conn, "  Write the plan  ", "pomodoro").unwrap();
         assert_eq!((t.id, t.title.as_str(), t.status.as_str()), (1, "Write the plan", "planned"));
         assert!(t.due.is_none() && t.completed_at.is_none());
         assert_eq!(t.created_at.len(), 19);
@@ -387,7 +401,7 @@ mod tests {
     #[test]
     fn update_changes_title_notes_and_due_date() {
         let conn = db();
-        let id = add(&conn, "a").unwrap().id;
+        let id = add(&conn, "a", "pomodoro").unwrap().id;
         update(&conn, id, " A ", "notes", Some(date("2026-12-24"))).unwrap();
         let t = get(&conn, id);
         assert_eq!((t.title.as_str(), t.notes.as_str(), t.due), ("A", "notes", Some(date("2026-12-24"))));
@@ -398,7 +412,7 @@ mod tests {
     #[test]
     fn reopening_returns_a_task_to_planned() {
         let conn = db();
-        let id = add(&conn, "a").unwrap().id;
+        let id = add(&conn, "a", "pomodoro").unwrap().id;
         set_done(&conn, id, true).unwrap();
         set_done(&conn, id, false).unwrap();
         let t = get(&conn, id);
@@ -425,8 +439,8 @@ mod tests {
     #[test]
     fn done_lists_newest_completion_first() {
         let conn = db();
-        let a = add(&conn, "a").unwrap().id;
-        let b = add(&conn, "b").unwrap().id;
+        let a = add(&conn, "a", "pomodoro").unwrap().id;
+        let b = add(&conn, "b", "pomodoro").unwrap().id;
         set_done(&conn, a, true).unwrap();
         set_done(&conn, b, true).unwrap();
         // `now()` has one-second resolution: backdate a so the order is not a coin toss
@@ -441,8 +455,8 @@ mod tests {
     #[test]
     fn only_one_task_is_the_focus_target() {
         let conn = db();
-        let a = add(&conn, "a").unwrap().id;
-        let b = add(&conn, "b").unwrap().id;
+        let a = add(&conn, "a", "pomodoro").unwrap().id;
+        let b = add(&conn, "b", "pomodoro").unwrap().id;
         set_active(&conn, Some(a)).unwrap();
         assert_eq!(active(&conn).unwrap().unwrap().id, a);
         set_active(&conn, Some(b)).unwrap();
@@ -455,8 +469,8 @@ mod tests {
     #[test]
     fn a_done_task_cannot_become_the_focus_target() {
         let conn = db();
-        let a = add(&conn, "a").unwrap().id;
-        let b = add(&conn, "b").unwrap().id;
+        let a = add(&conn, "a", "pomodoro").unwrap().id;
+        let b = add(&conn, "b", "pomodoro").unwrap().id;
         set_active(&conn, Some(a)).unwrap();
         set_done(&conn, b, true).unwrap();
         set_active(&conn, Some(b)).unwrap();
@@ -467,7 +481,7 @@ mod tests {
     #[test]
     fn deleting_a_task_keeps_its_history() {
         let conn = db();
-        let id = add(&conn, "a").unwrap().id;
+        let id = add(&conn, "a", "pomodoro").unwrap().id;
         add_session(&conn, Some(id), "2026-12-04T10:00:00", "2026-12-04T10:25:00", 1500, true).unwrap();
         delete(&conn, id).unwrap();
         assert!(open_tasks(&conn).unwrap().is_empty());
@@ -486,7 +500,7 @@ mod tests {
     #[test]
     fn history_groups_by_day_newest_first_and_sums_the_time() {
         let conn = db();
-        let id = add(&conn, "a").unwrap().id;
+        let id = add(&conn, "a", "pomodoro").unwrap().id;
         add_session(&conn, Some(id), "2026-12-04T14:05:00", "2026-12-04T14:30:00", 1500, true).unwrap();
         add_session(&conn, None, "2026-12-04T10:00:00", "2026-12-04T10:12:00", 720, false).unwrap();
         add_session(&conn, Some(id), "2026-12-03T09:00:00", "2026-12-03T09:25:00", 1500, true).unwrap();
@@ -507,11 +521,35 @@ mod tests {
     #[test]
     fn a_deleted_task_s_sessions_still_show_and_lose_their_title() {
         let conn = db();
-        let id = add(&conn, "a").unwrap().id;
+        let id = add(&conn, "a", "pomodoro").unwrap().id;
         add_session(&conn, Some(id), "2026-12-04T10:00:00", "2026-12-04T10:25:00", 1500, true).unwrap();
         delete(&conn, id).unwrap();
         let s = history(&conn, date("2026-12-01")).unwrap().remove(0).sessions.remove(0);
         assert_eq!((s.task_title.as_deref(), s.seconds), (None, 1500));
+    }
+
+    #[test]
+    fn tasks_come_as_pomodoro_or_reminder() {
+        let conn = db();
+        assert_eq!(add(&conn, "a", "pomodoro").unwrap().kind, "pomodoro");
+        assert_eq!(add(&conn, "r", "reminder").unwrap().kind, "reminder");
+        // anything unknown reads as a pomodoro task
+        assert_eq!(add(&conn, "x", "nonsense").unwrap().kind, "pomodoro");
+        // both kinds are ordinary tasks: same lists, same due dates
+        assert_eq!(titles(&upcoming(&conn, date("2026-12-10")).unwrap()), vec!["a", "r", "x"]);
+    }
+
+    #[test]
+    fn reminder_tasks_cannot_be_the_focus_target() {
+        let conn = db();
+        let r = add(&conn, "r", "reminder").unwrap().id;
+        let p = add(&conn, "p", "pomodoro").unwrap().id;
+        set_active(&conn, Some(r)).unwrap();
+        assert!(active(&conn).unwrap().is_none());
+        set_active(&conn, Some(p)).unwrap();
+        assert_eq!(active(&conn).unwrap().unwrap().id, p);
+        // the selector offers pomodoro tasks only
+        assert_eq!(titles(&open_tasks(&conn).unwrap()), vec!["p"]);
     }
 
     #[test]
@@ -531,7 +569,7 @@ mod tests {
     #[test]
     fn a_corrupt_due_date_reads_as_undated() {
         let conn = db();
-        let id = add(&conn, "a").unwrap().id;
+        let id = add(&conn, "a", "pomodoro").unwrap().id;
         conn.execute("UPDATE tasks SET due_date = 'soon' WHERE id = ?1", params![id]).unwrap();
         assert_eq!(upcoming(&conn, date("2026-12-10")).unwrap()[0].due, None);
     }

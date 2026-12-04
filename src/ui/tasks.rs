@@ -39,6 +39,8 @@ struct Draft {
 pub struct TasksTab {
     pub view: View,
     add: String,
+    /// The kind the add row creates: `pomodoro` (focusable) or `reminder`.
+    add_kind: String,
     draft: Option<Draft>,
     /// The last add/save/delete failure, shown until the next attempt.
     err: Option<String>,
@@ -97,9 +99,18 @@ impl TasksTab {
                     .hint_text("Add a task…"),
             );
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            // reminder tasks are one-shot to-dos: they never become the pomodoro's focus
+            let kind = if self.add_kind == "reminder" { "reminder" } else { "pomodoro" };
+            if ui
+                .small_button(kind)
+                .on_hover_text("Reminder tasks cannot be the pomodoro's focus target")
+                .clicked()
+            {
+                self.add_kind = (if kind == "reminder" { "pomodoro" } else { "reminder" }).into();
+            }
             if (enter || ui.button("Add").clicked()) && !self.add.trim().is_empty() {
                 self.err = None;
-                match tasks::add(db, &self.add) {
+                match tasks::add(db, &self.add, kind) {
                     Ok(_) => self.add.clear(),
                     Err(e) => {
                         self.err = Some(format!("cannot add: {e}"));
