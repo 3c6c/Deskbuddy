@@ -1,0 +1,4 @@
+//! DeskBuddy — wallpaper-driven themes, a pomodoro timer and a task list in one
+//! resident window. See docs/superpowers/specs/.
+
+fn main() {}

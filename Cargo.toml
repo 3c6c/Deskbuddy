@@ -1,0 +1,13 @@
+[package]
+name = "desk-buddy"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+chrono = "0.4"
+eframe = "0.29"
+image = "0.25"
+rfd = "0.15"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json = "1"
+x11rb = "0.14.0"
