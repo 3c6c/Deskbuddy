@@ -303,6 +303,28 @@ pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub fn get_setting(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// A stored integer, or `default` when the key is missing or unparsable.
+pub fn get_int(conn: &Connection, key: &str, default: i64) -> i64 {
+    get_setting(conn, key)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,6 +512,28 @@ mod tests {
         delete(&conn, id).unwrap();
         let s = history(&conn, date("2026-12-01")).unwrap().remove(0).sessions.remove(0);
         assert_eq!((s.task_title.as_deref(), s.seconds), (None, 1500));
+    }
+
+    #[test]
+    fn settings_round_trip_and_fall_back() {
+        let conn = db();
+        assert_eq!(get_setting(&conn, "ui_tab"), None);
+        set_setting(&conn, "ui_tab", "pomodoro").unwrap();
+        set_setting(&conn, "ui_tab", "tasks").unwrap();
+        assert_eq!(get_setting(&conn, "ui_tab").as_deref(), Some("tasks"));
+        assert_eq!(get_int(&conn, "pomo_rounds", 4), 4);
+        set_setting(&conn, "pomo_rounds", "6").unwrap();
+        assert_eq!(get_int(&conn, "pomo_rounds", 4), 6);
+        set_setting(&conn, "pomo_rounds", "six").unwrap();
+        assert_eq!(get_int(&conn, "pomo_rounds", 4), 4);
+    }
+
+    #[test]
+    fn a_corrupt_due_date_reads_as_undated() {
+        let conn = db();
+        let id = add(&conn, "a").unwrap().id;
+        conn.execute("UPDATE tasks SET due_date = 'soon' WHERE id = ?1", params![id]).unwrap();
+        assert_eq!(upcoming(&conn, date("2026-12-10")).unwrap()[0].due, None);
     }
 
 }
