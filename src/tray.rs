@@ -56,7 +56,10 @@ fn serve(shared: Arc<Shared>) {
         return eprintln!("desk-buddy: no XEmbed tray found, tray skipped");
     }
 
-    // one cycle per tray (bar) lifetime; bars restart on every theme apply
+    // one cycle per tray (bar) lifetime; bars restart on every theme apply. A dock that
+    // arrives before the bar's tray is ready is destroyed by the bar, so each retry
+    // waits a little longer than the last; embedding resets the wait.
+    let mut wait = Duration::from_secs(1);
     loop {
         eprintln!("desk-buddy: waiting for tray selection owner…");
         let owner = loop {
@@ -66,6 +69,7 @@ fn serve(shared: Arc<Shared>) {
             }
             std::thread::sleep(Duration::from_millis(500));
         };
+        std::thread::sleep(wait);
 
         let wid = conn.generate_id().unwrap();
         let mut shown = phase_pixel(shared.phase.load(Ordering::Relaxed));
@@ -105,10 +109,13 @@ fn serve(shared: Arc<Shared>) {
         eprintln!("desk-buddy: icon 0x{wid:x} docked into tray 0x{owner:x}");
 
         // serve until the bar dies: X reparents our icon back to root then
-        // (ReparentNotify with parent = root) — destroy and dock a fresh one
+        // (ReparentNotify with parent = root) — destroy and dock a fresh one. Every
+        // event is matched against our window id: our own cleanup (destroying the old
+        // icon) queues DestroyNotify for a past icon, and reacting to that instead of
+        // the current one destroys the just-docked icon and storms forever.
         loop {
             match conn.poll_for_event() {
-                Ok(Some(x11rb::protocol::Event::ButtonPress(ev))) => {
+                Ok(Some(x11rb::protocol::Event::ButtonPress(ev))) if ev.event == wid => {
                     // 1 is the left button, 3 the right; the wheel and middle are ignored
                     if ev.detail == 3 {
                         shared.start_pause.store(true, Ordering::Relaxed);
@@ -117,14 +124,17 @@ fn serve(shared: Arc<Shared>) {
                     }
                     shared.repaint();
                 }
-                Ok(Some(x11rb::protocol::Event::ReparentNotify(ev))) => {
+                Ok(Some(x11rb::protocol::Event::ReparentNotify(ev))) if ev.event == wid => {
                     eprintln!("desk-buddy: reparent of 0x{wid:x} to 0x{:x}", ev.parent);
                     if ev.parent == screen.root {
                         break;
                     }
+                    // the bar embedded us: the next re-dock can start patient again
+                    wait = Duration::from_secs(1);
                 }
-                Ok(Some(x11rb::protocol::Event::DestroyNotify(_))) => {
+                Ok(Some(x11rb::protocol::Event::DestroyNotify(ev))) if ev.event == wid => {
                     eprintln!("desk-buddy: icon 0x{wid:x} destroyed externally");
+                    wait = (wait * 2).min(Duration::from_secs(30));
                     break;
                 }
                 Ok(Some(_)) => {}
