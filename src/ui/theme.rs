@@ -66,6 +66,8 @@ impl ThemeTab {
     pub fn show(&mut self, ui: &mut egui::Ui, db: &Connection, colors: (egui::Color32, egui::Color32)) -> Option<Colors> {
         let ctx = ui.ctx().clone();
         self.drain(&ctx, db);
+        // the whole page scrolls: nothing is cut off when the window is tiled short
+        egui::ScrollArea::vertical().id_salt("scroll-theme").auto_shrink([false, false]).show(ui, |ui| {
         card(ui, |ui| {
             // one header row: the theme's name, then base switch, Change… and Refresh
             ui.horizontal(|ui| {
@@ -112,6 +114,7 @@ impl ThemeTab {
         });
         ui.add_space(12.0);
         self.grid(ui);
+        });
         self.just_applied.take()
     }
 
@@ -196,17 +199,15 @@ impl ThemeTab {
         }
         let walls = self.walls.clone(); // snapshot: the loop body mutates self
         let columns = (((ui.available_width() + GAP) / (TILE.x + GAP)).floor() as usize).max(1);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for row in walls.chunks(columns) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = GAP;
-                    for path in row {
-                        self.tile(ui, path.clone());
-                    }
-                });
-                ui.add_space(GAP);
-            }
-        });
+        for row in walls.chunks(columns) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                for path in row {
+                    self.tile(ui, path.clone());
+                }
+            });
+            ui.add_space(GAP);
+        }
     }
 
     /// One wallpaper: cover-cropped thumbnail with the file name on a scrim at its foot;

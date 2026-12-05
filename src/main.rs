@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use pomodoro::{Event, Phase, Pomodoro, Settings, State};
-use ui::{eyebrow, Palette};
+use ui::Palette;
 
 /// Shared between the UI thread and the tray thread.
 struct Shared {
@@ -106,7 +106,6 @@ struct App {
     tasks_tab: ui::tasks::TasksTab,
     stats_tab: ui::stats::StatsTab,
     pomodoro_tab: ui::pomodoro::PomodoroTab,
-    backdrop: ui::backdrop::Backdrop,
     /// The Pomodoro tab's stats for a day; dropped when a session is logged.
     stats: Option<(chrono::NaiveDate, tasks::Stats)>,
     /// Reminders due before this were missed while DeskBuddy wasn't running.
@@ -162,7 +161,6 @@ impl App {
             tasks_tab: ui::tasks::TasksTab::new(),
             stats_tab: ui::stats::StatsTab::new(),
             pomodoro_tab: ui::pomodoro::PomodoroTab::new(),
-            backdrop: ui::backdrop::Backdrop::default(),
             stats: None,
             started: chrono::Local::now().naive_local(),
             // in the past, so the first frame checks at once: missed reminders fire on start
@@ -473,36 +471,51 @@ impl App {
         (p.yellow, p.red)
     }
 
-    /// The sidebar: an eyebrow, icon + label per tab with the accent highlight sliding
-    /// to the selected one, Quit at the foot. Switching persists the tab.
+    /// The sidebar: the DeskBuddy mark, icon + label per tab with the selected one
+    /// accent-tinted, and Quit as a full row at the foot. Switching persists the tab.
     fn sidebar(&mut self, ui: &mut egui::Ui) {
-        eyebrow(ui, "DeskBuddy");
-        ui.add_space(8.0);
-        let (accent, text) = (ui.visuals().selection.bg_fill, ui.visuals().text_color());
+        let v = ui.visuals().clone();
+        let (accent, on_accent) = (v.selection.bg_fill, v.selection.stroke.color);
         let width = ui.available_width();
+
+        // the brand: the timer's ring in an accent chip, and the wordmark
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 8.0, accent);
+            let c = rect.center();
+            let stroke = egui::Stroke::new(1.8_f32, on_accent);
+            let arc: Vec<egui::Pos2> = (0..=20)
+                .map(|i| {
+                    let a = (-45.0 + i as f32 * 270.0 / 20.0).to_radians();
+                    c + egui::vec2(a.cos(), a.sin()) * 6.0
+                })
+                .collect();
+            ui.painter().add(egui::Shape::line(arc, stroke));
+            ui.painter().line_segment([c + egui::vec2(0.0, -7.5), c + egui::vec2(0.0, -2.0)], stroke);
+            ui.label(egui::RichText::new("DeskBuddy").size(16.0).strong());
+        });
+        ui.add_space(14.0);
+
         let rows: Vec<(Tab, egui::Response)> = [Tab::Stats, Tab::Pomodoro, Tab::Tasks, Tab::Theme]
             .into_iter()
-            .map(|tab| (tab, ui.allocate_response(egui::vec2(width, 40.0), egui::Sense::click())))
+            .map(|tab| (tab, ui.allocate_response(egui::vec2(width, 38.0), egui::Sense::click())))
             .collect();
-        let target = rows.iter().find(|(t, _)| *t == self.tab).map(|(_, r)| r.rect.top()).unwrap_or(0.0);
-        let y = ui.ctx().animate_value_with_time(egui::Id::new("sidebar-highlight"), target, 0.2);
-        let highlight = egui::Rect::from_min_size(egui::pos2(rows[0].1.rect.left(), y), egui::vec2(width, 40.0));
         let painter = ui.painter();
-        // the selected tab: accent-tinted glass with an accent edge, not a solid block
-        painter.rect(highlight, 12.0, accent.gamma_multiply(0.18), egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.55)));
         for (tab, response) in &rows {
             let r = response.rect;
             let selected = *tab == self.tab;
-            if response.hovered() && !selected {
-                painter.rect_filled(r, 12.0, text.gamma_multiply(0.06));
-            }
-            // the icon sits in a rounded chip: accent-tinted when selected
-            let chip = egui::Rect::from_center_size(egui::pos2(r.left() + 26.0, r.center().y), egui::vec2(30.0, 30.0));
             if selected {
-                painter.rect_filled(chip, 9.0, accent.gamma_multiply(0.22));
+                painter.rect_filled(r, 10.0, accent.gamma_multiply(0.16));
+            } else if response.hovered() {
+                painter.rect_filled(r, 10.0, v.text_color().gamma_multiply(0.05));
             }
-            let ink = if selected { text } else { text.gamma_multiply(0.7) };
-            ui::icon(painter, chip.center(), tab.icon(), if selected { accent } else { ink });
+            let chip = egui::Rect::from_center_size(egui::pos2(r.left() + 26.0, r.center().y), egui::vec2(26.0, 26.0));
+            if selected {
+                painter.rect_filled(chip, 8.0, accent);
+            }
+            let ink = if selected { v.text_color() } else { v.text_color().gamma_multiply(0.72) };
+            ui::icon(painter, chip.center(), tab.icon(), if selected { on_accent } else { ink });
             painter.text(
                 egui::pos2(r.left() + 48.0, r.center().y),
                 egui::Align2::LEFT_CENTER,
@@ -517,11 +530,27 @@ impl App {
                 let _ = tasks::set_setting(&self.db, "ui_tab", tab.name());
             }
         }
+
+        // Quit: a full row like the tabs above, not a stray glyph
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.add_space(12.0);
-            if ui::icon_button(ui, ui::Icon::Power, "Quit DeskBuddy").clicked() {
+            ui.add_space(10.0);
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 38.0), egui::Sense::click());
+            if response.hovered() {
+                ui.painter().rect_filled(rect, 10.0, v.text_color().gamma_multiply(0.05));
+            }
+            let ink = v.text_color().gamma_multiply(0.72);
+            ui::icon(ui.painter(), egui::pos2(rect.left() + 26.0, rect.center().y), ui::Icon::Power, ink);
+            ui.painter().text(
+                egui::pos2(rect.left() + 48.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Quit",
+                egui::FontId::proportional(15.0),
+                ink,
+            );
+            if response.clicked() {
                 self.shared.quit.store(true, Ordering::Relaxed);
             }
+            let _ = response.on_hover_text("Quit DeskBuddy");
         });
     }
 }
@@ -718,13 +747,14 @@ impl eframe::App for App {
         }
 
         let colors = self.status_colors();
-        let bg = self.palette.map(|p| p.bg).unwrap_or(ctx.style().visuals.window_fill);
-        self.backdrop.paint(ctx, bg);
-        // the sidebar: a darker sheet of the same glass, a hairline at its edge
-        let side_fill = if ctx.style().visuals.dark_mode { egui::Color32::from_black_alpha(70) } else { ui::white(90) };
+        let v = ctx.style().visuals.clone();
+        let bg = self.palette.map(|p| p.bg).unwrap_or(v.window_fill);
+        ui::backdrop::paint(ctx, bg, ui::backdrop::shade_of(bg, v.dark_mode));
+        // the sidebar: a slightly recessed sheet over the background, a hairline at its edge
+        let side_fill = if ctx.style().visuals.dark_mode { egui::Color32::from_black_alpha(45) } else { ui::white(90) };
         let side = egui::Frame::none()
             .fill(side_fill)
-            .stroke(egui::Stroke::new(1.0_f32, ui::glass(&ctx.style().visuals).1))
+            .stroke(egui::Stroke::new(1.0_f32, ui::surface(&ctx.style().visuals).1))
             .inner_margin(egui::Margin::symmetric(10.0, 0.0));
         egui::SidePanel::left("sidebar").resizable(false).exact_width(170.0).frame(side).show(ctx, |ui| self.sidebar(ui));
         let central = egui::Frame::none().inner_margin(16.0);
@@ -736,7 +766,6 @@ impl eframe::App for App {
                     if let Some(p) = self.palette {
                         ui::apply_palette(ctx, &p);
                     }
-                    self.backdrop.load(ctx, engine::current().map(|(wp, _)| wp));
                 }
             }
             Tab::Pomodoro => {
@@ -807,7 +836,6 @@ fn main() -> Result<(), String> {
         Box::new(move |cc| {
             let app = App::new(shared.clone(), show).map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e))?;
             ui::apply_style(&cc.egui_ctx);
-            app.backdrop.load(&cc.egui_ctx, engine::current().map(|(wp, _)| wp));
             if let Some(p) = app.palette {
                 ui::apply_palette(&cc.egui_ctx, &p);
             }

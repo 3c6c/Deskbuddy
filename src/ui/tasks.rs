@@ -6,7 +6,7 @@ use eframe::egui;
 use rusqlite::Connection;
 
 use crate::tasks::{self, Repeat, Task};
-use crate::ui::{card, glass, icon, primary, segmented, Icon};
+use crate::ui::{card, icon, primary, segmented, surface, Icon};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -104,19 +104,22 @@ impl TasksTab {
             calendar(ctx, "calendar", today, &mut d.pick, &mut d.due);
         }
         let view = self.view;
-        if view == View::History {
-            self.history(ui, db, today, colors);
-            return;
-        }
-        if view != View::Done {
-            self.add_row(ui, db, today);
-        }
-        match rows(db, view, today) {
-            Ok(list) => self.list(ui, db, &list, today, colors),
-            Err(e) => {
-                ui.colored_label(colors.1, format!("cannot read tasks: {e}"));
+        // the whole page scrolls: nothing is cut off when the window is tiled short
+        egui::ScrollArea::vertical().id_salt("scroll-tasks").auto_shrink([false, false]).show(ui, |ui| {
+            if view == View::History {
+                self.history(ui, db, today, colors);
+            } else {
+                if view != View::Done {
+                    self.add_row(ui, db, today);
+                }
+                match rows(db, view, today) {
+                    Ok(list) => self.list(ui, db, &list, today, colors),
+                    Err(e) => {
+                        ui.colored_label(colors.1, format!("cannot read tasks: {e}"));
+                    }
+                };
             }
-        };
+        });
         self.dialog(ctx, db, today);
     }
 
@@ -251,12 +254,10 @@ impl TasksTab {
             });
             return;
         }
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for t in rows {
-                self.row(ui, db, t, today, colors.1);
-                ui.add_space(2.0);
-            }
-        });
+        for t in rows {
+            self.row(ui, db, t, today, colors.1);
+            ui.add_space(2.0);
+        }
     }
 
     /// One task: a fixed-height glass card — check circle and title at the left, the due
@@ -266,9 +267,9 @@ impl TasksTab {
         let (done, is_active) = (t.status == "done", t.status == "active");
         let height = if done { 38.0 } else { 48.0 };
         let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
-        let (fill, edge) = glass(&v);
+        let (fill, edge) = surface(&v);
         let fill = if row.hovered() && !done { v.text_color().gamma_multiply(0.06) } else { fill };
-        ui.painter().rect(rect, 14.0, fill, egui::Stroke::new(1.0_f32, edge));
+        ui.painter().rect(rect, 12.0, fill, egui::Stroke::new(1.0_f32, edge));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.set_min_height(height);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -423,25 +424,23 @@ impl TasksTab {
             return;
         }
         let weak = ui.visuals().weak_text_color();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for day in days {
-                let done = day.sessions.iter().filter(|s| s.completed).count();
-                let sessions = if done == 1 { "1 session".to_string() } else { format!("{done} sessions") };
-                card(ui, |ui| {
-                    ui.label(egui::RichText::new(format!("{} · {} · {sessions}", day.date.format("%a %b %-d"), minutes(day.seconds()))).strong());
-                    for s in &day.sessions {
-                        ui.horizontal(|ui| {
-                            let task = s.task_title.clone().unwrap_or_else(|| "(no task)".into());
-                            ui.label(format!("{} · {} · {task}", start_clock(&s.started_at), spent(s.seconds)));
-                            if !s.completed {
-                                ui.label(egui::RichText::new("stopped early").small().color(weak));
-                            }
-                        });
-                    }
-                });
-                ui.add_space(4.0);
-            }
-        });
+        for day in days {
+            let done = day.sessions.iter().filter(|s| s.completed).count();
+            let sessions = if done == 1 { "1 session".to_string() } else { format!("{done} sessions") };
+            card(ui, |ui| {
+                ui.label(egui::RichText::new(format!("{} · {} · {sessions}", day.date.format("%a %b %-d"), minutes(day.seconds()))).strong());
+                for s in &day.sessions {
+                    ui.horizontal(|ui| {
+                        let task = s.task_title.clone().unwrap_or_else(|| "(no task)".into());
+                        ui.label(format!("{} · {} · {task}", start_clock(&s.started_at), spent(s.seconds)));
+                        if !s.completed {
+                            ui.label(egui::RichText::new("stopped early").small().color(weak));
+                        }
+                    });
+                }
+            });
+            ui.add_space(4.0);
+        }
     }
 }
 

@@ -219,7 +219,9 @@ impl StatsTab {
             }
         }
         let Some(c) = self.cache.take() else { return };
-        self.header(ui, db, today);
+        // the whole page scrolls: nothing is cut off when the window is tiled short
+        egui::ScrollArea::vertical().id_salt("scroll-stats").auto_shrink([false, false]).show(ui, |ui| {
+            self.header(ui, db, today);
         ui.add_space(12.0);
         self.tiles(ui, &c, today);
         ui.add_space(12.0);
@@ -250,15 +252,21 @@ impl StatsTab {
             });
         }
         self.cache = Some(c);
+        });
     }
 
-    /// The date at title size, the recap setting inline at the right.
+    /// The date at title size, the recap setting anchored at the right. The setting is
+    /// laid out left-to-right: in a right-to-left tail egui mirrors compound controls,
+    /// so the time fields would read minute-first.
     fn header(&mut self, ui: &mut egui::Ui, db: &Connection, today: NaiveDate) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(today.format("%A, %B %-d").to_string()).size(18.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.recap_setting(ui, db);
-            });
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::hover());
+            let width = 300.0_f32.min(rect.width());
+            ui.allocate_new_ui(
+                egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(egui::pos2(rect.right() - width, rect.top()), rect.right_bottom())),
+                |ui| self.recap_setting(ui, db),
+            );
         });
     }
 

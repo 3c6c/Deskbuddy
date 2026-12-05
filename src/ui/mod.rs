@@ -61,11 +61,10 @@ impl Palette {
 /// repaints the desktop reads as broken. Called at startup and after each apply.
 pub fn apply_palette(ctx: &egui::Context, p: &Palette) {
     let mut v = if p.light { egui::Visuals::light() } else { egui::Visuals::dark() };
-    // panels are see-through: the backdrop and the glass cards carry the background
-    v.panel_fill = egui::Color32::TRANSPARENT;
-    // dialogs, popups and the cards' base: opaque theme background
+    // panels are the theme background: solid, whatever is behind the window
+    v.panel_fill = p.bg;
+    // dialogs and popups: opaque theme background
     v.window_fill = p.bg;
-    v.extreme_bg_color = p.surface;
     v.faint_bg_color = p.border;
     v.code_bg_color = p.surface;
     v.hyperlink_color = p.accent;
@@ -79,12 +78,12 @@ pub fn apply_palette(ctx: &egui::Context, p: &Palette) {
     }
     v.widgets.noninteractive.weak_bg_fill = p.bg;
     v.widgets.noninteractive.bg_fill = p.bg;
-    // controls are glass too: a veil that thickens on hover and press, a hairline edge
-    let veil = |a: u8| if p.light { white(a.saturating_mul(4)) } else { white(a) };
-    let edge = if p.light { egui::Color32::from_black_alpha(26) } else { white(24) };
-    for (w, a) in [(&mut v.widgets.inactive, 14), (&mut v.widgets.hovered, 26), (&mut v.widgets.active, 36), (&mut v.widgets.open, 26)] {
-        w.weak_bg_fill = veil(a);
-        w.bg_fill = veil(a);
+    // controls are raised steps of the background, opaque, a hairline edge
+    let step = |t: f32| p.bg.lerp_to_gamma(p.fg, t);
+    let edge = if p.light { egui::Color32::from_black_alpha(26) } else { p.fg.gamma_multiply(0.16) };
+    for (w, t) in [(&mut v.widgets.inactive, 0.04), (&mut v.widgets.hovered, 0.08), (&mut v.widgets.active, 0.12), (&mut v.widgets.open, 0.08)] {
+        w.weak_bg_fill = step(t);
+        w.bg_fill = step(t);
         w.bg_stroke = egui::Stroke::new(1.0_f32, edge);
         w.expansion = 0.0;
     }
@@ -138,24 +137,23 @@ pub fn white(alpha: u8) -> egui::Color32 {
     egui::Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha)
 }
 
-/// Frosted glass over the blurred backdrop, as (fill, edge): dark themes frost with a
-/// faint white veil, light ones with a thick white one.
-pub fn glass(v: &egui::Visuals) -> (egui::Color32, egui::Color32) {
+/// A raised, opaque surface and its hairline edge: the one card treatment every tab
+/// uses. Solid on purpose — nothing here shows through to whatever is behind the window.
+pub fn surface(v: &egui::Visuals) -> (egui::Color32, egui::Color32) {
     if v.dark_mode {
-        (white(10), white(30))
+        (v.window_fill.lerp_to_gamma(v.text_color(), 0.05), v.text_color().gamma_multiply(0.14))
     } else {
-        (white(140), egui::Color32::from_black_alpha(20))
+        (v.window_fill.lerp_to_gamma(egui::Color32::BLACK, 0.035), egui::Color32::from_black_alpha(26))
     }
 }
 
-/// A glass card: frosted fill, a bright hairline edge, generous rounding and padding —
-/// the one card style every tab uses.
+/// A card: raised surface, hairline edge, generous rounding and padding.
 pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let (fill, edge) = glass(ui.visuals());
+    let (fill, edge) = surface(ui.visuals());
     egui::Frame::none()
         .fill(fill)
         .stroke(egui::Stroke::new(1.0_f32, edge))
-        .rounding(16.0)
+        .rounding(12.0)
         .inner_margin(16.0)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -220,18 +218,6 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], selected: usize) -> Option
     clicked
 }
 
-/// A round, frameless button with a painted icon; the hint shows on hover.
-pub fn icon_button(ui: &mut egui::Ui, icon_kind: Icon, hint: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
-    let v = ui.visuals();
-    if response.hovered() {
-        ui.painter().circle_filled(rect.center(), 17.0, v.text_color().gamma_multiply(0.08));
-    }
-    let ink = if response.hovered() { v.text_color() } else { v.text_color().gamma_multiply(0.65) };
-    icon(ui.painter(), rect.center(), icon_kind, ink);
-    response.on_hover_text(hint)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Power,
@@ -248,15 +234,15 @@ pub fn icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: egui
     let at = |x: f32, y: f32| center + egui::vec2(x, y);
     match icon {
         Icon::Power => {
+            // an open arc, the gap at twelve o'clock, the stub crossing it
             painter.add(egui::Shape::Path(egui::epaint::PathShape::line(
                 (0..=20).map(|i| {
-                    // an open arc, the gap at the top
-                    let a = (-60.0 + i as f32 * 300.0 / 20.0 - 90.0).to_radians() + std::f32::consts::PI;
-                    center + egui::vec2(a.cos(), a.sin()) * 6.5
+                    let a = (-45.0 + i as f32 * 270.0 / 20.0).to_radians();
+                    center + egui::vec2(a.cos(), a.sin()) * 7.5
                 }).collect(),
                 stroke,
             )));
-            painter.line_segment([at(0.0, -8.0), at(0.0, -1.5)], stroke);
+            painter.line_segment([at(0.0, -9.5), at(0.0, -2.0)], stroke);
         }
         Icon::Grid => {
             for (x, y) in [(-3.5, -3.5), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
@@ -264,10 +250,10 @@ pub fn icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: egui
             }
         }
         Icon::Palette => {
-            painter.circle_stroke(center, 7.0, stroke);
-            for (x, y) in [(-3.0, -2.5), (2.5, -3.0), (3.5, 2.0)] {
-                painter.circle_filled(at(x, y), 1.4, color);
-            }
+            // a framed picture: a sun over the mountains
+            painter.rect_stroke(egui::Rect::from_center_size(center, egui::vec2(14.0, 12.0)), 2.0, stroke);
+            painter.circle_filled(at(3.5, -2.5), 1.4, color);
+            painter.add(egui::Shape::line(vec![at(-5.5, 3.5), at(-2.0, -0.5), at(1.0, 2.5), at(2.5, 1.0)], stroke));
         }
         Icon::Clock => {
             painter.circle_stroke(center, 7.0, stroke);

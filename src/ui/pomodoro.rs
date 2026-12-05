@@ -78,19 +78,23 @@ impl PomodoroTab {
                 });
             });
         egui::CentralPanel::default().frame(egui::Frame::none()).show_inside(ui, |ui| {
-            card(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    let size = (ui.available_height() - 150.0).clamp(160.0, 300.0);
-                    ring(ui, pomo, palette, size);
-                    dots(ui, pomo, palette, muted);
-                    ui.add_space(4.0);
-                    controls(ui, pomo, events);
-                    ui.add_space(10.0);
-                    // the focus picker as the ring card's footer: what the timer counts toward
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Focusing on").weak());
-                        focus_picker(ui, db);
-                        right_label(ui, &stats_line(stats), 14.0, muted);
+            // scroll only when the window is tiled too short for the ring
+            egui::ScrollArea::vertical().id_salt("scroll-pomodoro").auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_min_height(ui.available_height());
+                card(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        let size = (ui.available_height() - 150.0).clamp(160.0, 300.0);
+                        ring(ui, pomo, palette, size);
+                        dots(ui, pomo, palette, muted);
+                        ui.add_space(4.0);
+                        controls(ui, pomo, events);
+                        ui.add_space(10.0);
+                        // the focus picker as the ring card's footer: what the timer counts toward
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Focusing on").weak());
+                            focus_picker(ui, db);
+                            right_label(ui, &stats_line(stats), 14.0, muted);
+                        });
                     });
                 });
             });
