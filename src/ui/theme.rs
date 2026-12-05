@@ -11,11 +11,10 @@ use rusqlite::Connection;
 use crate::engine::{self, Colors};
 use crate::tasks;
 use crate::ui::backdrop::cover_uv;
-use crate::ui::{card, color32, segmented};
+use crate::ui::{card, color32, eyebrow, segmented};
 
-/// A wallpaper tile: 16:10, the file name in the strip below it.
-const TILE: egui::Vec2 = egui::vec2(180.0, 112.5);
-const NAME_STRIP: f32 = 22.0;
+/// A wallpaper tile: 16:10, the file name overlaid on a scrim at its foot.
+const TILE: egui::Vec2 = egui::vec2(200.0, 125.0);
 const GAP: f32 = 12.0;
 
 type Decoded = (PathBuf, egui::ColorImage);
@@ -68,31 +67,33 @@ impl ThemeTab {
         let ctx = ui.ctx().clone();
         self.drain(&ctx, db);
         card(ui, |ui| {
+            // one header row: the theme's name, then base switch, Change… and Refresh
             ui.horizontal(|ui| {
                 let name = self.current.as_deref().map(file_stem).unwrap_or_else(|| "No theme applied".into());
-                ui.heading(name);
-                ui.add_space(8.0);
-                if let Some(i) = segmented(ui, &["Dark", "Light"], usize::from(self.light)) {
-                    if (i == 1) != self.light {
-                        self.set_base(i == 1, db, &ctx);
+                eyebrow(ui, "Theme");
+                let response = ui.label(egui::RichText::new(name).size(18.0).strong());
+                response.on_hover_text(self.dir.display().to_string());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Refresh").clicked() {
+                        self.rescan();
                     }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(self.dir.display().to_string()).small().weak());
-                if ui.small_button("Change…").clicked() {
-                    let (picked, ctx) = (self.picked_dir.clone(), ctx.clone());
-                    std::thread::spawn(move || {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            *picked.lock().unwrap() = Some(dir);
+                    if ui.small_button("Change…").clicked() {
+                        let (picked, ctx) = (self.picked_dir.clone(), ctx.clone());
+                        std::thread::spawn(move || {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                *picked.lock().unwrap() = Some(dir);
+                            }
+                            ctx.request_repaint();
+                        });
+                    }
+                    if let Some(i) = segmented(ui, &["Dark", "Light"], usize::from(self.light)) {
+                        if (i == 1) != self.light {
+                            self.set_base(i == 1, db, &ctx);
                         }
-                        ctx.request_repaint();
-                    });
-                }
-                if ui.small_button("Refresh").clicked() {
-                    self.rescan();
-                }
+                    }
+                });
             });
+            ui.add_space(4.0);
             self.strip(ui);
             let mut dismiss = false;
             if let Some((text, is_error)) = &self.status {
@@ -109,7 +110,7 @@ impl ThemeTab {
                 self.status = None;
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         self.grid(ui);
         self.just_applied.take()
     }
@@ -203,31 +204,31 @@ impl ThemeTab {
                         self.tile(ui, path.clone());
                     }
                 });
-                ui.add_space(4.0);
+                ui.add_space(GAP);
             }
         });
     }
 
-    /// One wallpaper: cover-cropped thumbnail, name below; lifts on hover, carries the
-    /// "Applied" badge when current and a spinner while applying.
+    /// One wallpaper: cover-cropped thumbnail with the file name on a scrim at its foot;
+    /// lifts on hover, carries the "Applied" badge when current, a spinner while applying.
     fn tile(&mut self, ui: &mut egui::Ui, path: PathBuf) {
         let ctx = ui.ctx().clone();
         self.request_thumb(&ctx, path.clone());
         let is_current = self.current.as_deref() == Some(path.as_path());
         let is_applying = self.applying.as_deref() == Some(path.as_path());
         let name = file_stem(&path);
-        let (rect, response) = ui.allocate_exact_size(TILE + egui::vec2(0.0, NAME_STRIP), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(TILE, egui::Sense::click());
         let lift = ctx.animate_bool_with_time(response.id, response.hovered(), 0.12);
-        let image = egui::Rect::from_min_size(rect.min, TILE).expand(3.0 * lift);
+        let image = rect.expand(3.0 * lift);
         let v = ui.visuals().clone();
         match self.thumbs.get(&path) {
             Some(t) => egui::Image::from_texture(t)
                 .uv(cover_uv(t.size_vec2(), TILE))
-                .rounding(8.0)
+                .rounding(10.0)
                 .tint(if is_applying { egui::Color32::from_gray(140) } else { egui::Color32::WHITE })
                 .paint_at(ui, image),
             None => {
-                ui.painter().rect_filled(image, 8.0, v.extreme_bg_color);
+                ui.painter().rect_filled(image, 10.0, v.extreme_bg_color);
             }
         }
         let border = if is_current {
@@ -235,7 +236,7 @@ impl ThemeTab {
         } else {
             egui::Stroke::new(1.0_f32, v.text_color().gamma_multiply(0.1 + 0.3 * lift))
         };
-        ui.painter().rect_stroke(image, 8.0, border);
+        ui.painter().rect_stroke(image, 10.0, border);
         if is_current {
             let badge = egui::Rect::from_min_size(image.min + egui::vec2(8.0, 8.0), egui::vec2(62.0, 20.0));
             ui.painter().rect_filled(badge, 10.0, v.selection.bg_fill);
@@ -244,10 +245,18 @@ impl ThemeTab {
         if is_applying {
             egui::Spinner::new().size(28.0).paint_at(ui, egui::Rect::from_center_size(image.center(), egui::Vec2::splat(28.0)));
         }
-        let label = egui::pos2(rect.left() + 2.0, rect.top() + TILE.y + 4.0);
-        let shown = elide(&name, 26);
-        ui.painter().text(label, egui::Align2::LEFT_TOP, &shown, egui::FontId::proportional(12.0), v.text_color());
-        // the full name only when the strip cut it: a tooltip always on covers the next row
+        // the name over a scrim at the tile's foot, elided to the tile's width
+        let scrim_h = 26.0;
+        let scrim = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - scrim_h), rect.right_bottom());
+        ui.painter().rect_filled(scrim, 10.0, egui::Color32::from_black_alpha(130));
+        let (font, ink) = (egui::FontId::proportional(12.0), egui::Color32::WHITE);
+        let painter = ui.painter_at(rect);
+        let mut shown = name.clone();
+        while painter.layout_no_wrap(shown.clone(), font.clone(), ink).size().x > TILE.x - 16.0 && shown.chars().count() > 5 {
+            shown = elide(&shown, shown.chars().count() - 1);
+        }
+        painter.text(egui::pos2(rect.left() + 8.0, scrim.center().y), egui::Align2::LEFT_CENTER, &shown, font, ink);
+        // the full name only when the tile cut it: a tooltip always on covers the grid
         let response = if shown != name { response.on_hover_text(&name) } else { response };
         if response.clicked() {
             self.apply(ctx, path);

@@ -6,7 +6,7 @@ use eframe::egui;
 use rusqlite::Connection;
 
 use crate::tasks::{self, Repeat, Task};
-use crate::ui::{card, icon, primary, segmented, Icon};
+use crate::ui::{card, glass, icon, primary, segmented, Icon};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -60,6 +60,8 @@ pub struct TasksTab {
     /// Index into REPEATS.
     add_repeat: usize,
     add_pick: Pick,
+    /// The options row stays open after the input is cleared (a reminder keeps its date).
+    expanded: bool,
     /// Where the last added task went, e.g. "Added to Upcoming · Dec 9".
     added: Option<String>,
     draft: Option<Draft>,
@@ -132,19 +134,27 @@ impl TasksTab {
         true
     }
 
-    /// The composer: everything a task needs, set before it is added.
+    /// The composer: row one is the input, the kind and Add; the options — date, repeat,
+    /// notes, and the reminder's time — appear in a second row once there is something
+    /// to attach them to.
     fn add_row(&mut self, ui: &mut egui::Ui, db: &Connection, today: NaiveDate) {
         let reminder = self.add_kind == "reminder";
+        let expanded = !self.add.trim().is_empty() || self.expanded;
+        if self.add.trim().is_empty() && !self.expanded {
+            // collapsed: drop whatever a cleared draft left behind
+            self.add_notes.clear();
+            self.add_repeat = 0;
+            if !reminder {
+                self.add_due = None;
+            }
+        }
         card(ui, |ui| {
             let mut submit = false;
             ui.horizontal(|ui| {
                 // a finite field width: an infinite one pushes the kind switch and the Add
                 // button past the panel's edge, where they are invisible and unclickable
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.add)
-                        .desired_width(ui.available_width() - 290.0)
-                        .hint_text("Add a task…"),
-                );
+                let width = (ui.available_width() * 0.6).max(180.0);
+                let field = ui.add(egui::TextEdit::singleline(&mut self.add).desired_width(width).hint_text("Add a task…"));
                 submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 // reminder tasks are one-shot alerts: they never become the timer's focus
                 let picked = ui.scope(|ui| segmented(ui, &["Timer", "Reminder"], usize::from(reminder)));
@@ -152,6 +162,7 @@ impl TasksTab {
                 if let Some(i) = picked.inner {
                     self.add_kind = (if i == 1 { "reminder" } else { "pomodoro" }).into();
                     if i == 1 {
+                        self.expanded = true;
                         let (date, time) = default_reminder(chrono::Local::now().naive_local());
                         self.add_due = Some(date);
                         self.add_time = TimeInput::from(time);
@@ -162,19 +173,20 @@ impl TasksTab {
                     field.request_focus();
                 }
             });
-            ui.horizontal(|ui| {
-                ui.label("Date");
-                date_button(ui, today, &mut self.add_due, &mut self.add_pick, !reminder);
-                if reminder {
-                    ui.label("Time");
-                    time_input(ui, &mut self.add_time);
-                }
-                ui.add(egui::TextEdit::singleline(&mut self.add_notes).hint_text("Notes (optional)").desired_width(ui.available_width()));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Repeat");
-                repeat_input(ui, &mut self.add_repeat, &mut self.add_due, today);
-            });
+            if expanded {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Date");
+                    date_button(ui, today, &mut self.add_due, &mut self.add_pick, !reminder);
+                    if reminder {
+                        ui.label("Time");
+                        time_input(ui, &mut self.add_time);
+                    }
+                    ui.label("Repeat");
+                    repeat_input(ui, &mut self.add_repeat, &mut self.add_due, today);
+                    ui.add(egui::TextEdit::singleline(&mut self.add_notes).hint_text("Notes (optional)").desired_width(ui.available_width()));
+                });
+            }
             if let Some(added) = &self.added {
                 ui.label(egui::RichText::new(added).small().weak());
             }
@@ -217,6 +229,7 @@ impl TasksTab {
                 self.add.clear();
                 self.add_notes.clear();
                 self.add_repeat = 0;
+                self.expanded = false;
                 if reminder {
                     let (date, time) = default_reminder(chrono::Local::now().naive_local());
                     self.add_due = Some(date);
@@ -246,14 +259,22 @@ impl TasksTab {
         });
     }
 
-    /// One task: check circle, title (bell on reminders), due chip; Focus and Edit at the right.
+    /// One task: a fixed-height glass card — check circle and title at the left, the due
+    /// chip and, on hover, Focus and Edit at the right. Done rows are compact.
     fn row(&mut self, ui: &mut egui::Ui, db: &Connection, t: &Task, today: NaiveDate, red: egui::Color32) {
         let v = ui.visuals().clone();
         let (done, is_active) = (t.status == "done", t.status == "active");
-        let content = card(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, check) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
-                let c = rect.center();
+        let height = if done { 38.0 } else { 48.0 };
+        let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+        let (fill, edge) = glass(&v);
+        let fill = if row.hovered() && !done { v.text_color().gamma_multiply(0.06) } else { fill };
+        ui.painter().rect(rect, 14.0, fill, egui::Stroke::new(1.0_f32, edge));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.set_min_height(height);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add_space(14.0);
+                let (spot, check) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                let c = spot.center();
                 if done {
                     ui.painter().circle_filled(c, 9.0, v.selection.bg_fill);
                     icon(ui.painter(), c, Icon::Check, v.selection.stroke.color);
@@ -264,23 +285,25 @@ impl TasksTab {
                 if check.on_hover_text(if done { "Reopen" } else { "Mark done" }).clicked() {
                     let _ = tasks::set_done(db, t.id, !done);
                 }
-                let title = egui::RichText::new(&t.title);
-                ui.label(if done { title.strikethrough().weak() } else { title });
+                ui.add_space(6.0);
+                let mut title = egui::RichText::new(&t.title).size(15.0);
+                if done {
+                    title = title.strikethrough().weak();
+                }
+                ui.add(egui::Label::new(title).truncate());
                 if t.kind == "reminder" {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                     icon(ui.painter(), rect.center(), Icon::Bell, v.weak_text_color());
                 }
-                if let Some(due) = t.due {
-                    let overdue = !done && due < today;
-                    let chip = egui::RichText::new(chip_text(due, t.remind_time, t.reminded, t.repeat, today)).small().color(if overdue { red } else { v.weak_text_color() });
-                    egui::Frame::none().fill(v.extreme_bg_color).rounding(10.0).inner_margin(egui::Margin::symmetric(8.0, 2.0)).show(ui, |ui| ui.label(chip));
-                }
+                // the right cluster: chip, then the hover-revealed actions
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Edit").clicked() {
+                    ui.add_space(14.0);
+                    let show = (row.hovered() && !done) || is_active;
+                    if show && ui.button("Edit").clicked() {
                         self.open(t);
                     }
                     // done rows and reminders can't be the focus target
-                    if !done && t.kind == "pomodoro" {
+                    if show && !done && t.kind == "pomodoro" {
                         let focus = ui
                             .add(egui::Button::new(if is_active { "● Focusing" } else { "Focus" }).selected(is_active))
                             .on_hover_text("Make this the timer's focus task");
@@ -288,13 +311,14 @@ impl TasksTab {
                             let _ = tasks::set_active(db, Some(t.id));
                         }
                     }
+                    if let Some(due) = t.due {
+                        let overdue = !done && due < today;
+                        let chip = egui::RichText::new(chip_text(due, t.remind_time, t.reminded, t.repeat, today)).small().color(if overdue { red } else { v.weak_text_color() });
+                        egui::Frame::none().fill(v.extreme_bg_color).rounding(10.0).inner_margin(egui::Margin::symmetric(8.0, 2.0)).show(ui, |ui| ui.label(chip));
+                    }
                 });
             });
-            ui.min_rect()
         });
-        if ui.rect_contains_pointer(content) {
-            ui.painter().rect_filled(content.expand(12.0), 12.0, v.text_color().gamma_multiply(0.04));
-        }
     }
 
     fn open(&mut self, t: &Task) {
@@ -669,6 +693,41 @@ pub fn start_clock(stamp: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text rects a pass of the tab draws, with one task in the list.
+    fn drawn(ctx: &egui::Context, screen: egui::Rect, tab: &mut TasksTab, db: &Connection, today: NaiveDate) -> Vec<(String, egui::Rect)> {
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| tab.show(ctx, ui, db, today, (egui::Color32::WHITE, egui::Color32::RED), None));
+        });
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), egui::Rect::from_min_size(t.pos, t.galley.size()))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_composer_and_rows_stay_inside_the_window_at_both_sizes() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        tasks::add_with(&db, "Ship the release", "pomodoro", "", Some(today), None).unwrap();
+        for size in [egui::vec2(778.0, 568.0), egui::vec2(1258.0, 833.0)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let ctx = egui::Context::default();
+            crate::ui::apply_style(&ctx);
+            ctx.style_mut(|s| s.animation_time = 0.0);
+            let mut tab = TasksTab::new();
+            let texts = drawn(&ctx, screen, &mut tab, &db, today);
+            let find = |text: &str| texts.iter().find(|(s, _)| s == text).map(|(_, r)| *r);
+            for what in ["Add a task…", "Add", "Ship the release"] {
+                let r = find(what).unwrap_or_else(|| panic!("{what} is not drawn at {size:?}"));
+                assert!(screen.contains_rect(r), "{what:?} at {r:?} is outside {screen:?} at {size:?}");
+            }
+        }
+    }
 
     #[test]
     fn escape_closes_the_calendar_then_the_dialog_then_nothing() {

@@ -7,7 +7,7 @@ use eframe::egui;
 use rusqlite::Connection;
 
 use super::tasks::{time_input, TimeInput};
-use super::{card, icon, segmented, Icon};
+use super::{card, eyebrow, icon, right_label, segmented, Icon};
 use crate::tasks::{self, Counts, Task};
 
 /// What the grid covers: the 12 months up to today, or one calendar year.
@@ -219,18 +219,47 @@ impl StatsTab {
             }
         }
         let Some(c) = self.cache.take() else { return };
+        self.header(ui, db, today);
+        ui.add_space(12.0);
         self.tiles(ui, &c, today);
-        ui.add_space(8.0);
-        card(ui, |ui| self.grid(ui, &c, today, selected));
-        ui.add_space(8.0);
-        let (range, focus) = (self.view.range(today), self.focus);
-        ui.columns(2, |cols| {
-            card(&mut cols[0], |ui| details(ui, &c, today, selected));
-            card(&mut cols[1], |ui| weekdays(ui, if focus { &c.focus } else { &c.days }, range, focus));
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            eyebrow(ui, "Activity");
+            ui.add_space(4.0);
+            self.grid(ui, &c, today, selected);
         });
+        ui.add_space(12.0);
+        let (range, focus) = (self.view.range(today), self.focus);
+        let fill = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+            card(ui, |ui| {
+                add(ui);
+                ui.set_min_height(150.0);
+            });
+        };
+        let mut day = |ui: &mut egui::Ui| details(ui, &c, today, selected);
+        let mut week = |ui: &mut egui::Ui| weekdays(ui, if focus { &c.focus } else { &c.days }, range, focus);
+        if ui.available_width() < 620.0 {
+            // narrow: stack the two cards instead of squeezing them side by side
+            fill(ui, &mut day);
+            ui.add_space(12.0);
+            fill(ui, &mut week);
+        } else {
+            ui.columns(2, |cols| {
+                fill(&mut cols[0], &mut day);
+                fill(&mut cols[1], &mut week);
+            });
+        }
         self.cache = Some(c);
-        ui.add_space(8.0);
-        self.recap_setting(ui, db);
+    }
+
+    /// The date at title size, the recap setting inline at the right.
+    fn header(&mut self, ui: &mut egui::Ui, db: &Connection, today: NaiveDate) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(today.format("%A, %B %-d").to_string()).size(18.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.recap_setting(ui, db);
+            });
+        });
     }
 
     /// "Daily recap at 9 : 00 PM": a notification with the day's numbers.
@@ -262,14 +291,21 @@ impl StatsTab {
             ("Streak", plural(streak, "day")),
             ("Longest streak", plural(longest, "day")),
         ];
-        ui.columns(4, |cols| {
-            for (ui, (label, value)) in cols.iter_mut().zip(tiles) {
-                card(ui, |ui| {
-                    ui.label(egui::RichText::new(label).small().weak());
-                    ui.label(egui::RichText::new(value).size(22.0).strong());
-                });
+        let tile = |ui: &mut egui::Ui, t: &(&str, String)| {
+            card(ui, |ui| {
+                eyebrow(ui, t.0);
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(&t.1).size(28.0).strong());
+            });
+        };
+        if ui.available_width() >= 540.0 {
+            ui.columns(4, |cols| for (ui, t) in cols.iter_mut().zip(&tiles) { tile(ui, t) });
+        } else {
+            // narrow: two rows of two, the numbers still hero-sized
+            for pair in tiles.chunks(2) {
+                ui.columns(2, |cols| for (ui, t) in cols.iter_mut().zip(pair) { tile(ui, t) });
             }
-        });
+        }
     }
 
     fn grid(&mut self, ui: &mut egui::Ui, c: &Cache, today: NaiveDate, selected: NaiveDate) {
@@ -293,10 +329,8 @@ impl StatsTab {
             if let Some(i) = segmented(ui, &["Tasks", "Focus"], usize::from(self.focus)) {
                 self.focus = i == 1;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let total = if self.focus { format!("{} focus", hours(in_range)) } else { format!("{} done", plural(in_range, "task")) };
-                ui.label(egui::RichText::new(total).weak());
-            });
+            let total = if self.focus { format!("{} focus", hours(in_range)) } else { format!("{} done", plural(in_range, "task")) };
+            right_label(ui, &total, 14.0, ui.visuals().weak_text_color());
         });
 
         let accent = ui.visuals().selection.bg_fill;
@@ -364,25 +398,35 @@ impl StatsTab {
             ))
             .small()
             .weak());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new("more").small().weak());
-                for color in shades.iter().rev() {
-                    let (cell, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-                    ui.painter().rect_filled(cell, 2.0, *color);
-                }
-                ui.label(egui::RichText::new("less").small().weak());
-            });
+            // the legend, painted from the right edge: bare labels can't sit in a
+            // right-to-left tail (egui 0.29 misplaces them)
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            let small = egui::FontId::proportional(12.0);
+            let gap = 8.0;
+            let mut x = rect.right();
+            let word = |text: &str, x: f32| {
+                let g = painter.layout_no_wrap(text.to_owned(), small.clone(), weak);
+                painter.text(egui::pos2(x, rect.center().y), egui::Align2::RIGHT_CENTER, text, small.clone(), weak);
+                g.size().x
+            };
+            x -= word("more", x) + gap;
+            for color in shades.iter().rev() {
+                painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x - size, rect.center().y - size / 2.0), egui::vec2(size, size)), 2.0, *color);
+                x -= size + 4.0;
+            }
+            word("less", x);
         });
     }
 }
 
 /// Seven bars, Monday to Sunday: tasks done (or focus) on each weekday in the range.
 fn weekdays(ui: &mut egui::Ui, values: &BTreeMap<NaiveDate, i64>, r: Range, focus: bool) {
-    ui.label(egui::RichText::new(if focus { "Focus by weekday" } else { "Done by weekday" }).strong());
+    eyebrow(ui, if focus { "Focus by weekday" } else { "Done by weekday" });
     let totals = weekday_totals(values, r.first, r.last);
     let max = totals.iter().copied().max().unwrap_or(0).max(1);
     let (accent, base, weak) = (ui.visuals().selection.bg_fill, ui.visuals().widgets.inactive.bg_fill, ui.visuals().weak_text_color());
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 110.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 100.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     let slot = rect.width() / 7.0;
     let bar_w = (slot - 10.0).min(28.0);
@@ -405,6 +449,7 @@ fn weekdays(ui: &mut egui::Ui, values: &BTreeMap<NaiveDate, i64>, r: Range, focu
 /// The selected day's finished tasks and focus, under the grid.
 fn details(ui: &mut egui::Ui, c: &Cache, today: NaiveDate, selected: NaiveDate) {
     let title = if selected == today { format!("Today · {}", selected.format("%A, %b %-d")) } else { selected.format("%A, %b %-d %Y").to_string() };
+    eyebrow(ui, "This day");
     ui.label(egui::RichText::new(title).strong());
     let (secs, sessions) = c.day_focus;
     if c.day_tasks.is_empty() && secs == 0 {
@@ -412,7 +457,7 @@ fn details(ui: &mut egui::Ui, c: &Cache, today: NaiveDate, selected: NaiveDate) 
         return;
     }
     let check = ui.visuals().selection.bg_fill;
-    egui::ScrollArea::vertical().max_height(ui.available_height().max(40.0)).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
         for t in &c.day_tasks {
             ui.horizontal(|ui| {
                 let (spot, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
@@ -420,9 +465,7 @@ fn details(ui: &mut egui::Ui, c: &Cache, today: NaiveDate, selected: NaiveDate) 
                 ui.label(&t.title);
                 let at = t.completed_at.as_deref().and_then(|s| s.get(11..19)).and_then(|s| NaiveTime::parse_from_str(s, "%H:%M:%S").ok());
                 if let Some(at) = at {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(at.format("%-I:%M %p").to_string()).weak());
-                    });
+                    right_label(ui, &at.format("%-I:%M %p").to_string(), 14.0, ui.visuals().weak_text_color());
                 }
             });
         }
@@ -515,5 +558,44 @@ mod tests {
         assert_eq!(streaks(&days, d("2026-12-05")), (2, 3));
         assert_eq!(streaks(&days, d("2026-12-06")), (0, 3), "a missed day breaks it");
         assert_eq!(streaks(&BTreeMap::new(), d("2026-12-05")), (0, 0));
+    }
+
+    /// Every text drawn by a full pass of the tab, at `screen`.
+    fn drawn(ctx: &egui::Context, screen: egui::Rect, stats: &mut StatsTab, db: &Connection, today: NaiveDate) -> Vec<(String, egui::Rect)> {
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| stats.show(ui, db, today));
+        });
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), egui::Rect::from_min_size(t.pos, t.galley.size()))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_tab_stays_inside_the_window_at_both_sizes() {
+        let today = d("2026-12-05");
+        for size in [egui::vec2(778.0, 568.0), egui::vec2(1258.0, 833.0)] {
+            // the fixed window's central area at 960×600 and at 1440×865
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let ctx = egui::Context::default();
+            crate::ui::apply_style(&ctx);
+            ctx.style_mut(|s| s.animation_time = 0.0);
+            let db = tasks::open_in_memory().unwrap();
+            let mut stats = StatsTab::new();
+            // two passes: scroll areas and columns learn their sizes in the first
+            drawn(&ctx, screen, &mut stats, &db, today);
+            let texts = drawn(&ctx, screen, &mut stats, &db, today);
+            assert!(!texts.is_empty(), "the tab drew nothing at {size:?}");
+            for (text, r) in &texts {
+                assert!(screen.contains_rect(*r), "text {text:?} at {r:?} is outside {screen:?} at {size:?}");
+            }
+            // the four hero numbers came out (the streaks read "0 days" on an empty db)
+            let count = texts.iter().filter(|(_, r)| r.height() > 24.0).count();
+            assert!(count >= 4, "the four hero numbers are missing at {size:?}: {texts:?}");
+        }
     }
 }

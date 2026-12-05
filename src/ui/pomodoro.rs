@@ -9,7 +9,7 @@ use rusqlite::Connection;
 
 use crate::pomodoro::{Event, Phase, Pomodoro, Settings, State};
 use crate::tasks::{self, Stats};
-use crate::ui::{card, primary, Palette};
+use crate::ui::{card, primary, right_label, Palette};
 
 /// The tray's phase colours, so the ring and the tray square always agree.
 const FOCUS: egui::Color32 = egui::Color32::from_rgb(0xe0, 0x4a, 0x3a);
@@ -37,40 +37,65 @@ fn circle(center: egui::Pos2, radius: f32, range: RangeInclusive<f32>) -> Vec<eg
         .collect()
 }
 
-pub fn show(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection, palette: &Option<Palette>, stats: Stats, events: &mut Vec<Event>) {
-    let muted = palette.map(|p| p.muted).unwrap_or(egui::Color32::from_gray(120));
-    // focus, stats and settings live in a bottom panel: content drawn after a centered
-    // Ui lays out below the panel's edge (off screen), so the ring card takes what remains
-    egui::TopBottomPanel::bottom("pomodoro-bottom")
-        .resizable(false)
-        .show_separator_line(false)
-        .frame(egui::Frame::none().inner_margin(egui::Margin { top: 8.0, ..Default::default() }))
-        .show_inside(ui, |ui| {
+/// The timer tab's own frame state: whether the settings card is open, remembered for
+/// the session.
+#[derive(Default)]
+pub struct PomodoroTab {
+    open: bool,
+}
+
+impl PomodoroTab {
+    pub fn new() -> Self {
+        PomodoroTab { open: false }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection, palette: &Option<Palette>, stats: Stats, events: &mut Vec<Event>) {
+        let muted = palette.map(|p| p.muted).unwrap_or(egui::Color32::from_gray(120));
+        // settings live in a bottom panel: content drawn after a centered Ui lays out
+        // below the panel's edge (off screen), so the ring card takes what remains
+        egui::TopBottomPanel::bottom("pomodoro-bottom")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::none().inner_margin(egui::Margin { top: 8.0, ..Default::default() }))
+            .show_inside(ui, |ui| {
+                card(ui, |ui| {
+                    // the whole header row toggles the form
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+                    let ink = ui.visuals().text_color();
+                    ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, "Settings", egui::FontId::proportional(15.0), ink);
+                    // a chevron that flips as the card opens
+                    let dy = if self.open { -2.5_f32 } else { 2.5 };
+                    let tip = egui::pos2(rect.right() - 10.0, rect.center().y + dy);
+                    let pts = vec![tip + egui::vec2(-4.0, -dy), tip, tip + egui::vec2(4.0, -dy)];
+                    ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.6_f32, ink.gamma_multiply(0.7))));
+                    if response.clicked() {
+                        self.open = !self.open;
+                    }
+                    if self.open {
+                        ui.add_space(8.0);
+                        settings(ui, pomo, db);
+                    }
+                });
+            });
+        egui::CentralPanel::default().frame(egui::Frame::none()).show_inside(ui, |ui| {
             card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Focusing on");
-                    focus_picker(ui, db);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(stats_line(stats)).color(muted));
+                ui.vertical_centered(|ui| {
+                    let size = (ui.available_height() - 150.0).clamp(160.0, 300.0);
+                    ring(ui, pomo, palette, size);
+                    dots(ui, pomo, palette, muted);
+                    ui.add_space(4.0);
+                    controls(ui, pomo, events);
+                    ui.add_space(10.0);
+                    // the focus picker as the ring card's footer: what the timer counts toward
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Focusing on").weak());
+                        focus_picker(ui, db);
+                        right_label(ui, &stats_line(stats), 14.0, muted);
                     });
                 });
             });
-            ui.add_space(8.0);
-            card(ui, |ui| {
-                egui::CollapsingHeader::new("Settings").show(ui, |ui| settings(ui, pomo, db));
-            });
         });
-    egui::CentralPanel::default().frame(egui::Frame::none()).show_inside(ui, |ui| {
-        card(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                let size = (ui.available_height() - 110.0).clamp(160.0, 300.0);
-                ring(ui, pomo, palette, size);
-                dots(ui, pomo, palette, muted);
-                ui.add_space(4.0);
-                controls(ui, pomo, events);
-            });
-        });
-    });
+    }
 }
 
 /// "50 min focused today · 2 sessions · 3-day streak"
@@ -156,7 +181,7 @@ fn settings(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection) {
     let mut care = tasks::get_setting(db, "care").as_deref() != Some("off");
     // two columns, durations | switches: one column grew tall enough to push Start off
     ui.horizontal_top(|ui| {
-        egui::Grid::new("pomo-settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+        egui::Grid::new("pomo-settings").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
             for (label, secs) in [("Focus", &mut focus), ("Short break", &mut short), ("Long break", &mut long)] {
                 ui.label(label);
                 let shown = if *secs % 60 == 0 { format!("{} min", *secs / 60) } else { format!("{}:{:02}", *secs / 60, *secs % 60) };
@@ -172,16 +197,17 @@ fn settings(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection) {
             ui.end_row();
         });
         ui.add_space(32.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 12.0;
+        egui::Grid::new("pomo-toggles").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
             for (key, on, text) in [
                 ("sound", &mut sound, "Chime when a phase ends"),
                 ("dnd", &mut dnd, "Do Not Disturb while focusing"),
                 ("care", &mut care, "Nudge me to drink water, blink, stretch"),
             ] {
-                if ui.checkbox(on, text).changed() {
+                ui.label(text);
+                if crate::ui::switch(ui, on).changed() {
                     let _ = tasks::set_setting(db, key, if *on { "on" } else { "off" });
                 }
+                ui.end_row();
             }
         });
     });
@@ -304,12 +330,13 @@ mod tests {
         ctx: &egui::Context,
         screen: egui::Rect,
         events: Vec<egui::Event>,
+        tab: &mut PomodoroTab,
         pomo: &mut Pomodoro,
         db: &Connection,
     ) -> (Option<egui::Rect>, Option<egui::Rect>, Option<egui::Rect>) {
         let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
         let out = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| show(ui, pomo, db, &None, Stats::default(), &mut Vec::new()));
+            egui::CentralPanel::default().show(ctx, |ui| tab.show(ui, pomo, db, &None, Stats::default(), &mut Vec::new()));
         });
         let find = |text: &str| {
             out.shapes.iter().find_map(|c| match &c.shape {
@@ -329,23 +356,24 @@ mod tests {
         ctx.style_mut(|s| s.animation_time = 0.0);
         let db = tasks::open_in_memory().unwrap();
         let mut pomo = Pomodoro::new(Settings::default());
+        let mut tab = PomodoroTab::new();
         // two passes: the bottom panel learns its height in the first
-        drawn(&ctx, screen, vec![], &mut pomo, &db);
-        let (start, header, _) = drawn(&ctx, screen, vec![], &mut pomo, &db);
+        drawn(&ctx, screen, vec![], &mut tab, &mut pomo, &db);
+        let (start, header, _) = drawn(&ctx, screen, vec![], &mut tab, &mut pomo, &db);
         let start = start.expect("a Start label is drawn");
         assert!(screen.contains_rect(start), "closed: Start at {start:?} is outside {screen:?}");
 
         // click "Settings" open, then let the layout settle
         let at = header.expect("a Settings header is drawn").center();
         let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        drawn(&ctx, screen, vec![egui::Event::PointerMoved(at), button(true)], &mut pomo, &db);
-        drawn(&ctx, screen, vec![button(false)], &mut pomo, &db);
-        drawn(&ctx, screen, vec![], &mut pomo, &db);
-        let (start, _, focusing) = drawn(&ctx, screen, vec![], &mut pomo, &db);
-        // drawn, and wholly above the "Focusing on" card (its text sits 12 px into it)
+        drawn(&ctx, screen, vec![egui::Event::PointerMoved(at), button(true)], &mut tab, &mut pomo, &db);
+        drawn(&ctx, screen, vec![button(false)], &mut tab, &mut pomo, &db);
+        drawn(&ctx, screen, vec![], &mut tab, &mut pomo, &db);
+        let (start, _, focusing) = drawn(&ctx, screen, vec![], &mut tab, &mut pomo, &db);
+        // drawn, and wholly above the "Focusing on" footer line (its text sits 8 px into it)
         let start = start.expect("open: a Start label is drawn");
-        let card_top = focusing.expect("a Focusing on label").top() - 12.0;
-        assert!(start.bottom() < card_top, "open: Start at {start:?} runs into the card at {card_top}");
+        let card_top = focusing.expect("a Focusing on label").top() - 8.0;
+        assert!(start.bottom() < card_top, "open: Start at {start:?} runs into the footer at {card_top}");
     }
 
     #[test]

@@ -142,20 +142,21 @@ pub fn white(alpha: u8) -> egui::Color32 {
 /// faint white veil, light ones with a thick white one.
 pub fn glass(v: &egui::Visuals) -> (egui::Color32, egui::Color32) {
     if v.dark_mode {
-        (white(14), white(30))
+        (white(10), white(30))
     } else {
         (white(140), egui::Color32::from_black_alpha(20))
     }
 }
 
-/// A glass card: frosted fill, a bright hairline edge, generous rounding.
+/// A glass card: frosted fill, a bright hairline edge, generous rounding and padding —
+/// the one card style every tab uses.
 pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let (fill, edge) = glass(ui.visuals());
     egui::Frame::none()
         .fill(fill)
         .stroke(egui::Stroke::new(1.0_f32, edge))
-        .rounding(14.0)
-        .inner_margin(14.0)
+        .rounding(16.0)
+        .inner_margin(16.0)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             add(ui)
@@ -163,11 +164,44 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .inner
 }
 
+/// Small caps label above a card's hero element: the eyebrow that gives every card one
+/// clear hierarchy line.
+pub fn eyebrow(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text.to_uppercase()).size(11.0).weak());
+}
+
+/// A label pinned to the right edge of the row. `with_layout(right_to_left)` misplaces
+/// bare labels in egui 0.29 — they paint one galley-width to the right of their slot —
+/// so the tail of a row is painted directly instead.
+pub fn right_label(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ui.available_height().min(24.0)), egui::Sense::hover());
+    ui.painter().text(rect.right_center(), egui::Align2::RIGHT_CENTER, text, egui::FontId::proportional(size), color);
+}
+
 /// The accent-filled button for a screen's main action.
 pub fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let v = ui.visuals();
     let (fill, on) = (v.selection.bg_fill, v.selection.stroke.color);
     ui.add(egui::Button::new(egui::RichText::new(text).size(16.0).color(on)).fill(fill).min_size(egui::vec2(120.0, 36.0)))
+}
+
+/// An on/off switch: a pill with a sliding knob, for the settings forms.
+pub fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(36.0, 20.0), egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let v = ui.visuals();
+    let (fill, knob) = if *on {
+        (v.selection.bg_fill, v.selection.stroke.color)
+    } else {
+        (v.extreme_bg_color, v.text_color().gamma_multiply(0.6))
+    };
+    ui.painter().rect_filled(rect, 10.0, fill);
+    let x = if *on { rect.right() - 11.0 } else { rect.left() + 11.0 };
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 8.0, knob);
+    response.on_hover_text(if *on { "On" } else { "Off" })
 }
 
 /// Joined toggle buttons; the selected one is accent-filled. Returns the clicked index.

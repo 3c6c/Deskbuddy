@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use pomodoro::{Event, Phase, Pomodoro, Settings, State};
-use ui::Palette;
+use ui::{eyebrow, Palette};
 
 /// Shared between the UI thread and the tray thread.
 struct Shared {
@@ -58,6 +58,25 @@ impl Tab {
         }
     }
 
+    fn name(self) -> &'static str {
+        match self {
+            Tab::Stats => "stats",
+            Tab::Theme => "theme",
+            Tab::Pomodoro => "pomodoro",
+            Tab::Tasks => "tasks",
+        }
+    }
+
+    /// Anything unknown opens on Stats, the home screen.
+    fn from_name(name: &str) -> Self {
+        match name {
+            "theme" => Tab::Theme,
+            "pomodoro" => Tab::Pomodoro,
+            "tasks" => Tab::Tasks,
+            _ => Tab::Stats,
+        }
+    }
+
     fn icon(self) -> ui::Icon {
         match self {
             Tab::Stats => ui::Icon::Grid,
@@ -86,6 +105,7 @@ struct App {
     theme: ui::theme::ThemeTab,
     tasks_tab: ui::tasks::TasksTab,
     stats_tab: ui::stats::StatsTab,
+    pomodoro_tab: ui::pomodoro::PomodoroTab,
     backdrop: ui::backdrop::Backdrop,
     /// The Pomodoro tab's stats for a day; dropped when a session is logged.
     stats: Option<(chrono::NaiveDate, tasks::Stats)>,
@@ -129,8 +149,8 @@ impl App {
         Ok(App {
             shared,
             visible,
-            // Stats is the home screen: every start opens there
-            tab: Tab::Stats,
+            // the last tab is remembered; a fresh database opens on Stats
+            tab: Tab::from_name(&tasks::get_setting(&db, "ui_tab").unwrap_or_default()),
             db,
             db_error,
             pomo: Pomodoro::new(settings),
@@ -141,6 +161,7 @@ impl App {
             theme,
             tasks_tab: ui::tasks::TasksTab::new(),
             stats_tab: ui::stats::StatsTab::new(),
+            pomodoro_tab: ui::pomodoro::PomodoroTab::new(),
             backdrop: ui::backdrop::Backdrop::default(),
             stats: None,
             started: chrono::Local::now().naive_local(),
@@ -452,10 +473,11 @@ impl App {
         (p.yellow, p.red)
     }
 
-    /// The sidebar: icon + label per tab, an accent highlight that slides to the
-    /// selected one, Quit at the foot.
+    /// The sidebar: an eyebrow, icon + label per tab with the accent highlight sliding
+    /// to the selected one, Quit at the foot. Switching persists the tab.
     fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(16.0);
+        eyebrow(ui, "DeskBuddy");
+        ui.add_space(8.0);
         let (accent, text) = (ui.visuals().selection.bg_fill, ui.visuals().text_color());
         let width = ui.available_width();
         let rows: Vec<(Tab, egui::Response)> = [Tab::Stats, Tab::Pomodoro, Tab::Tasks, Tab::Theme]
@@ -467,20 +489,32 @@ impl App {
         let highlight = egui::Rect::from_min_size(egui::pos2(rows[0].1.rect.left(), y), egui::vec2(width, 40.0));
         let painter = ui.painter();
         // the selected tab: accent-tinted glass with an accent edge, not a solid block
-        painter.rect(highlight, 10.0, accent.gamma_multiply(0.18), egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.55)));
+        painter.rect(highlight, 12.0, accent.gamma_multiply(0.18), egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.55)));
         for (tab, response) in &rows {
             let r = response.rect;
             let selected = *tab == self.tab;
             if response.hovered() && !selected {
-                painter.rect_filled(r, 10.0, text.gamma_multiply(0.06));
+                painter.rect_filled(r, 12.0, text.gamma_multiply(0.06));
+            }
+            // the icon sits in a rounded chip: accent-tinted when selected
+            let chip = egui::Rect::from_center_size(egui::pos2(r.left() + 26.0, r.center().y), egui::vec2(30.0, 30.0));
+            if selected {
+                painter.rect_filled(chip, 9.0, accent.gamma_multiply(0.22));
             }
             let ink = if selected { text } else { text.gamma_multiply(0.7) };
-            ui::icon(painter, egui::pos2(r.left() + 22.0, r.center().y), tab.icon(), if selected { accent } else { ink });
-            painter.text(egui::pos2(r.left() + 42.0, r.center().y), egui::Align2::LEFT_CENTER, tab.label(), egui::FontId::proportional(15.0), ink);
+            ui::icon(painter, chip.center(), tab.icon(), if selected { accent } else { ink });
+            painter.text(
+                egui::pos2(r.left() + 48.0, r.center().y),
+                egui::Align2::LEFT_CENTER,
+                tab.label(),
+                egui::FontId::proportional(15.0),
+                ink,
+            );
         }
         for (tab, response) in rows {
             if response.clicked() && self.tab != tab {
                 self.tab = tab;
+                let _ = tasks::set_setting(&self.db, "ui_tab", tab.name());
             }
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -692,7 +726,7 @@ impl eframe::App for App {
             .fill(side_fill)
             .stroke(egui::Stroke::new(1.0_f32, ui::glass(&ctx.style().visuals).1))
             .inner_margin(egui::Margin::symmetric(10.0, 0.0));
-        egui::SidePanel::left("sidebar").resizable(false).exact_width(150.0).frame(side).show(ctx, |ui| self.sidebar(ui));
+        egui::SidePanel::left("sidebar").resizable(false).exact_width(170.0).frame(side).show(ctx, |ui| self.sidebar(ui));
         let central = egui::Frame::none().inner_margin(16.0);
         egui::CentralPanel::default().frame(central).show(ctx, |ui| match self.tab {
             Tab::Stats => self.stats_tab.show(ui, &self.db, tasks::today()),
@@ -715,7 +749,7 @@ impl eframe::App for App {
                         stats
                     }
                 };
-                ui::pomodoro::show(ui, &mut self.pomo, &self.db, &self.palette, stats, &mut events)
+                self.pomodoro_tab.show(ui, &mut self.pomo, &self.db, &self.palette, stats, &mut events)
             }
             Tab::Tasks => self.tasks_tab.show(ctx, ui, &self.db, tasks::today(), colors, self.db_error.as_deref()),
         });

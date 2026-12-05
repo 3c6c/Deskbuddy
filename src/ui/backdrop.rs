@@ -58,7 +58,7 @@ impl Backdrop {
         // a light veil of the theme background, deeper towards the bottom: the wallpaper
         // reads as coloured light, and the lower half (where most text is) stays calm
         let mut veil = egui::Mesh::default();
-        let (top, bottom) = (bg.gamma_multiply(0.45), bg.gamma_multiply(0.7));
+        let (top, bottom) = (bg.gamma_multiply(0.32), bg.gamma_multiply(0.5));
         veil.colored_vertex(rect.left_top(), top);
         veil.colored_vertex(rect.right_top(), top);
         veil.colored_vertex(rect.right_bottom(), bottom);
@@ -75,7 +75,7 @@ pub fn blurred(path: &Path) -> Option<egui::ColorImage> {
     let height = (WIDTH as f32 * img.height() as f32 / img.width().max(1) as f32).round().max(1.0) as u32;
     let small = img.resize_exact(WIDTH, height, image::imageops::FilterType::Triangle).to_rgb8();
     // heavy: shapes dissolve into colour fields, the frosted-glass look
-    let soft = image::imageops::blur(&small, 22.0);
+    let soft = image::imageops::blur(&small, 18.0);
     Some(egui::ColorImage::from_rgb([soft.width() as usize, soft.height() as usize], &soft.into_raw()))
 }
 
