@@ -407,8 +407,8 @@ impl TasksTab {
                     ui.label(egui::RichText::new(format!("{} · {} · {sessions}", day.date.format("%a %b %-d"), minutes(day.seconds()))).strong());
                     for s in &day.sessions {
                         ui.horizontal(|ui| {
-                            let task = s.task_title.clone().unwrap_or_else(|| "—".into());
-                            ui.label(format!("{} · {} · {task}", start_clock(&s.started_at), minutes(s.seconds)));
+                            let task = s.task_title.clone().unwrap_or_else(|| "(no task)".into());
+                            ui.label(format!("{} · {} · {task}", start_clock(&s.started_at), spent(s.seconds)));
                             if !s.completed {
                                 ui.label(egui::RichText::new("stopped early").small().color(weak));
                             }
@@ -639,6 +639,16 @@ pub fn shift_month((year, month): (i32, u32), step: i32) -> (i32, u32) {
     (index.div_euclid(12), index.rem_euclid(12) as u32 + 1)
 }
 
+/// A session's length: whole minutes, but a short one shows its seconds — a "0 min"
+/// stamp reads as broken.
+pub fn spent(seconds: i64) -> String {
+    if (0..60).contains(&seconds) {
+        format!("{seconds} s")
+    } else {
+        minutes(seconds)
+    }
+}
+
 /// "25 min", "1 h 40 min", "2 h": whole minutes, seconds rounded down.
 pub fn minutes(seconds: i64) -> String {
     let m = seconds / 60;
@@ -758,6 +768,14 @@ mod tests {
         assert_eq!(shift_month((2026, 12), 1), (2027, 1));
         assert_eq!(shift_month((2026, 1), -1), (2025, 12));
         assert_eq!(shift_month((2026, 6), 1), (2026, 7));
+    }
+
+    #[test]
+    fn short_sessions_show_seconds_not_zero_minutes() {
+        assert_eq!(spent(0), "0 s");
+        assert_eq!(spent(45), "45 s");
+        assert_eq!(spent(60), "1 min");
+        assert_eq!(spent(6000), "1 h 40 min");
     }
 
     #[test]

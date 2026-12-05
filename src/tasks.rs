@@ -558,8 +558,10 @@ fn group_by_day(sessions: Vec<Session>) -> Vec<Day> {
     days
 }
 
-/// Deleting keeps the task's sessions; their task_id becomes NULL (ON DELETE SET NULL).
+/// Deleting a task removes its focus sessions with it: no orphaned stamps left in the
+/// history. (Sessions logged with no task selected keep their own rows.)
 pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM sessions WHERE task_id = ?1", params![id])?;
     conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
     Ok(())
 }
@@ -870,14 +872,21 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_task_keeps_its_history() {
+    fn deleting_a_task_removes_its_focus_sessions_too() {
         let conn = db();
         let id = add(&conn, "a", "pomodoro").unwrap().id;
+        let other = add(&conn, "keep", "pomodoro").unwrap().id;
         add_session(&conn, Some(id), "2026-12-04T10:00:00", "2026-12-04T10:25:00", 1500, true).unwrap();
+        add_session(&conn, Some(other), "2026-12-04T11:00:00", "2026-12-04T11:25:00", 1500, true).unwrap();
         delete(&conn, id).unwrap();
-        assert!(open_tasks(&conn).unwrap().is_empty());
-        let task_id: Option<i64> = conn.query_row("SELECT task_id FROM sessions", [], |r| r.get(0)).unwrap();
-        assert_eq!(task_id, None);
+        assert_eq!(titles(&open_tasks(&conn).unwrap()), vec!["keep"]);
+        // only the other task's session survives
+        let (left, orphans): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(task_id IS NULL), 0) FROM sessions",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!((left, orphans), (1, 0), "only the other session, no orphaned stamps");
     }
 
     #[test]
@@ -909,15 +918,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_deleted_task_s_sessions_still_show_and_lose_their_title() {
-        let conn = db();
-        let id = add(&conn, "a", "pomodoro").unwrap().id;
-        add_session(&conn, Some(id), "2026-12-04T10:00:00", "2026-12-04T10:25:00", 1500, true).unwrap();
-        delete(&conn, id).unwrap();
-        let s = history(&conn, date("2026-12-01")).unwrap().remove(0).sessions.remove(0);
-        assert_eq!((s.task_title.as_deref(), s.seconds), (None, 1500));
-    }
 
     #[test]
     fn tasks_come_as_pomodoro_or_reminder() {
