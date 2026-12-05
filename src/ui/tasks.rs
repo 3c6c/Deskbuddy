@@ -260,15 +260,18 @@ impl TasksTab {
         }
     }
 
-    /// One task: a fixed-height glass card — check circle and title at the left, the due
-    /// chip and, on hover, Focus and Edit at the right. Done rows are compact.
+    /// One task: a fixed-height card — check circle and title at the left, the due chip
+    /// anchored at the right with Focus and Edit revealed on hover. Done rows are
+    /// compact. Hover is pointer-in-rect, not `response.hovered()`: the appearing
+    /// buttons steal hover from the row and the row would flicker them away again.
     fn row(&mut self, ui: &mut egui::Ui, db: &Connection, t: &Task, today: NaiveDate, red: egui::Color32) {
         let v = ui.visuals().clone();
         let (done, is_active) = (t.status == "done", t.status == "active");
         let height = if done { 38.0 } else { 48.0 };
-        let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+        let hovered = ui.input(|i| i.pointer.latest_pos()).map(|p| rect.contains(p)).unwrap_or(false);
         let (fill, edge) = surface(&v);
-        let fill = if row.hovered() && !done { v.text_color().gamma_multiply(0.06) } else { fill };
+        let fill = if hovered && !done { v.text_color().gamma_multiply(0.06) } else { fill };
         ui.painter().rect(rect, 12.0, fill, egui::Stroke::new(1.0_f32, edge));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.set_min_height(height);
@@ -296,10 +299,16 @@ impl TasksTab {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                     icon(ui.painter(), rect.center(), Icon::Bell, v.weak_text_color());
                 }
-                // the right cluster: chip, then the hover-revealed actions
+                // the right cluster: the chip stays anchored at the edge while the
+                // actions appear to its left
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(14.0);
-                    let show = (row.hovered() && !done) || is_active;
+                    if let Some(due) = t.due {
+                        let overdue = !done && due < today;
+                        let chip = egui::RichText::new(chip_text(due, t.remind_time, t.reminded, t.repeat, today)).small().color(if overdue { red } else { v.weak_text_color() });
+                        egui::Frame::none().fill(v.extreme_bg_color).rounding(10.0).inner_margin(egui::Margin::symmetric(8.0, 2.0)).show(ui, |ui| ui.label(chip));
+                    }
+                    let show = (hovered && !done) || is_active;
                     if show && ui.button("Edit").clicked() {
                         self.open(t);
                     }
@@ -311,11 +320,6 @@ impl TasksTab {
                         if focus.clicked() && !is_active {
                             let _ = tasks::set_active(db, Some(t.id));
                         }
-                    }
-                    if let Some(due) = t.due {
-                        let overdue = !done && due < today;
-                        let chip = egui::RichText::new(chip_text(due, t.remind_time, t.reminded, t.repeat, today)).small().color(if overdue { red } else { v.weak_text_color() });
-                        egui::Frame::none().fill(v.extreme_bg_color).rounding(10.0).inner_margin(egui::Margin::symmetric(8.0, 2.0)).show(ui, |ui| ui.label(chip));
                     }
                 });
             });
@@ -694,8 +698,15 @@ mod tests {
     use super::*;
 
     /// The text rects a pass of the tab draws, with one task in the list.
-    fn drawn(ctx: &egui::Context, screen: egui::Rect, tab: &mut TasksTab, db: &Connection, today: NaiveDate) -> Vec<(String, egui::Rect)> {
-        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+    fn drawn(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        tab: &mut TasksTab,
+        db: &Connection,
+        today: NaiveDate,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Rect)> {
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
         let out = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| tab.show(ctx, ui, db, today, (egui::Color32::WHITE, egui::Color32::RED), None));
         });
@@ -719,13 +730,35 @@ mod tests {
             crate::ui::apply_style(&ctx);
             ctx.style_mut(|s| s.animation_time = 0.0);
             let mut tab = TasksTab::new();
-            let texts = drawn(&ctx, screen, &mut tab, &db, today);
+            let texts = drawn(&ctx, screen, &mut tab, &db, today, vec![]);
             let find = |text: &str| texts.iter().find(|(s, _)| s == text).map(|(_, r)| *r);
             for what in ["Add a task…", "Add", "Ship the release"] {
                 let r = find(what).unwrap_or_else(|| panic!("{what} is not drawn at {size:?}"));
                 assert!(screen.contains_rect(r), "{what:?} at {r:?} is outside {screen:?} at {size:?}");
             }
         }
+    }
+
+    #[test]
+    fn hovering_the_edit_button_keeps_the_row_revealed() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        tasks::add_with(&db, "Ship the release", "pomodoro", "", Some(today), None).unwrap();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(778.0, 568.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
+        // the pointer over the row's title reveals Edit
+        let texts = drawn(&ctx, screen, &mut tab, &db, today, vec![]);
+        let title = texts.iter().find(|(s, _)| s == "Ship the release").expect("the task row is drawn").1;
+        let over_row = egui::pos2(title.left() + 40.0, title.center().y);
+        let texts = drawn(&ctx, screen, &mut tab, &db, today, vec![egui::Event::PointerMoved(over_row)]);
+        let edit = texts.iter().find(|(s, _)| s == "Edit").expect("hover over the row reveals Edit").1;
+        // the pointer on Edit itself: the row must not lose hover to its own button and
+        // flicker the actions away — that was the glitch
+        let texts = drawn(&ctx, screen, &mut tab, &db, today, vec![egui::Event::PointerMoved(edit.center())]);
+        assert!(texts.iter().any(|(s, _)| s == "Edit"), "Edit vanished when the pointer reached it");
     }
 
     #[test]

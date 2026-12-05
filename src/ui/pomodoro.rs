@@ -145,7 +145,7 @@ fn dots(ui: &mut egui::Ui, pomo: &Pomodoro, palette: &Option<Palette>, muted: eg
 /// Start / Pause / Resume as the main button, Skip and Reset beside it, centred.
 fn controls(ui: &mut egui::Ui, pomo: &mut Pomodoro, events: &mut Vec<Event>) {
     let idle = pomo.state() == State::Idle;
-    let width = if idle { 120.0 } else { 120.0 + 2.0 * (70.0 + 8.0) };
+    let width = if idle { 96.0 } else { 96.0 + 2.0 * (64.0 + 8.0) };
     ui.horizontal(|ui| {
         ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
         match pomo.state() {
@@ -166,10 +166,10 @@ fn controls(ui: &mut egui::Ui, pomo: &mut Pomodoro, events: &mut Vec<Event>) {
             }
         }
         if !idle {
-            if ui.add(egui::Button::new("Skip").min_size(egui::vec2(70.0, 36.0))).clicked() {
+            if ui.add(egui::Button::new("Skip").min_size(egui::vec2(64.0, 30.0))).clicked() {
                 events.extend(pomo.skip());
             }
-            if ui.add(egui::Button::new("Reset").min_size(egui::vec2(70.0, 36.0))).clicked() {
+            if ui.add(egui::Button::new("Reset").min_size(egui::vec2(64.0, 30.0))).clicked() {
                 events.extend(pomo.reset());
             }
         }
