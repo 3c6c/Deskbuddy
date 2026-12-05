@@ -1,3 +1,5 @@
 .agents/
 target/
 .claude/
+HANDOFF.md
+HANDOFF-CLAUDE.md
