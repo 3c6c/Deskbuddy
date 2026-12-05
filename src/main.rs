@@ -466,15 +466,17 @@ impl App {
         let y = ui.ctx().animate_value_with_time(egui::Id::new("sidebar-highlight"), target, 0.2);
         let highlight = egui::Rect::from_min_size(egui::pos2(rows[0].1.rect.left(), y), egui::vec2(width, 40.0));
         let painter = ui.painter();
-        painter.rect_filled(highlight, 8.0, accent.gamma_multiply(0.25));
-        painter.rect_filled(egui::Rect::from_min_size(highlight.min + egui::vec2(0.0, 8.0), egui::vec2(3.0, 24.0)), 2.0, accent);
+        // the selected tab: accent-tinted glass with an accent edge, not a solid block
+        painter.rect(highlight, 10.0, accent.gamma_multiply(0.18), egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.55)));
         for (tab, response) in &rows {
             let r = response.rect;
-            if response.hovered() && *tab != self.tab {
-                painter.rect_filled(r, 8.0, text.gamma_multiply(0.06));
+            let selected = *tab == self.tab;
+            if response.hovered() && !selected {
+                painter.rect_filled(r, 10.0, text.gamma_multiply(0.06));
             }
-            ui::icon(painter, egui::pos2(r.left() + 24.0, r.center().y), tab.icon(), text);
-            painter.text(egui::pos2(r.left() + 44.0, r.center().y), egui::Align2::LEFT_CENTER, tab.label(), egui::FontId::proportional(15.0), text);
+            let ink = if selected { text } else { text.gamma_multiply(0.7) };
+            ui::icon(painter, egui::pos2(r.left() + 22.0, r.center().y), tab.icon(), if selected { accent } else { ink });
+            painter.text(egui::pos2(r.left() + 42.0, r.center().y), egui::Align2::LEFT_CENTER, tab.label(), egui::FontId::proportional(15.0), ink);
         }
         for (tab, response) in rows {
             if response.clicked() && self.tab != tab {
@@ -483,7 +485,7 @@ impl App {
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.add_space(12.0);
-            if ui.add(egui::Button::new("Quit").frame(false)).on_hover_text("Quit DeskBuddy").clicked() {
+            if ui::icon_button(ui, ui::Icon::Power, "Quit DeskBuddy").clicked() {
                 self.shared.quit.store(true, Ordering::Relaxed);
             }
         });
@@ -684,7 +686,12 @@ impl eframe::App for App {
         let colors = self.status_colors();
         let bg = self.palette.map(|p| p.bg).unwrap_or(ctx.style().visuals.window_fill);
         self.backdrop.paint(ctx, bg);
-        let side = egui::Frame::none().fill(bg.gamma_multiply(0.55)).inner_margin(egui::Margin::symmetric(8.0, 0.0));
+        // the sidebar: a darker sheet of the same glass, a hairline at its edge
+        let side_fill = if ctx.style().visuals.dark_mode { egui::Color32::from_black_alpha(70) } else { ui::white(90) };
+        let side = egui::Frame::none()
+            .fill(side_fill)
+            .stroke(egui::Stroke::new(1.0_f32, ui::glass(&ctx.style().visuals).1))
+            .inner_margin(egui::Margin::symmetric(10.0, 0.0));
         egui::SidePanel::left("sidebar").resizable(false).exact_width(150.0).frame(side).show(ctx, |ui| self.sidebar(ui));
         let central = egui::Frame::none().inner_margin(16.0);
         egui::CentralPanel::default().frame(central).show(ctx, |ui| match self.tab {
