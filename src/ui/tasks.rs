@@ -5,7 +5,7 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use eframe::egui;
 use rusqlite::Connection;
 
-use crate::tasks::{self, Task};
+use crate::tasks::{self, Repeat, Task};
 use crate::ui::{card, icon, primary, segmented, Icon};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +41,8 @@ struct Draft {
     reminder: bool,
     /// Used for reminders only.
     time: TimeInput,
+    /// Index into REPEATS.
+    repeat: usize,
     pick: Pick,
     confirm_delete: bool,
 }
@@ -55,6 +57,8 @@ pub struct TasksTab {
     add_due: Option<NaiveDate>,
     /// The time of a new reminder.
     add_time: TimeInput,
+    /// Index into REPEATS.
+    add_repeat: usize,
     add_pick: Pick,
     /// Where the last added task went, e.g. "Added to Upcoming · Dec 9".
     added: Option<String>,
@@ -167,6 +171,10 @@ impl TasksTab {
                 }
                 ui.add(egui::TextEdit::singleline(&mut self.add_notes).hint_text("Notes (optional)").desired_width(ui.available_width()));
             });
+            ui.horizontal(|ui| {
+                ui.label("Repeat");
+                repeat_input(ui, &mut self.add_repeat, &mut self.add_due, today);
+            });
             if let Some(added) = &self.added {
                 ui.label(egui::RichText::new(added).small().weak());
             }
@@ -192,14 +200,23 @@ impl TasksTab {
                 return;
             }
         };
-        match tasks::add_with(db, &self.add, &self.add_kind, &self.add_notes, self.add_due, time) {
+        let repeat = repeat_at(self.add_repeat);
+        let added = tasks::add_with(db, &self.add, &self.add_kind, &self.add_notes, self.add_due, time).and_then(|mut t| {
+            if repeat.is_some() {
+                tasks::set_repeat(db, t.id, repeat)?;
+                t.repeat = repeat;
+            }
+            Ok(t)
+        });
+        match added {
             Ok(t) => {
                 self.view = landing(t.due, today);
                 let place = if self.view == View::Today { "Today" } else { "Upcoming" };
-                let when = t.due.map(|d| format!(" · {}", chip_text(d, t.remind_time, false, today))).unwrap_or_default();
+                let when = t.due.map(|d| format!(" · {}", chip_text(d, t.remind_time, false, t.repeat, today))).unwrap_or_default();
                 self.added = Some(format!("Added to {place}{when}"));
                 self.add.clear();
                 self.add_notes.clear();
+                self.add_repeat = 0;
                 if reminder {
                     let (date, time) = default_reminder(chrono::Local::now().naive_local());
                     self.add_due = Some(date);
@@ -255,7 +272,7 @@ impl TasksTab {
                 }
                 if let Some(due) = t.due {
                     let overdue = !done && due < today;
-                    let chip = egui::RichText::new(chip_text(due, t.remind_time, t.reminded, today)).small().color(if overdue { red } else { v.weak_text_color() });
+                    let chip = egui::RichText::new(chip_text(due, t.remind_time, t.reminded, t.repeat, today)).small().color(if overdue { red } else { v.weak_text_color() });
                     egui::Frame::none().fill(v.extreme_bg_color).rounding(10.0).inner_margin(egui::Margin::symmetric(8.0, 2.0)).show(ui, |ui| ui.label(chip));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -288,6 +305,7 @@ impl TasksTab {
             due: t.due,
             reminder: t.kind == "reminder",
             time: TimeInput::from(t.remind_time.unwrap_or(NaiveTime::MIN + chrono::Duration::hours(9))),
+            repeat: repeat_index(t.repeat),
             pick: Pick::default(),
             confirm_delete: false,
         });
@@ -322,6 +340,9 @@ impl TasksTab {
                             ui.horizontal(|ui| time_input(ui, &mut d.time));
                             ui.end_row();
                         }
+                        ui.label("Repeat");
+                        ui.horizontal(|ui| repeat_input(ui, &mut d.repeat, &mut d.due, today));
+                        ui.end_row();
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -330,7 +351,9 @@ impl TasksTab {
                     if ui.add_enabled_ui(ready, |ui| primary(ui, "Save")).inner.clicked() {
                         self.err = None;
                         let time = d.time.value().filter(|_| d.reminder);
-                        match tasks::update(db, d.id, &d.title, &d.notes, d.due, time) {
+                        let saved = tasks::update(db, d.id, &d.title, &d.notes, d.due, time)
+                            .and_then(|()| tasks::set_repeat(db, d.id, repeat_at(d.repeat)));
+                        match saved {
                             Ok(()) => close = true,
                             Err(e) => {
                                 self.err = Some(format!("cannot save: {e}"));
@@ -559,15 +582,40 @@ pub fn landing(due: Option<NaiveDate>, today: NaiveDate) -> View {
 
 /// The row's date chip: "today", "Dec 9"; reminders add their time ("3:30 PM", as it was
 /// entered), and "· rang" once fired.
-pub fn chip_text(due: NaiveDate, time: Option<NaiveTime>, rang: bool, today: NaiveDate) -> String {
+pub fn chip_text(due: NaiveDate, time: Option<NaiveTime>, rang: bool, repeat: Option<Repeat>, today: NaiveDate) -> String {
     let mut text = due_text(due, today);
     if let Some(t) = time {
         text += &t.format(" %-I:%M %p").to_string();
+    }
+    if let Some(r) = repeat {
+        text = format!("{text} · {}", r.as_str());
     }
     if rang {
         text += " · rang";
     }
     text
+}
+
+/// The Repeat switch's choices, Never first; its index in and out.
+const REPEATS: [&str; 4] = ["Never", "Daily", "Weekdays", "Weekly"];
+
+fn repeat_at(i: usize) -> Option<Repeat> {
+    [None, Some(Repeat::Daily), Some(Repeat::Weekdays), Some(Repeat::Weekly)][i.min(3)]
+}
+
+fn repeat_index(r: Option<Repeat>) -> usize {
+    (0..4).find(|&i| repeat_at(i) == r).unwrap_or(0)
+}
+
+/// Repeat: Never | Daily | Weekdays | Weekly. A repeating task needs a date to count
+/// from: picking one sets today when there's none.
+fn repeat_input(ui: &mut egui::Ui, repeat: &mut usize, due: &mut Option<NaiveDate>, today: NaiveDate) {
+    if let Some(i) = segmented(ui, &REPEATS, *repeat) {
+        *repeat = i;
+        if i > 0 && due.is_none() {
+            *due = Some(today);
+        }
+    }
 }
 
 fn rows(db: &Connection, view: View, today: NaiveDate) -> rusqlite::Result<Vec<Task>> {
@@ -626,6 +674,7 @@ mod tests {
             completed_at: None,
             remind_time: None,
             reminded: false,
+            repeat: None,
         };
         tab.add_pick.month = Some((2026, 12));
         assert!(tab.escape());
@@ -690,9 +739,10 @@ mod tests {
     fn a_reminder_chip_shows_its_time_and_whether_it_rang() {
         let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
         let t = chrono::NaiveTime::from_hms_opt(15, 30, 0);
-        assert_eq!(chip_text(d("2026-12-05"), t, false, d("2026-12-05")), "today 3:30 PM");
-        assert_eq!(chip_text(d("2026-12-09"), t, true, d("2026-12-05")), "Dec 9 3:30 PM · rang");
-        assert_eq!(chip_text(d("2026-12-09"), None, false, d("2026-12-05")), "Dec 9");
+        assert_eq!(chip_text(d("2026-12-05"), t, false, None, d("2026-12-05")), "today 3:30 PM");
+        assert_eq!(chip_text(d("2026-12-09"), t, true, None, d("2026-12-05")), "Dec 9 3:30 PM · rang");
+        assert_eq!(chip_text(d("2026-12-09"), None, false, None, d("2026-12-05")), "Dec 9");
+        assert_eq!(chip_text(d("2026-12-09"), None, false, Some(Repeat::Weekly), d("2026-12-05")), "Dec 9 · weekly");
     }
 
     #[test]

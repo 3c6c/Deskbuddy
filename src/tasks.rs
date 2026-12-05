@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::engine::state::home;
@@ -24,6 +24,47 @@ pub struct Task {
     pub remind_time: Option<NaiveTime>,
     /// Reminders only: whether it has fired since its date and time were last set.
     pub reminded: bool,
+    /// Finishing it makes the next one.
+    pub repeat: Option<Repeat>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeat {
+    Daily,
+    Weekdays,
+    Weekly,
+}
+
+impl Repeat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Repeat::Daily => "daily",
+            Repeat::Weekdays => "weekdays",
+            Repeat::Weekly => "weekly",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Repeat> {
+        [Repeat::Daily, Repeat::Weekdays, Repeat::Weekly].into_iter().find(|r| r.as_str() == s)
+    }
+
+    /// The next one's date: the first matching day after both its own date and today
+    /// (finished early, it doesn't land on its own day; overdue, it doesn't land in the past).
+    pub fn next(self, due: NaiveDate, today: NaiveDate) -> NaiveDate {
+        let from = due.max(today);
+        let mut d = match self {
+            // weekly keeps the weekday it was set on
+            Repeat::Weekly => due,
+            Repeat::Daily | Repeat::Weekdays => from,
+        };
+        loop {
+            d = d + chrono::Duration::days(if self == Repeat::Weekly { 7 } else { 1 });
+            let workday = !matches!(d.weekday(), Weekday::Sat | Weekday::Sun);
+            if d > from && (self != Repeat::Weekdays || workday) {
+                return d;
+            }
+        }
+    }
 }
 
 impl Task {
@@ -68,6 +109,7 @@ CREATE TABLE IF NOT EXISTS tasks(
     due_date TEXT,
     remind_time TEXT,
     reminded INTEGER NOT NULL DEFAULT 0,
+    repeat TEXT,
     created_at TEXT,
     completed_at TEXT,
     sort_order INTEGER DEFAULT 0);
@@ -95,6 +137,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         ("kind", "kind TEXT NOT NULL DEFAULT 'pomodoro'"),
         ("remind_time", "remind_time TEXT"),
         ("reminded", "reminded INTEGER NOT NULL DEFAULT 0"),
+        ("repeat", "repeat TEXT"),
     ] {
         if !columns.iter().any(|c| c == name) {
             conn.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {ddl};"))?;
@@ -140,7 +183,7 @@ pub fn today() -> NaiveDate {
     Local::now().date_naive()
 }
 
-const TASK_COLS: &str = "id, title, notes, status, due_date, created_at, completed_at, kind, remind_time, reminded";
+const TASK_COLS: &str = "id, title, notes, status, due_date, created_at, completed_at, kind, remind_time, reminded, repeat";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
     let due: Option<String> = r.get(4)?;
@@ -157,6 +200,7 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         kind: r.get(7)?,
         remind_time: r.get::<_, Option<String>>(8)?.and_then(|s| NaiveTime::parse_from_str(&s, "%H:%M").ok()),
         reminded: r.get::<_, i64>(9)? != 0,
+        repeat: r.get::<_, Option<String>>(10)?.as_deref().and_then(Repeat::parse),
     })
 }
 
@@ -243,13 +287,38 @@ pub fn mark_reminded(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 }
 
 /// Completing stamps `completed_at`; reopening clears it.
+pub fn set_repeat(conn: &Connection, id: i64, repeat: Option<Repeat>) -> rusqlite::Result<()> {
+    conn.execute("UPDATE tasks SET repeat = ?1 WHERE id = ?2", params![repeat.map(Repeat::as_str), id])?;
+    Ok(())
+}
+
 pub fn set_done(conn: &Connection, id: i64, done: bool) -> rusqlite::Result<()> {
+    set_done_on(conn, id, done, today())
+}
+
+/// Done or reopened; finishing a repeating task also makes the next one — unless an open
+/// one like it is already there (finishing, reopening and finishing again).
+pub fn set_done_on(conn: &Connection, id: i64, done: bool, today: NaiveDate) -> rusqlite::Result<()> {
     let sql = if done {
         "UPDATE tasks SET status = 'done', completed_at = ?1 WHERE id = ?2"
     } else {
         "UPDATE tasks SET status = 'planned', completed_at = NULL WHERE id = ?2"
     };
     conn.execute(sql, params![now(), id])?;
+    if !done {
+        return Ok(());
+    }
+    let t = conn.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"), params![id], task_row)?;
+    let Some(repeat) = t.repeat else { return Ok(()) };
+    let open_twin: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE title = ?1 AND repeat = ?2 AND status != 'done')",
+        params![t.title, repeat.as_str()],
+        |r| r.get(0),
+    )?;
+    if !open_twin {
+        let next = add_with(conn, &t.title, &t.kind, &t.notes, Some(repeat.next(t.due.unwrap_or(today), today)), t.remind_time)?;
+        set_repeat(conn, next.id, Some(repeat))?;
+    }
     Ok(())
 }
 
@@ -539,6 +608,51 @@ mod tests {
         let now = day("2026-12-05").and_hms_opt(9, 0, 0).unwrap();
         assert_eq!(due_reminders(&conn, now).unwrap().len(), 1);
         assert_eq!(due_until(&conn, day("2026-12-05")).unwrap().len(), 1, "and it lists under Today");
+    }
+
+    #[test]
+    fn repeats_land_on_the_next_matching_day() {
+        // 2026-12-04 is a Friday, 12-05 Saturday
+        assert_eq!(Repeat::Daily.next(day("2026-12-05"), day("2026-12-05")), day("2026-12-06"));
+        assert_eq!(Repeat::Daily.next(day("2026-12-07"), day("2026-12-05")), day("2026-12-08"), "done early: after its date");
+        assert_eq!(Repeat::Daily.next(day("2026-11-20"), day("2026-12-05")), day("2026-12-06"), "overdue: from today");
+        assert_eq!(Repeat::Weekdays.next(day("2026-12-04"), day("2026-12-04")), day("2026-12-07"), "Friday → Monday");
+        assert_eq!(Repeat::Weekdays.next(day("2026-12-02"), day("2026-12-02")), day("2026-12-03"));
+        assert_eq!(Repeat::Weekly.next(day("2026-12-04"), day("2026-12-05")), day("2026-12-11"), "keeps its weekday");
+        assert_eq!(Repeat::Weekly.next(day("2026-11-13"), day("2026-12-05")), day("2026-12-11"), "skips missed weeks");
+    }
+
+    #[test]
+    fn repeat_names_round_trip() {
+        for r in [Repeat::Daily, Repeat::Weekdays, Repeat::Weekly] {
+            assert_eq!(Repeat::parse(r.as_str()), Some(r));
+        }
+        assert_eq!(Repeat::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn finishing_a_repeating_task_makes_the_next_one_once() {
+        let conn = open_in_memory().unwrap();
+        let t = add_with(&conn, "Stretch", "reminder", "neck", Some(day("2026-12-05")), NaiveTime::from_hms_opt(9, 0, 0)).unwrap();
+        set_repeat(&conn, t.id, Some(Repeat::Daily)).unwrap();
+        set_done_on(&conn, t.id, true, day("2026-12-05")).unwrap();
+        let next = upcoming(&conn, day("2026-12-05")).unwrap();
+        assert_eq!(next.len(), 1);
+        let n = &next[0];
+        assert_eq!((n.title.as_str(), n.notes.as_str(), n.kind.as_str()), ("Stretch", "neck", "reminder"));
+        assert_eq!((n.due, n.remind_time, n.repeat, n.reminded), (Some(day("2026-12-06")), t.remind_time, Some(Repeat::Daily), false));
+        // reopened and finished again: still one next one
+        set_done_on(&conn, t.id, false, day("2026-12-05")).unwrap();
+        set_done_on(&conn, t.id, true, day("2026-12-05")).unwrap();
+        assert_eq!(upcoming(&conn, day("2026-12-05")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_one_off_task_makes_nothing_when_done() {
+        let conn = open_in_memory().unwrap();
+        let t = add_with(&conn, "once", "pomodoro", "", Some(day("2026-12-05")), None).unwrap();
+        set_done_on(&conn, t.id, true, day("2026-12-05")).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
 
     #[test]
