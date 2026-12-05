@@ -491,6 +491,15 @@ pub fn done_days(conn: &Connection) -> rusqlite::Result<std::collections::BTreeM
     Ok(rows.into_iter().filter_map(|(d, n)| Some((NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()?, n))).collect())
 }
 
+/// Focus seconds per day, all time: the Stats grid's Focus view.
+pub fn focus_days(conn: &Connection) -> rusqlite::Result<std::collections::BTreeMap<NaiveDate, i64>> {
+    let mut stmt = conn.prepare("SELECT substr(started_at, 1, 10), SUM(seconds) FROM sessions GROUP BY 1")?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.into_iter().filter_map(|(d, n)| Some((NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()?, n))).collect())
+}
+
 /// The tasks finished on `day`, earliest first.
 pub fn done_on(conn: &Connection, day: NaiveDate) -> rusqlite::Result<Vec<Task>> {
     query_tasks(conn, "WHERE status = 'done' AND substr(completed_at, 1, 10) = ?1 ORDER BY completed_at", Some(day))
@@ -598,19 +607,6 @@ mod tests {
     }
 
     #[test]
-    fn a_row_without_created_at_still_lists_and_fires() {
-        let conn = open_in_memory().unwrap();
-        conn.execute(
-            "INSERT INTO tasks (title, kind, due_date, remind_time) VALUES ('bare', 'reminder', '2026-12-05', '09:00')",
-            [],
-        )
-        .unwrap();
-        let now = day("2026-12-05").and_hms_opt(9, 0, 0).unwrap();
-        assert_eq!(due_reminders(&conn, now).unwrap().len(), 1);
-        assert_eq!(due_until(&conn, day("2026-12-05")).unwrap().len(), 1, "and it lists under Today");
-    }
-
-    #[test]
     fn repeats_land_on_the_next_matching_day() {
         // 2026-12-04 is a Friday, 12-05 Saturday
         assert_eq!(Repeat::Daily.next(day("2026-12-05"), day("2026-12-05")), day("2026-12-06"));
@@ -656,6 +652,20 @@ mod tests {
     }
 
     #[test]
+    fn a_row_without_created_at_still_lists_and_fires() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tasks (title, kind, due_date, remind_time) VALUES ('bare', 'reminder', '2026-12-05', '09:00')",
+            [],
+        )
+        .unwrap();
+        let now = day("2026-12-05").and_hms_opt(9, 0, 0).unwrap();
+        assert_eq!(due_reminders(&conn, now).unwrap().len(), 1);
+        assert_eq!(due_until(&conn, day("2026-12-05")).unwrap().len(), 1, "and it lists under Today");
+    }
+
+
+    #[test]
     fn a_snoozed_reminder_fires_again_at_its_new_time() {
         let conn = open_in_memory().unwrap();
         let t = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), NaiveTime::from_hms_opt(9, 0, 0)).unwrap();
@@ -668,6 +678,7 @@ mod tests {
         assert_eq!(due[0].remind_at(), Some(later));
     }
 
+
     #[test]
     fn done_days_counts_finished_tasks_per_day() {
         let conn = open_in_memory().unwrap();
@@ -677,6 +688,16 @@ mod tests {
         seed(&conn, "open", None, None);
         let days = done_days(&conn).unwrap();
         assert_eq!(days.into_iter().collect::<Vec<_>>(), [(day("2026-12-01"), 2), (day("2026-12-03"), 1)]);
+    }
+
+    #[test]
+    fn focus_days_sums_seconds_per_day() {
+        let conn = open_in_memory().unwrap();
+        add_session(&conn, None, "2026-12-01T10:00:00", "", 1500, true).unwrap();
+        add_session(&conn, None, "2026-12-01T14:00:00", "", 600, false).unwrap();
+        add_session(&conn, None, "2026-12-03T10:00:00", "", 1500, true).unwrap();
+        let days = focus_days(&conn).unwrap();
+        assert_eq!(days.into_iter().collect::<Vec<_>>(), [(day("2026-12-01"), 2100), (day("2026-12-03"), 1500)]);
     }
 
     #[test]

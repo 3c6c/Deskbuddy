@@ -547,7 +547,7 @@ impl TimeInput {
 }
 
 /// Hour : minute and AM | PM. Digits only; a hint shows while the fields aren't a time.
-fn time_input(ui: &mut egui::Ui, t: &mut TimeInput) {
+pub fn time_input(ui: &mut egui::Ui, t: &mut TimeInput) {
     for (i, (text, hint)) in [(&mut t.hour, "h"), (&mut t.minute, "mm")].into_iter().enumerate() {
         if i == 1 {
             ui.label(":");

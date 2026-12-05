@@ -6,7 +6,8 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveTime};
 use eframe::egui;
 use rusqlite::Connection;
 
-use super::{card, icon, Icon};
+use super::tasks::{time_input, TimeInput};
+use super::{card, icon, segmented, Icon};
 use crate::tasks::{self, Counts, Task};
 
 /// What the grid covers: the 12 months up to today, or one calendar year.
@@ -88,6 +89,26 @@ fn shade(done: i64) -> usize {
     }
 }
 
+/// The Focus view's shades: 0, under 30 min, under 1 h, under 2 h, 2 h and more.
+fn focus_shade(secs: i64) -> usize {
+    match secs {
+        i64::MIN..=0 => 0,
+        1..=1799 => 1,
+        1800..=3599 => 2,
+        3600..=7199 => 3,
+        _ => 4,
+    }
+}
+
+/// Totals per weekday, Monday first, of the days from `first` to `last`.
+fn weekday_totals(values: &BTreeMap<NaiveDate, i64>, first: NaiveDate, last: NaiveDate) -> [i64; 7] {
+    let mut totals = [0; 7];
+    for (d, n) in values.range(first..=last) {
+        totals[d.weekday().num_days_from_monday() as usize] += n;
+    }
+    totals
+}
+
 /// (current, longest) runs of days with a finished task. Today not done yet doesn't
 /// break the current one: it counts up to yesterday.
 fn streaks(days: &BTreeMap<NaiveDate, i64>, today: NaiveDate) -> (i64, i64) {
@@ -115,11 +136,41 @@ fn hours(secs: i64) -> String {
     if m < 60 { format!("{m} min") } else { format!("{} h {} m", m / 60, m % 60) }
 }
 
+/// The end-of-day notification's line.
+pub fn recap_text(done: i64, focus_secs: i64, streak: i64, open: i64) -> String {
+    let mut parts = vec![if done == 0 { "Nothing finished today".to_string() } else { format!("{} done", plural(done, "task")) }];
+    if focus_secs > 0 {
+        parts.push(format!("{} focus", hours(focus_secs)));
+    }
+    if streak > 0 {
+        parts.push(format!("{streak}-day streak"));
+    }
+    parts.push(if open == 0 { "all clear".into() } else { format!("{open} still open") });
+    parts.join(" · ")
+}
+
+/// Today's recap, from the database.
+pub fn recap(db: &Connection, today: NaiveDate) -> rusqlite::Result<String> {
+    let days = tasks::done_days(db)?;
+    let done = days.get(&today).copied().unwrap_or(0);
+    let (focus, _) = tasks::focus_between(db, today, today)?;
+    Ok(recap_text(done, focus, streaks(&days, today).0, tasks::counts(db, today)?.open))
+}
+
+/// The recap's time setting, default 9 PM.
+pub fn recap_time(db: &Connection) -> NaiveTime {
+    tasks::get_setting(db, "recap_time")
+        .and_then(|s| NaiveTime::parse_from_str(&s, "%H:%M").ok())
+        .unwrap_or(NaiveTime::from_hms_opt(21, 0, 0).unwrap())
+}
+
 /// Everything the tab shows, read once per change rather than every frame.
 struct Cache {
     /// (today, the connection's total changes, selected day): any write or a new day reloads.
     key: (NaiveDate, u64, NaiveDate),
     days: BTreeMap<NaiveDate, i64>,
+    /// Focus seconds per day.
+    focus: BTreeMap<NaiveDate, i64>,
     counts: Counts,
     week_focus: i64,
     day_tasks: Vec<Task>,
@@ -131,6 +182,7 @@ fn load(db: &Connection, today: NaiveDate, selected: NaiveDate, key: (NaiveDate,
     Ok(Cache {
         key,
         days: tasks::done_days(db)?,
+        focus: tasks::focus_days(db)?,
         counts: tasks::counts(db, today)?,
         week_focus: tasks::focus_between(db, monday, today)?.0,
         day_tasks: tasks::done_on(db, selected)?,
@@ -140,14 +192,18 @@ fn load(db: &Connection, today: NaiveDate, selected: NaiveDate, key: (NaiveDate,
 
 pub struct StatsTab {
     view: View,
+    /// The grid shows focus time instead of tasks done.
+    focus: bool,
     /// The day listed under the grid; None follows today.
     selected: Option<NaiveDate>,
     cache: Option<Cache>,
+    /// The recap setting as shown: on, the time fields, and the time last saved.
+    recap: Option<(bool, TimeInput, NaiveTime)>,
 }
 
 impl StatsTab {
     pub fn new() -> Self {
-        StatsTab { view: View::Last12, selected: None, cache: None }
+        StatsTab { view: View::Last12, focus: false, selected: None, cache: None, recap: None }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, db: &Connection, today: NaiveDate) {
@@ -167,8 +223,33 @@ impl StatsTab {
         ui.add_space(8.0);
         card(ui, |ui| self.grid(ui, &c, today, selected));
         ui.add_space(8.0);
-        card(ui, |ui| details(ui, &c, today, selected));
+        let (range, focus) = (self.view.range(today), self.focus);
+        ui.columns(2, |cols| {
+            card(&mut cols[0], |ui| details(ui, &c, today, selected));
+            card(&mut cols[1], |ui| weekdays(ui, if focus { &c.focus } else { &c.days }, range, focus));
+        });
         self.cache = Some(c);
+        ui.add_space(8.0);
+        self.recap_setting(ui, db);
+    }
+
+    /// "Daily recap at 9 : 00 PM": a notification with the day's numbers.
+    fn recap_setting(&mut self, ui: &mut egui::Ui, db: &Connection) {
+        let (on, time, saved) = self.recap.get_or_insert_with(|| {
+            let at = recap_time(db);
+            (tasks::get_setting(db, "recap").as_deref() != Some("off"), TimeInput::from(at), at)
+        });
+        ui.horizontal(|ui| {
+            if ui.checkbox(on, "Daily recap at").on_hover_text("A notification with the day's numbers").changed() {
+                let _ = tasks::set_setting(db, "recap", if *on { "on" } else { "off" });
+            }
+            ui.add_enabled_ui(*on, |ui| time_input(ui, time));
+        });
+        if let Some(t) = time.value().filter(|t| t != saved) {
+            if tasks::set_setting(db, "recap_time", &t.format("%H:%M").to_string()).is_ok() {
+                *saved = t;
+            }
+        }
     }
 
     fn tiles(&self, ui: &mut egui::Ui, c: &Cache, today: NaiveDate) {
@@ -193,8 +274,11 @@ impl StatsTab {
 
     fn grid(&mut self, ui: &mut egui::Ui, c: &Cache, today: NaiveDate, selected: NaiveDate) {
         let r = self.view.range(today);
-        let in_range: i64 = c.days.range(r.first..=r.last).map(|(_, n)| n).sum();
-        let earliest = c.days.keys().next().map_or(today.year(), |d| d.year()).min(today.year());
+        let (values, level): (&BTreeMap<NaiveDate, i64>, fn(i64) -> usize) =
+            if self.focus { (&c.focus, focus_shade) } else { (&c.days, shade) };
+        let in_range: i64 = values.range(r.first..=r.last).map(|(_, n)| n).sum();
+        let first_day = c.days.keys().next().into_iter().chain(c.focus.keys().next()).min();
+        let earliest = first_day.map_or(today.year(), |d| d.year()).min(today.year());
         ui.horizontal(|ui| {
             let back = self.view.back(today);
             if ui.add_enabled(back.year(today) >= earliest, egui::Button::new("‹")).clicked() {
@@ -205,8 +289,13 @@ impl StatsTab {
             if ui.add_enabled(forward.is_some(), egui::Button::new("›")).clicked() {
                 self.view = forward.unwrap_or(self.view);
             }
+            ui.add_space(12.0);
+            if let Some(i) = segmented(ui, &["Tasks", "Focus"], usize::from(self.focus)) {
+                self.focus = i == 1;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(format!("{} done", plural(in_range, "task"))).weak());
+                let total = if self.focus { format!("{} focus", hours(in_range)) } else { format!("{} done", plural(in_range, "task")) };
+                ui.label(egui::RichText::new(total).weak());
             });
         });
 
@@ -240,7 +329,7 @@ impl StatsTab {
             for row in 0..7 {
                 let Some(day) = r.day(col, row) else { continue };
                 let cell = egui::Rect::from_min_size(egui::pos2(x, origin.y + row as f32 * pitch), egui::vec2(size, size));
-                painter.rect_filled(cell, 2.0, shades[shade(c.days.get(&day).copied().unwrap_or(0))]);
+                painter.rect_filled(cell, 2.0, shades[level(values.get(&day).copied().unwrap_or(0))]);
                 if day == selected {
                     painter.rect_stroke(cell.expand(1.0), 2.0, egui::Stroke::new(1.5_f32, ui.visuals().text_color()));
                 }
@@ -256,8 +345,9 @@ impl StatsTab {
         });
         if let Some(day) = hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            let n = c.days.get(&day).copied().unwrap_or(0);
-            let text = format!("{} · {} done", day.format("%a, %b %-d %Y"), plural(n, "task"));
+            let n = values.get(&day).copied().unwrap_or(0);
+            let what = if self.focus { format!("{} focus", hours(n)) } else { format!("{} done", plural(n, "task")) };
+            let text = format!("{} · {what}", day.format("%a, %b %-d %Y"));
             if response.on_hover_text_at_pointer(text).clicked() {
                 self.selected = (day != today).then_some(day);
             }
@@ -283,6 +373,32 @@ impl StatsTab {
                 ui.label(egui::RichText::new("less").small().weak());
             });
         });
+    }
+}
+
+/// Seven bars, Monday to Sunday: tasks done (or focus) on each weekday in the range.
+fn weekdays(ui: &mut egui::Ui, values: &BTreeMap<NaiveDate, i64>, r: Range, focus: bool) {
+    ui.label(egui::RichText::new(if focus { "Focus by weekday" } else { "Done by weekday" }).strong());
+    let totals = weekday_totals(values, r.first, r.last);
+    let max = totals.iter().copied().max().unwrap_or(0).max(1);
+    let (accent, base, weak) = (ui.visuals().selection.bg_fill, ui.visuals().widgets.inactive.bg_fill, ui.visuals().weak_text_color());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 110.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let slot = rect.width() / 7.0;
+    let bar_w = (slot - 10.0).min(28.0);
+    let (top, bottom) = (rect.top() + 16.0, rect.bottom() - 18.0);
+    for (i, (name, total)) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].into_iter().zip(totals).enumerate() {
+        let x = rect.left() + slot * (i as f32 + 0.5);
+        let h = ((bottom - top) * total as f32 / max as f32).max(2.0);
+        let bar = egui::Rect::from_min_max(egui::pos2(x - bar_w / 2.0, bottom - h), egui::pos2(x + bar_w / 2.0, bottom));
+        painter.rect_filled(bar, 3.0, if total > 0 { accent } else { base });
+        let value = match (focus, total) {
+            (true, s) if s >= 3600 => format!("{}h", s / 3600),
+            (true, s) => format!("{}m", s / 60),
+            (false, n) => n.to_string(),
+        };
+        painter.text(egui::pos2(x, bottom - h - 2.0), egui::Align2::CENTER_BOTTOM, value, egui::FontId::proportional(11.0), weak);
+        painter.text(egui::pos2(x, rect.bottom() - 8.0), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(11.0), weak);
     }
 }
 
@@ -327,6 +443,27 @@ mod tests {
 
     fn d(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn the_recap_reads_as_one_line() {
+        assert_eq!(recap_text(4, 6000, 5, 2), "4 tasks done · 1 h 40 m focus · 5-day streak · 2 still open");
+        assert_eq!(recap_text(1, 0, 1, 0), "1 task done · 1-day streak · all clear");
+        assert_eq!(recap_text(0, 1500, 0, 3), "Nothing finished today · 25 min focus · 3 still open");
+    }
+
+    #[test]
+    fn focus_shades_step_at_half_an_hour_one_and_two() {
+        let shades: Vec<usize> = [0, 60, 1799, 1800, 3599, 3600, 7199, 7200, 20000].into_iter().map(focus_shade).collect();
+        assert_eq!(shades, [0, 1, 1, 2, 2, 3, 3, 4, 4]);
+    }
+
+    #[test]
+    fn weekday_totals_add_up_monday_to_sunday_within_the_range() {
+        // 2026-11-30 is a Monday
+        let days: BTreeMap<NaiveDate, i64> =
+            [("2026-11-30", 2), ("2026-12-07", 3), ("2026-12-06", 1), ("2026-11-01", 9)].iter().map(|(s, n)| (d(s), *n)).collect();
+        assert_eq!(weekday_totals(&days, d("2026-11-30"), d("2026-12-07")), [5, 0, 0, 0, 0, 0, 1]);
     }
 
     #[test]

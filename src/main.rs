@@ -211,6 +211,7 @@ impl App {
                 }
             }
             self.next_reminder = tasks::next_reminder(&self.db, now).ok().flatten();
+            self.recap(now);
         }
         // a minute at most: catches reminders added since and clock changes
         let wait = match self.next_reminder {
@@ -327,6 +328,24 @@ impl App {
             shared.reminder_actions.lock().unwrap().push((id, snoozed));
             shared.repaint();
         });
+    }
+
+    /// The end-of-day recap notification, once a day at its time.
+    fn recap(&mut self, now: chrono::NaiveDateTime) {
+        if tasks::get_setting(&self.db, "recap").as_deref() == Some("off") {
+            return;
+        }
+        let last = tasks::get_setting(&self.db, "recap_last").and_then(|s| s.parse().ok());
+        if !recap_due(now, ui::stats::recap_time(&self.db), last, self.started) {
+            return;
+        }
+        let today = now.date();
+        // marked first: a failing query must not retry every second
+        let _ = tasks::set_setting(&self.db, "recap_last", &today.to_string());
+        match ui::stats::recap(&self.db, today) {
+            Ok(body) => Self::notify("Today", &body),
+            Err(e) => self.db_error = Some(format!("recap not made: {e}")),
+        }
     }
 
     /// Apply what was picked on reminder notifications.
@@ -551,6 +570,13 @@ fn menu_labels(visible: bool, state: State) -> [&'static str; 3] {
         State::Paused => "Resume timer",
     };
     [window, timer, "Quit DeskBuddy"]
+}
+
+/// The recap is due once its time has come today, if it wasn't sent today — and only if
+/// DeskBuddy was running by then: started later, that day's recap is skipped.
+fn recap_due(now: chrono::NaiveDateTime, at: chrono::NaiveTime, last: Option<chrono::NaiveDate>, started: chrono::NaiveDateTime) -> bool {
+    let today = now.date();
+    last != Some(today) && now.time() >= at && (started.date() < today || started.time() <= at)
 }
 
 /// A reminder due more than a minute before the app started fired while it wasn't running.
@@ -785,6 +811,19 @@ mod tests {
         assert_eq!(snooze_at(at("2026-12-05T15:45:00")), at("2026-12-05T15:55:00"));
         assert_eq!(snooze_at(at("2026-12-05T15:45:20")), at("2026-12-05T15:56:00"));
         assert_eq!(snooze_at(at("2026-12-05T23:55:30")), at("2026-12-06T00:06:00"));
+    }
+
+    #[test]
+    fn the_recap_comes_once_a_day_at_its_time_while_running() {
+        let at = |s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").unwrap();
+        let nine = chrono::NaiveTime::from_hms_opt(21, 0, 0).unwrap();
+        let morning = at("2026-12-05T08:00");
+        assert!(!recap_due(at("2026-12-05T20:59"), nine, None, morning), "not yet");
+        assert!(recap_due(at("2026-12-05T21:00"), nine, None, morning));
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 5);
+        assert!(!recap_due(at("2026-12-05T21:30"), nine, today, morning), "already sent today");
+        assert!(!recap_due(at("2026-12-05T22:10"), nine, None, at("2026-12-05T22:00")), "started after it: skipped");
+        assert!(recap_due(at("2026-12-06T21:00"), nine, today, at("2026-12-05T22:00")), "next day it comes");
     }
 
     #[test]
