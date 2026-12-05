@@ -153,30 +153,37 @@ fn settings(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection) {
     let mut rounds = s.rounds;
     let mut sound = tasks::get_setting(db, "sound").as_deref() != Some("off");
     let mut dnd = tasks::get_setting(db, "dnd").as_deref() != Some("off");
-    egui::Grid::new("pomo-settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-        for (label, secs) in [("Focus", &mut focus), ("Short break", &mut short), ("Long break", &mut long)] {
-            ui.label(label);
-            let shown = if *secs % 60 == 0 { format!("{} min", *secs / 60) } else { format!("{}:{:02}", *secs / 60, *secs % 60) };
-            if let Some(up) = stepper(ui, &shown, *secs > 10, *secs < 7200) {
-                *secs = step(*secs, up);
+    let mut care = tasks::get_setting(db, "care").as_deref() != Some("off");
+    // two columns, durations | switches: one column grew tall enough to push Start off
+    ui.horizontal_top(|ui| {
+        egui::Grid::new("pomo-settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+            for (label, secs) in [("Focus", &mut focus), ("Short break", &mut short), ("Long break", &mut long)] {
+                ui.label(label);
+                let shown = if *secs % 60 == 0 { format!("{} min", *secs / 60) } else { format!("{}:{:02}", *secs / 60, *secs % 60) };
+                if let Some(up) = stepper(ui, &shown, *secs > 10, *secs < 7200) {
+                    *secs = step(*secs, up);
+                }
+                ui.end_row();
+            }
+            ui.label("Rounds");
+            if let Some(up) = stepper(ui, &rounds.to_string(), rounds > 1, rounds < 12) {
+                rounds = if up { rounds + 1 } else { rounds - 1 };
             }
             ui.end_row();
-        }
-        ui.label("Rounds");
-        if let Some(up) = stepper(ui, &rounds.to_string(), rounds > 1, rounds < 12) {
-            rounds = if up { rounds + 1 } else { rounds - 1 };
-        }
-        ui.end_row();
-        ui.label("Sound");
-        if ui.checkbox(&mut sound, "Chime when a phase ends").changed() {
-            let _ = tasks::set_setting(db, "sound", if sound { "on" } else { "off" });
-        }
-        ui.end_row();
-        ui.label("Notifications");
-        if ui.checkbox(&mut dnd, "Do Not Disturb while focusing").changed() {
-            let _ = tasks::set_setting(db, "dnd", if dnd { "on" } else { "off" });
-        }
-        ui.end_row();
+        });
+        ui.add_space(32.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 12.0;
+            for (key, on, text) in [
+                ("sound", &mut sound, "Chime when a phase ends"),
+                ("dnd", &mut dnd, "Do Not Disturb while focusing"),
+                ("care", &mut care, "Nudge me to drink water, blink, stretch"),
+            ] {
+                if ui.checkbox(on, text).changed() {
+                    let _ = tasks::set_setting(db, key, if *on { "on" } else { "off" });
+                }
+            }
+        });
     });
     let new = Settings {
         focus: Duration::from_secs(focus),
@@ -292,28 +299,53 @@ mod tests {
         assert_eq!(clock(Duration::from_secs(120 * 60)), "120:00");
     }
 
+    /// Where the texts "Start", "Settings" and "Focusing on" are drawn after a frame with `events`.
+    fn drawn(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        events: Vec<egui::Event>,
+        pomo: &mut Pomodoro,
+        db: &Connection,
+    ) -> (Option<egui::Rect>, Option<egui::Rect>, Option<egui::Rect>) {
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(ui, pomo, db, &None, Stats::default(), &mut Vec::new()));
+        });
+        let find = |text: &str| {
+            out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(egui::Rect::from_min_size(t.pos, t.galley.size())),
+                _ => None,
+            })
+        };
+        (find("Start"), find("Settings"), find("Focusing on"))
+    }
+
     #[test]
-    fn the_start_button_is_drawn_inside_the_window() {
+    fn the_start_button_is_drawn_inside_the_window_with_settings_closed_or_open() {
         // the central area of the fixed 960×600 window: minus the sidebar and margins
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(778.0, 568.0));
         let ctx = egui::Context::default();
         crate::ui::apply_style(&ctx);
-        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        ctx.style_mut(|s| s.animation_time = 0.0);
         let db = tasks::open_in_memory().unwrap();
         let mut pomo = Pomodoro::new(Settings::default());
-        let mut start = None;
         // two passes: the bottom panel learns its height in the first
-        for _ in 0..2 {
-            let out = ctx.run(input.clone(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut pomo, &db, &None, Stats::default(), &mut Vec::new()));
-            });
-            start = out.shapes.iter().find_map(|c| match &c.shape {
-                egui::Shape::Text(t) if t.galley.text() == "Start" => Some(egui::Rect::from_min_size(t.pos, t.galley.size())),
-                _ => None,
-            });
-        }
+        drawn(&ctx, screen, vec![], &mut pomo, &db);
+        let (start, header, _) = drawn(&ctx, screen, vec![], &mut pomo, &db);
         let start = start.expect("a Start label is drawn");
-        assert!(screen.contains_rect(start), "Start at {start:?} is outside {screen:?}");
+        assert!(screen.contains_rect(start), "closed: Start at {start:?} is outside {screen:?}");
+
+        // click "Settings" open, then let the layout settle
+        let at = header.expect("a Settings header is drawn").center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        drawn(&ctx, screen, vec![egui::Event::PointerMoved(at), button(true)], &mut pomo, &db);
+        drawn(&ctx, screen, vec![button(false)], &mut pomo, &db);
+        drawn(&ctx, screen, vec![], &mut pomo, &db);
+        let (start, _, focusing) = drawn(&ctx, screen, vec![], &mut pomo, &db);
+        // drawn, and wholly above the "Focusing on" card (its text sits 12 px into it)
+        let start = start.expect("open: a Start label is drawn");
+        let card_top = focusing.expect("a Focusing on label").top() - 12.0;
+        assert!(start.bottom() < card_top, "open: Start at {start:?} runs into the card at {card_top}");
     }
 
     #[test]

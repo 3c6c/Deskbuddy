@@ -1,6 +1,7 @@
 //! DeskBuddy — wallpaper-driven themes, a pomodoro timer and a task list in one
 //! resident window. See docs/superpowers/specs/.
 
+mod care;
 mod engine;
 mod pomodoro;
 mod tasks;
@@ -99,6 +100,8 @@ struct App {
     /// For asking X how long since the last key or mouse input; None without X.
     x: Option<(x11rb::rust_connection::RustConnection, u32)>,
     idle_check: Instant,
+    nudger: care::Nudger,
+    nudge_check: Instant,
 }
 
 impl App {
@@ -151,6 +154,8 @@ impl App {
                 (conn, root)
             }),
             idle_check: Instant::now(),
+            nudger: care::Nudger::new(care::random()),
+            nudge_check: Instant::now(),
         })
     }
 
@@ -212,6 +217,7 @@ impl App {
             }
             self.next_reminder = tasks::next_reminder(&self.db, now).ok().flatten();
             self.recap(now);
+            self.care();
         }
         // a minute at most: catches reminders added since and clock changes
         let wait = match self.next_reminder {
@@ -328,6 +334,22 @@ impl App {
             shared.reminder_actions.lock().unwrap().push((id, snoozed));
             shared.repaint();
         });
+    }
+
+    /// Care nudges after a stretch of activity. Critical, so they show through Do Not
+    /// Disturb, but they expire on their own, don't chime, and carry a smile instead of
+    /// the critical warning icon.
+    fn care(&mut self) {
+        let elapsed = self.nudge_check.elapsed();
+        self.nudge_check = Instant::now();
+        if tasks::get_setting(&self.db, "care").as_deref() == Some("off") {
+            return;
+        }
+        if let Some(message) = self.nudger.tick(elapsed, self.idle(), care::random()) {
+            if !spawn_reaped("notify-send", &["-a", "DeskBuddy", "-u", "critical", "-t", "8000", "-i", "face-smile", "Take care", message]) {
+                eprintln!("desk-buddy: notify-send not found, skipped");
+            }
+        }
     }
 
     /// The end-of-day recap notification, once a day at its time.
