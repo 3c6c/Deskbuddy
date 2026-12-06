@@ -669,11 +669,6 @@ impl App {
             if frame.asleep {
                 paint_z(ui.painter(), grid, cell_w / 2.0, now.duration_since(self.face.born).as_millis(), on_accent);
             }
-            // queasy: a sweat drop slides down the temple as the face shivers
-            if let Some(progress) = frame.queasy {
-                let step = 1 + (progress * 4.0) as usize;
-                pixel(ui.painter(), 9, step.min(6));
-            }
             let poked = response.clicked() && frame.stretch.is_none();
             let _ = response.on_hover_text("Poke it. It likes that.");
             // the wordmark: hidden while the buddy is stretched over it, back once it
