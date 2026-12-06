@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveTime};
+use chrono::{Datelike, Duration, Months, NaiveDate, NaiveTime};
 use eframe::egui;
 use rusqlite::Connection;
 
@@ -10,49 +10,49 @@ use super::tasks::{time_input, TimeInput};
 use super::{card, eyebrow, icon, right_label, segmented, Icon};
 use crate::tasks::{self, Counts, Task};
 
-/// What the grid covers: the 12 months up to today, or one calendar year.
+/// What the grid covers: a trailing window of months up to today, or one calendar year.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
-    Last12,
+    LastMonths(u32),
     Year(i32),
 }
 
 impl View {
     fn range(self, today: NaiveDate) -> Range {
         let (first, last) = match self {
-            View::Last12 => (today - Duration::days(364), today),
+            View::LastMonths(n) => (today.checked_sub_months(Months::new(n)).unwrap_or(today - Duration::days(364)), today),
             View::Year(y) => (NaiveDate::from_ymd_opt(y, 1, 1).unwrap(), NaiveDate::from_ymd_opt(y, 12, 31).unwrap()),
         };
         Range { start: first - Duration::days(i64::from(first.weekday().num_days_from_monday())), first, last }
     }
 
-    /// ‹: Last 12 months → this year → the year before …
+    /// ‹: a trailing window → this year → the year before …
     fn back(self, today: NaiveDate) -> View {
         match self {
-            View::Last12 => View::Year(today.year()),
+            View::LastMonths(_) => View::Year(today.year()),
             View::Year(y) => View::Year(y - 1),
         }
     }
 
-    /// ›: … → this year → Last 12 months.
+    /// ›: … → this year → the trailing 12 months.
     fn forward(self, today: NaiveDate) -> Option<View> {
         match self {
-            View::Last12 => None,
-            View::Year(y) if y >= today.year() => Some(View::Last12),
+            View::LastMonths(_) => None,
+            View::Year(y) if y >= today.year() => Some(View::LastMonths(12)),
             View::Year(y) => Some(View::Year(y + 1)),
         }
     }
 
     fn year(self, today: NaiveDate) -> i32 {
         match self {
-            View::Last12 => today.year() + 1,
+            View::LastMonths(_) => today.year() + 1,
             View::Year(y) => y,
         }
     }
 
     fn label(self) -> String {
         match self {
-            View::Last12 => "Last 12 months".into(),
+            View::LastMonths(n) => format!("Last {n} months"),
             View::Year(y) => y.to_string(),
         }
     }
@@ -203,7 +203,8 @@ pub struct StatsTab {
 
 impl StatsTab {
     pub fn new() -> Self {
-        StatsTab { view: View::Last12, focus: false, selected: None, cache: None, recap: None }
+        // the activity grid opens on the Focus view: that is the point of the app
+        StatsTab { view: View::LastMonths(12), focus: true, selected: None, cache: None, recap: None }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, db: &Connection, today: NaiveDate) {
@@ -323,7 +324,7 @@ impl StatsTab {
         let in_range: i64 = values.range(r.first..=r.last).map(|(_, n)| n).sum();
         let first_day = c.days.keys().next().into_iter().chain(c.focus.keys().next()).min();
         let earliest = first_day.map_or(today.year(), |d| d.year()).min(today.year());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let back = self.view.back(today);
             if ui.add_enabled(back.year(today) >= earliest, egui::Button::new("‹")).clicked() {
                 self.view = back;
@@ -333,7 +334,24 @@ impl StatsTab {
             if ui.add_enabled(forward.is_some(), egui::Button::new("›")).clicked() {
                 self.view = forward.unwrap_or(self.view);
             }
-            ui.add_space(12.0);
+            ui.add_space(6.0);
+            // quick windows, then one chip per earlier year that has any data
+            let preset = |ui: &mut egui::Ui, label: &str, active: bool| -> bool {
+                ui.add(egui::Button::new(egui::RichText::new(label).size(11.0)).selected(active).min_size(egui::vec2(0.0, 22.0)))
+                    .clicked()
+            };
+            for (n, tag) in [(3_u32, "3M"), (6, "6M"), (12, "12M")] {
+                if preset(ui, tag, self.view == View::LastMonths(n)) {
+                    self.view = View::LastMonths(n);
+                }
+            }
+            let first_year = c.days.keys().next().map(|d| d.year()).unwrap_or(today.year());
+            for y in first_year..today.year() {
+                if preset(ui, &y.to_string(), self.view == View::Year(y)) {
+                    self.view = View::Year(y);
+                }
+            }
+            ui.add_space(8.0);
             if let Some(i) = segmented(ui, &["Tasks", "Focus"], usize::from(self.focus)) {
                 self.focus = i == 1;
             }
@@ -343,8 +361,9 @@ impl StatsTab {
 
         let accent = ui.visuals().selection.bg_fill;
         let base = ui.visuals().widgets.inactive.bg_fill;
-        let shades = [0.0, 0.3, 0.55, 0.8, 1.0].map(|t| base.lerp_to_gamma(accent, t));
-        let weak = ui.visuals().weak_text_color();
+        // brighter steps: the empty tint stays quiet, but every filled level reads
+        let shades = [0.15, 0.45, 0.68, 0.86, 1.0].map(|t| base.lerp_to_gamma(accent, t));
+        let weak = ui.visuals().text_color().gamma_multiply(0.75);
         let font = egui::FontId::proportional(11.0);
 
         let (label_w, month_h, cols) = (30.0, 16.0, r.columns());
@@ -525,11 +544,23 @@ mod tests {
 
     #[test]
     fn last_twelve_months_end_today_and_start_on_a_monday() {
-        // 2026-12-05 is a Saturday
-        let r = View::Last12.range(d("2026-12-05"));
-        assert_eq!((r.first, r.last), (d("2025-12-06"), d("2026-12-05")));
+        // 2026-12-05 is a Saturday; twelve calendar months back lands on the Friday
+        let r = View::LastMonths(12).range(d("2026-12-05"));
+        assert_eq!((r.first, r.last), (d("2025-12-05"), d("2026-12-05")));
         assert_eq!(r.start, d("2025-12-01"), "the Monday of the first week");
         assert_eq!(r.columns(), 53);
+    }
+
+    #[test]
+    fn preset_windows_cover_their_months_and_are_labelled() {
+        let today = d("2026-12-05");
+        let r = View::LastMonths(3).range(today);
+        assert_eq!(r.first, d("2026-09-05"));
+        assert_eq!(r.start, d("2026-08-31"), "the Monday of the first week");
+        assert_eq!(View::LastMonths(6).range(today).first, d("2026-06-05"));
+        assert_eq!(View::LastMonths(12).label(), "Last 12 months");
+        assert_eq!(View::LastMonths(3).label(), "Last 3 months");
+        assert_eq!(View::LastMonths(6).label(), "Last 6 months");
     }
 
     #[test]
@@ -541,7 +572,7 @@ mod tests {
 
     #[test]
     fn cells_map_to_days_and_back() {
-        let r = View::Last12.range(d("2026-12-05"));
+        let r = View::LastMonths(12).range(d("2026-12-05"));
         assert_eq!(r.day(0, 5), Some(d("2025-12-06")), "first day: column 0, Saturday row");
         assert_eq!(r.day(52, 5), Some(d("2026-12-05")));
         assert_eq!(r.day(0, 0), None, "before the range");
@@ -549,13 +580,13 @@ mod tests {
     }
 
     #[test]
-    fn the_switcher_steps_through_years_and_back_to_last_twelve_months() {
+    fn the_switcher_steps_through_years_and_back_to_the_trailing_window() {
         let today = d("2026-12-05");
-        assert_eq!(View::Last12.back(today), View::Year(2026), "‹ from Last 12 is this year");
+        assert_eq!(View::LastMonths(12).back(today), View::Year(2026), "‹ from the 12-month view is this year");
         assert_eq!(View::Year(2026).back(today), View::Year(2025));
         assert_eq!(View::Year(2025).forward(today), Some(View::Year(2026)));
-        assert_eq!(View::Year(2026).forward(today), Some(View::Last12));
-        assert_eq!(View::Last12.forward(today), None);
+        assert_eq!(View::Year(2026).forward(today), Some(View::LastMonths(12)));
+        assert_eq!(View::LastMonths(12).forward(today), None);
     }
 
     #[test]
@@ -599,7 +630,15 @@ mod tests {
             let texts = drawn(&ctx, screen, &mut stats, &db, today);
             assert!(!texts.is_empty(), "the tab drew nothing at {size:?}");
             for (text, r) in &texts {
-                assert!(screen.contains_rect(*r), "text {text:?} at {r:?} is outside {screen:?} at {size:?}");
+                // horizontal overflow is always a bug; vertical is fine below the fold —
+                // the page scrolls, and clipped shapes are allowed past the bottom edge
+                assert!(
+                    r.left() >= screen.left() && r.right() <= screen.right(),
+                    "text {text:?} at {r:?} overflows {screen:?} horizontally at {size:?}"
+                );
+                if r.top() < screen.bottom() {
+                    assert!(screen.contains_rect(*r), "text {text:?} at {r:?} pokes out of {screen:?} at {size:?}");
+                }
             }
             // the four hero numbers came out (the streaks read "0 days" on an empty db)
             let count = texts.iter().filter(|(_, r)| r.height() > 24.0).count();
