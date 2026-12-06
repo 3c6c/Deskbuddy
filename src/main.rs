@@ -206,7 +206,8 @@ impl App {
                         }
                     }
                 }
-                // a break starting: the focus that just ended is what this announces
+                // a break starting: the focus that just ended is what this announces,
+                // with the break's care action as a second line
                 Event::PhaseStarted(next) => {
                     let (head, body) = focus_ended_text(
                         !self.focus_completed,
@@ -215,8 +216,8 @@ impl App {
                         self.pomo.rounds(),
                     );
                     let body = match self.active_task() {
-                        Some(t) => format!("{body} · {}", t.title),
-                        None => body,
+                        Some(t) => format!("{body} · {}\n{}", t.title, care::break_line()),
+                        None => format!("{body}\n{}", care::break_line()),
                     };
                     Self::notify(&head, &body);
                 }
@@ -377,9 +378,12 @@ impl App {
         if tasks::get_setting(&self.db, "care").as_deref() == Some("off") {
             return;
         }
-                // the nudger tightens its cadence while a focus runs
-        self.nudger
-            .set_focus(self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus, care::random());
+        // while a focus runs, care nudges hold off entirely — the pomodoro's break
+        // is the care moment, and its notification carries the action
+        if self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus {
+            self.nudger.suppress();
+            return;
+        }
         if let Some(message) = self.nudger.tick(elapsed, self.idle(), care::random()) {
             if !spawn_reaped("notify-send", &["-a", "DeskBuddy", "-u", "critical", "-t", "8000", "-i", "face-smile", "Take care", message]) {
                 eprintln!("desk-buddy: notify-send not found, skipped");
