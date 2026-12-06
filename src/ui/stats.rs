@@ -49,13 +49,6 @@ impl View {
             View::Year(y) => y,
         }
     }
-
-    fn label(self) -> String {
-        match self {
-            View::LastMonths(n) => format!("Last {n} months"),
-            View::Year(y) => y.to_string(),
-        }
-    }
 }
 
 /// The days shown, `first` to `last`; columns are weeks from the Monday `start`, rows
@@ -203,9 +196,8 @@ pub struct StatsTab {
 
 impl StatsTab {
     pub fn new() -> Self {
-        // the grid opens on Tasks: the contribution-graph reading is the familiar one;
-        // Focus is one switch away
-        StatsTab { view: View::LastMonths(12), focus: false, selected: None, cache: None, recap: None }
+        // the grid opens on the Focus view, as requested
+        StatsTab { view: View::LastMonths(12), focus: true, selected: None, cache: None, recap: None }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, db: &Connection, today: NaiveDate) {
@@ -325,34 +317,21 @@ impl StatsTab {
         let in_range: i64 = values.range(r.first..=r.last).map(|(_, n)| n).sum();
         let first_day = c.days.keys().next().into_iter().chain(c.focus.keys().next()).min();
         let earliest = first_day.map_or(today.year(), |d| d.year()).min(today.year());
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            // GitHub-clean header: arrows step years (‹ only into years with data), a
+            // year chip appears only while a past year is on screen
             let back = self.view.back(today);
             if ui.add_enabled(back.year(today) >= earliest, egui::Button::new("‹")).clicked() {
                 self.view = back;
             }
-            ui.add_sized([112.0, 20.0], egui::Label::new(egui::RichText::new(self.view.label()).strong()));
+            if let View::Year(y) = self.view {
+                ui.label(egui::RichText::new(y.to_string()).strong());
+            }
             let forward = self.view.forward(today);
             if ui.add_enabled(forward.is_some(), egui::Button::new("›")).clicked() {
                 self.view = forward.unwrap_or(self.view);
             }
-            ui.add_space(6.0);
-            // quick windows, then one chip per earlier year that has any data
-            let preset = |ui: &mut egui::Ui, label: &str, active: bool| -> bool {
-                ui.add(egui::Button::new(egui::RichText::new(label).size(11.0)).selected(active).min_size(egui::vec2(0.0, 22.0)))
-                    .clicked()
-            };
-            for (n, tag) in [(3_u32, "3M"), (6, "6M"), (12, "12M")] {
-                if preset(ui, tag, self.view == View::LastMonths(n)) {
-                    self.view = View::LastMonths(n);
-                }
-            }
-            let first_year = c.days.keys().next().map(|d| d.year()).unwrap_or(today.year());
-            for y in first_year..today.year() {
-                if preset(ui, &y.to_string(), self.view == View::Year(y)) {
-                    self.view = View::Year(y);
-                }
-            }
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             if let Some(i) = segmented(ui, &["Tasks", "Focus"], usize::from(self.focus)) {
                 self.focus = i == 1;
             }
@@ -375,9 +354,12 @@ impl StatsTab {
             ui.allocate_exact_size(egui::vec2(ui.available_width(), month_h + pitch * 7.0), egui::Sense::click());
         let painter = ui.painter_at(rect);
         let origin = rect.min + egui::vec2(label_w, month_h);
-        for (row, name) in [(0, "Mon"), (2, "Wed"), (4, "Fri")] {
+        // every weekday, like GitHub: the rows are only 7
+        for (row, name) in
+            [(0, "Mon"), (1, "Tue"), (2, "Wed"), (3, "Thu"), (4, "Fri"), (5, "Sat"), (6, "Sun")]
+        {
             let y = origin.y + row as f32 * pitch + size / 2.0;
-            painter.text(egui::pos2(rect.min.x, y), egui::Align2::LEFT_CENTER, name, font.clone(), weak);
+            painter.text(egui::pos2(rect.min.x, y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(10.0), weak);
         }
         let mut last_label = f32::MIN;
         for col in 0..cols {
@@ -554,15 +536,12 @@ mod tests {
     }
 
     #[test]
-    fn preset_windows_cover_their_months_and_are_labelled() {
+    fn preset_windows_cover_their_months() {
         let today = d("2026-12-05");
         let r = View::LastMonths(3).range(today);
         assert_eq!(r.first, d("2026-09-05"));
         assert_eq!(r.start, d("2026-08-31"), "the Monday of the first week");
         assert_eq!(View::LastMonths(6).range(today).first, d("2026-06-05"));
-        assert_eq!(View::LastMonths(12).label(), "Last 12 months");
-        assert_eq!(View::LastMonths(3).label(), "Last 3 months");
-        assert_eq!(View::LastMonths(6).label(), "Last 6 months");
     }
 
     #[test]
