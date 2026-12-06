@@ -9,7 +9,7 @@ mod tray;
 mod ui;
 
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,12 @@ struct Shared {
     /// `tray::IDLE`, `tray::FOCUS` or `tray::BREAK`
     phase: AtomicU8,
     ctx: Mutex<Option<egui::Context>>,
+    /// The window is mapped on screen — the heartbeat thread's X11 ground truth.
+    mapped: AtomicBool,
+    /// The window's position on the root, in physical pixels.
+    xwin_pos: Mutex<Option<(i32, i32)>>,
+    /// The mouse position on the root, in physical pixels.
+    pointer_pos: Mutex<Option<(f32, f32)>>,
 }
 
 impl Shared {
@@ -119,12 +125,6 @@ struct App {
     /// For asking X how long since the last key or mouse input; None without X.
     x: Option<(x11rb::rust_connection::RustConnection, u32)>,
     idle_check: Instant,
-    /// The main window's X id, found once by title, and when its map state was last
-    /// checked — the ground truth behind `visible`.
-    xwin: Option<x11rb::protocol::xproto::Window>,
-    xwin_checked: Instant,
-    /// The window's position on the root, refreshed with the map check.
-    xwin_pos: Option<(i32, i32)>,
     /// The running focus was auto-paused because the user was away; cleared on resume,
     /// skip, reset, or once the welcome-back notice has been shown.
     away_paused: bool,
@@ -184,9 +184,6 @@ impl App {
                 (conn, root)
             }),
             idle_check: Instant::now(),
-            xwin: None,
-            xwin_checked: Instant::now() - Duration::from_secs(10),
-            xwin_pos: None,
             away_paused: false,
             face: FaceState::new(Instant::now()),
             nudger: care::Nudger::new(care::random()),
@@ -472,77 +469,6 @@ impl App {
     }
 
     /// The mouse position on screen, in physical pixels.
-    fn pointer_screen(&self) -> Option<(f32, f32)> {
-        let (conn, root) = self.x.as_ref()?;
-        use x11rb::protocol::xproto::ConnectionExt;
-        let p = conn.query_pointer(*root).ok()?.reply().ok()?;
-        Some((f32::from(p.root_x), f32::from(p.root_y)))
-    }
-
-    /// Whether the main window is actually mapped on screen, from the X server —
-    /// bookkeeping says so otherwise. `self.visible` follows this.
-    fn sync_visible(&mut self) {
-        const CHECK_EVERY: Duration = Duration::from_millis(250);
-        let (Some((conn, root)), now) = (self.x.as_ref(), Instant::now()) else { return };
-        let do_check = match self.xwin {
-            Some(_) => self.xwin_checked.elapsed() >= CHECK_EVERY,
-            None => self.xwin_checked.elapsed() >= Duration::from_secs(2),
-        };
-        if !do_check {
-            return;
-        }
-        self.xwin_checked = now;
-        use x11rb::protocol::xproto::{self, ConnectionExt};
-        let named = |w: &u32| -> bool {
-            let title = |prop: xproto::Atom, kind: xproto::Atom| -> Option<Vec<u8>> {
-                let cookie = conn.get_property(false, *w, prop, kind, 0, 64).ok()?;
-                cookie.reply().ok().map(|p| p.value)
-            };
-            let atom = |name: &[u8]| -> Option<u32> {
-                let cookie = conn.intern_atom(false, name).ok()?;
-                cookie.reply().ok().map(|a| a.atom)
-            };
-            // both title properties: modern toolkits only set _NET_WM_NAME (UTF8_STRING)
-            let (Some(utf8), Some(net_wm_name)) = (atom(b"UTF8_STRING"), atom(b"_NET_WM_NAME")) else {
-                return false;
-            };
-            title(net_wm_name, utf8)
-                .or_else(|| title(xproto::AtomEnum::WM_NAME.into(), xproto::AtomEnum::STRING.into()))
-                .as_deref()
-                == Some(b"desk-buddy".as_slice())
-        };
-        let find = |root: u32| -> Option<xproto::Window> {
-            let tree = match conn.query_tree(root).ok().and_then(|c| c.reply().ok()) {
-                Some(tree) => tree,
-                None => return None,
-            };
-            tree.children.into_iter().find(|w| named(w))
-        };
-        let visible_of = |w: u32| -> Option<bool> {
-            let attributes = conn.get_window_attributes(w).ok()?.reply().ok()?;
-            Some(attributes.map_state == xproto::MapState::VIEWABLE)
-        };
-        let w = match self.xwin {
-            Some(w) => w,
-            None => {
-                self.xwin = find(*root);
-                return;
-            }
-        };
-        if let Some(visible) = visible_of(w) {
-            self.visible = visible;
-        }
-        // where the window sits on the root, so the face can look at the mouse
-        if let Some(pos) = conn
-            .translate_coordinates(w, *root, 0, 0)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| (i32::from(r.dst_x), i32::from(r.dst_y)))
-        {
-            self.xwin_pos = Some(pos);
-        }
-    }
-
     fn idle(&self) -> Option<Duration> {
         use x11rb::protocol::screensaver::ConnectionExt;
         let (conn, root) = self.x.as_ref()?;
@@ -674,12 +600,14 @@ impl App {
                     }
                 }
             }
-            // the eyes follow the mouse across the desk — they only move when it does
+            // the eyes follow the mouse across the desk — they only move when it does;
+            // the heartbeat publishes both positions from its X11 watcher
             let (gx, gy) = if frame.glasses {
-                let mouse = self.pointer_screen();
                 let ppp = ui.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
                 let center = rect.center();
-                match (mouse, self.xwin_pos) {
+                let mouse = self.shared.pointer_pos.lock().unwrap();
+                let win = self.shared.xwin_pos.lock().unwrap();
+                match (*mouse, *win) {
                     (Some((mx, my)), Some((wx, wy))) => {
                         gaze_towards((mx - wx as f32) / ppp - center.x, (my - wy as f32) / ppp - center.y)
                     }
@@ -1453,10 +1381,21 @@ fn break_over_text(round: u32, rounds: u32) -> String {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        static FRAMES: AtomicU64 = AtomicU64::new(0);
+        if std::env::var_os("DBG_FRAMES").is_some() {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() % 100000;
+            if FRAMES.fetch_add(1, Ordering::Relaxed) % 30 == 0 {
+                eprintln!("frame {} t={} visible={}", FRAMES.load(Ordering::Relaxed), t, self.visible);
+            }
+        }
         // first frame: publish the context so the tray thread can wake us
         if self.shared.ctx.lock().unwrap().is_none() {
             *self.shared.ctx.lock().unwrap() = Some(ctx.clone());
         }
+        // the heartbeat's X11 ground truth wins over bookkeeping: the window can be
+        // mapped by anyone, and the tray menu's Show/Hide label and the face
+        // animation have to follow what is actually on screen
+        self.visible = self.shared.mapped.load(Ordering::Relaxed);
         self.tray_menu(ctx);
         if self.shared.quit.load(Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1470,10 +1409,6 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide(ctx);
         }
-        // trust the X server over our bookkeeping: the window can be mapped by anyone
-        // (we start hidden on autostart), and the tray menu's Show/Hide label and the
-        // face animation have to follow what is actually on screen
-        self.sync_visible();
         // Space acts like the tray's right-click, except while typing. Consumed, so a
         // focused button (Start, after a click) doesn't take it too and undo the toggle.
         let typing = ctx.wants_keyboard_input();
@@ -1599,7 +1534,78 @@ fn main() -> Result<(), String> {
         reminder_actions: Mutex::new(Vec::new()),
         phase: AtomicU8::new(tray::IDLE),
         ctx: Mutex::new(None),
+        mapped: AtomicBool::new(false),
+        xwin_pos: Mutex::new(None),
+        pointer_pos: Mutex::new(None),
     });
+    // heartbeat: a self-contained X11 watcher that wakes the UI at ~30 fps while the
+    // window is mapped. Repaint timers (request_repaint_after) don't reliably fire for
+    // this window — mouse input inside it was the only thing animating the face — so
+    // the wake-ups must come from a thread. It also publishes the map state, the
+    // window's root position and the pointer position for the mouse-following eyes.
+    {
+        let heartbeat = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let Ok((conn, screen)) = x11rb::connect(None) else { return };
+            let root = x11rb::connection::Connection::setup(&conn).roots[screen].root;
+            use x11rb::protocol::xproto::{self, ConnectionExt};
+            let named = |w: &u32| -> bool {
+                let title = |prop: xproto::Atom, kind: xproto::Atom| -> Option<Vec<u8>> {
+                    let cookie = conn.get_property(false, *w, prop, kind, 0, 64).ok()?;
+                    cookie.reply().ok().map(|p| p.value)
+                };
+                let atom = |name: &[u8]| -> Option<u32> {
+                    let cookie = conn.intern_atom(false, name).ok()?;
+                    cookie.reply().ok().map(|a| a.atom)
+                };
+                // both title properties: modern toolkits only set _NET_WM_NAME (UTF8_STRING)
+                let (Some(utf8), Some(net_wm_name)) = (atom(b"UTF8_STRING"), atom(b"_NET_WM_NAME")) else {
+                    return false;
+                };
+                title(net_wm_name, utf8)
+                    .or_else(|| title(xproto::AtomEnum::WM_NAME.into(), xproto::AtomEnum::STRING.into()))
+                    .as_deref()
+                    == Some(b"DeskBuddy".as_slice())
+            };
+            let mut xwin: Option<xproto::Window> = None;
+            let mut checked = Instant::now() - Duration::from_secs(10);
+            loop {
+                std::thread::sleep(Duration::from_millis(33));
+                let do_check = match xwin {
+                    Some(_) => checked.elapsed() >= Duration::from_millis(250),
+                    None => checked.elapsed() >= Duration::from_secs(2),
+                };
+                if do_check {
+                    checked = Instant::now();
+                    if xwin.is_none() {
+                        if let Some(tree) = conn.query_tree(root).ok().and_then(|c| c.reply().ok()) {
+                            xwin = tree.children.into_iter().find(|w| named(w));
+                        }
+                    }
+                }
+                let Some(w) = xwin else { continue };
+                let mapped = conn
+                    .get_window_attributes(w)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|a| a.map_state == xproto::MapState::VIEWABLE)
+                    .unwrap_or(false);
+                heartbeat.mapped.store(mapped, Ordering::Relaxed);
+                if !mapped {
+                    continue;
+                }
+                if let Some(pos) = conn.translate_coordinates(w, root, 0, 0).ok().and_then(|c| c.reply().ok()) {
+                    *heartbeat.xwin_pos.lock().unwrap() = Some((i32::from(pos.dst_x), i32::from(pos.dst_y)));
+                }
+                if let Some(p) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) {
+                    *heartbeat.pointer_pos.lock().unwrap() = Some((f32::from(p.root_x), f32::from(p.root_y)));
+                }
+                if let Some(ctx) = heartbeat.ctx.lock().unwrap().as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
     tray::start(shared.clone());
     let native = eframe::NativeOptions { viewport: viewport(show), centered: true, ..Default::default() };
     eframe::run_native(
