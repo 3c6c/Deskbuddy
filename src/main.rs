@@ -945,6 +945,7 @@ const CHAT_MILESTONES: [(Duration, &str); 3] = [
 const STARTUP_LINES: [&str; 3] = ["Reporting for duty.", "Ready when you are.", "Let's get things done."];
 const RETURN_LINES: [&str; 3] = ["Getting distracted, hm?", "The tasks missed you.", "Back from the void."];
 const FOCUS_LINES: [&str; 3] = ["Let's do it!", "Glasses on. Focus.", "Locked in. Go."];
+const BREAK_LINES: [&str; 3] = ["Remember to take a walk.", "Drink some water!", "Stretch. Blink. Breathe."];
 /// A blink every so often, for this long.
 const FACE_BLINK_EVERY: Duration = Duration::from_secs(4);
 const FACE_BLINK_FOR: Duration = Duration::from_millis(150);
@@ -995,6 +996,8 @@ struct FaceState {
     /// Whether the previous frame was a running focus: the "let's do it" line fires on
     /// the rising edge only.
     was_focus: bool,
+    /// Same for a running break: the care reminder fires once.
+    was_brk: bool,
 }
 
 impl FaceState {
@@ -1014,6 +1017,7 @@ impl FaceState {
             away_since: None,
             chat_stage: 0,
             was_focus: false,
+            was_brk: false,
         };
         face.say(pick(&STARTUP_LINES), now, Duration::from_secs(5));
         face
@@ -1099,11 +1103,16 @@ impl FaceState {
         // no blinking behind the glasses: the rims would cut the closed eyes off
         let blink = !focus
             && since_born.as_millis() % (FACE_BLINK_EVERY.as_millis() + FACE_BLINK_FOR.as_millis()) < FACE_BLINK_FOR.as_millis();
-        // a focus starting deserves a word of encouragement
+        // a focus starting deserves a word of encouragement; a break starting, a
+        // reminder to actually rest
         if focus && !self.was_focus {
             self.say(pick(&FOCUS_LINES), now, Duration::from_secs(5));
         }
         self.was_focus = focus;
+        if brk && !self.was_brk {
+            self.say(pick(&BREAK_LINES), now, Duration::from_secs(6));
+        }
+        self.was_brk = brk;
         if focus {
             return FaceFrame { mask: &FACE_FOCUS, glasses: true, blink, asleep: false, eat: None };
         }
@@ -1588,6 +1597,14 @@ mod tests {
         f.speech = None;
         let _ = f.frame(true, false, false, at(300));
         assert!(f.speech.is_none(), "no re-saying while the focus runs");
+        // a break starting gets a care reminder — also once
+        let mut f = FaceState::new(at(0));
+        f.speech = None;
+        let _ = f.frame(false, true, false, at(100));
+        assert!(f.speech.is_some(), "break start, a care line is said");
+        f.speech = None;
+        let _ = f.frame(false, true, false, at(300));
+        assert!(f.speech.is_none(), "no re-saying while the break runs");
     }
 
     #[test]
