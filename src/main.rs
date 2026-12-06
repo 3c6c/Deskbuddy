@@ -588,10 +588,11 @@ impl App {
         let width = ui.available_width();
 
         // the brand: a pixellated buddy — glasses through a focus, a yawn and a doze
-        // when left alone five seconds, cute faces when poked — plus the wordmark
+        // when left alone, cute faces when poked, and every so often it eats the
+        // wordmark and spits it back out
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::click());
             ui.painter().rect_filled(rect, 8.0, accent);
             let now = Instant::now();
             let focus = self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus;
@@ -601,7 +602,7 @@ impl App {
                 self.face.on_click(now);
             }
             let frame = self.face.frame(focus, brk, paused, now);
-            let grid = rect.shrink(2.0);
+            let grid = rect.shrink(3.0);
             let cell = grid.width() / 10.0;
             let pixel = |painter: &egui::Painter, x: usize, y: usize| {
                 painter.rect_filled(
@@ -645,7 +646,28 @@ impl App {
                 }
             }
             let _ = response.on_hover_text("Poke it. It likes that.");
-            ui.label(egui::RichText::new("DeskBuddy").size(16.0).strong());
+            // the wordmark: normally just a label, but while it is being eaten it is
+            // painted by hand, sliding left into the mouth and clipped there
+            let mouth = rect.right() - 3.0;
+            let mark = |ui: &mut egui::Ui| {
+                ui.label(egui::RichText::new("DeskBuddy").size(16.0).strong());
+            };
+            match frame.eat {
+                None => mark(ui),
+                Some(swallow) => {
+                    let galley = ui.painter().layout_no_wrap(
+                        "DeskBuddy".to_owned(),
+                        egui::FontId::proportional(16.0),
+                        ui.visuals().text_color(),
+                    );
+                    let x = rect.right() + 8.0 - swallow * (galley.size().x + 11.0);
+                    let clip = egui::Rect::from_min_max(
+                        egui::pos2(mouth, rect.top()),
+                        egui::pos2(ui.clip_rect().right(), rect.bottom()),
+                    );
+                    ui.painter_at(clip).galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, ui.visuals().text_color());
+                }
+            }
         });
         ui.add_space(14.0);
 
@@ -840,18 +862,27 @@ const FACE_SLEEP_AFTER: Duration = Duration::from_secs(5);
 /// A blink every so often, for this long.
 const FACE_BLINK_EVERY: Duration = Duration::from_secs(4);
 const FACE_BLINK_FOR: Duration = Duration::from_millis(150);
+/// The eat-the-wordmark stunt: mouth opens, the text slides in, it chews, decides it
+/// can't digest the thing, and spits it back out.
+const EAT_LEAD: Duration = Duration::from_millis(600);
+const EAT_SLIDE: Duration = Duration::from_millis(1000);
+const EAT_CHEW: Duration = Duration::from_millis(1000);
+const EAT_QUEASY: Duration = Duration::from_millis(600);
+const EAT_SPIT: Duration = Duration::from_millis(1000);
 
 /// What the frame draws: the pixel mask, whether the glasses overlay is on, whether
-/// this frame blinks, and whether it is asleep (a `z` drifts).
-#[derive(Debug, PartialEq, Eq)]
+/// this frame blinks, whether it is asleep (a `z` drifts), and how far the wordmark
+/// has been swallowed (None = the text sits where it belongs).
+#[derive(Debug, PartialEq)]
 struct FaceFrame {
     mask: &'static [&'static str; 10],
     glasses: bool,
     blink: bool,
     asleep: bool,
+    eat: Option<f32>,
 }
 
-/// The brand face's memory: clicks and the sleep choreography.
+/// The brand face's memory: clicks, the sleep choreography, and the eating stunt.
 struct FaceState {
     /// When it was constructed: blinks are phased against this.
     born: Instant,
@@ -865,14 +896,21 @@ struct FaceState {
     yawning: Option<Instant>,
     /// Yawned and gone to sleep.
     asleep: bool,
+    /// The wordmark-eating stunt in progress.
+    eating: Option<Instant>,
+    /// When the next stunt may start (awake idle only; postponed while busy).
+    next_eat: Instant,
 }
 
 impl FaceState {
     fn new(now: Instant) -> Self {
-        FaceState { born: now, last_touched: now, streak: 0, playing: None, yawning: None, asleep: false }
+        // first stunt a comfortable while after launch; later ones 45–75 s apart
+        let jitter = u64::from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_millis() / 32 % 30);
+        FaceState { born: now, last_touched: now, streak: 0, playing: None, yawning: None, asleep: false, eating: None, next_eat: now + Duration::from_secs(45 + jitter) }
     }
 
-    /// A tap on the face: wake, count the streak, start the next reaction face.
+    /// A tap on the face: wake, count the streak, start the next reaction face — and
+    /// spit out whatever wordmark was mid-swallow.
     fn on_click(&mut self, now: Instant) {
         self.streak = match self.last_touched {
             t if now.duration_since(t) < FACE_STREAK => self.streak + 1,
@@ -881,20 +919,28 @@ impl FaceState {
         self.last_touched = now;
         self.asleep = false;
         self.yawning = None;
+        self.eating = None;
         self.playing = Some(((self.streak as usize - 1) % FACE_CUTE.len(), now));
     }
 
     /// The frame to draw. While a focus runs it wears glasses and stays awake; on a
     /// break it grins with closed eyes; paused it gapes; untouched for five seconds it
-    /// yawns and dozes off; rapid clicks cycle the reaction faces.
+    /// yawns and dozes off; rapid clicks cycle the reaction faces; and every minute or
+    /// so of quiet it eats the wordmark and spits it back out.
     fn frame(&mut self, focus: bool, brk: bool, paused: bool, now: Instant) -> FaceFrame {
         if let Some((i, since)) = self.playing {
             if now.duration_since(since) < FACE_REACTION {
-                return FaceFrame { mask: FACE_CUTE[i], glasses: focus, blink: false, asleep: false };
+                return FaceFrame { mask: FACE_CUTE[i], glasses: focus, blink: false, asleep: false, eat: None };
             }
             self.playing = None;
         }
-        // the timer keeps it busy: no dozing off during a focus or its break
+        // the timer keeps it busy: no dozing off during a focus or its break, and the
+        // stunt waits for a quiet moment
+        if focus || brk || paused {
+            if self.eating.is_none() {
+                self.next_eat = self.next_eat.max(now + Duration::from_secs(30));
+            }
+        }
         if focus || brk {
             self.last_touched = now;
             self.asleep = false;
@@ -903,32 +949,69 @@ impl FaceState {
         let since_born = now.duration_since(self.born);
         let blink = since_born.as_millis() % (FACE_BLINK_EVERY.as_millis() + FACE_BLINK_FOR.as_millis()) < FACE_BLINK_FOR.as_millis();
         if focus {
-            return FaceFrame { mask: &FACE_FOCUS, glasses: true, blink, asleep: false };
+            return FaceFrame { mask: &FACE_FOCUS, glasses: true, blink, asleep: false, eat: None };
         }
         if brk {
-            return FaceFrame { mask: &FACE_BREAK, glasses: false, blink: false, asleep: false };
+            return FaceFrame { mask: &FACE_BREAK, glasses: false, blink: false, asleep: false, eat: None };
         }
         if paused {
-            return FaceFrame { mask: &FACE_PAUSED, glasses: false, blink: false, asleep: false };
+            return FaceFrame { mask: &FACE_PAUSED, glasses: false, blink: false, asleep: false, eat: None };
+        }
+        // the stunt fires on schedule even out of a nap — it wakes the face up — and
+        // counts as activity, so the sleep countdown restarts after it
+        if self.eating.is_none() && now >= self.next_eat {
+            self.eating = Some(now);
+            self.asleep = false;
+            self.yawning = None;
+            self.last_touched = now;
         }
         if self.asleep {
-            return FaceFrame { mask: &FACE_SLEEP, glasses: false, blink: false, asleep: true };
+            // no pushing the schedule here: when the stunt comes due it wakes the face
+            return FaceFrame { mask: &FACE_SLEEP, glasses: false, blink: false, asleep: true, eat: None };
         }
         if let Some(y) = self.yawning {
             // two frames of yawn, then straight into the sleeping face
             let since = now.duration_since(y);
             if since >= Duration::from_millis(1200) {
                 self.asleep = true;
-                return FaceFrame { mask: &FACE_SLEEP, glasses: false, blink: false, asleep: true };
+                return FaceFrame { mask: &FACE_SLEEP, glasses: false, blink: false, asleep: true, eat: None };
             }
             let mask = if since < Duration::from_millis(600) { &FACE_YAWN1 } else { &FACE_YAWN2 };
-            return FaceFrame { mask, glasses: false, blink: false, asleep: false };
+            return FaceFrame { mask, glasses: false, blink: false, asleep: false, eat: None };
         }
+        // the doze countdown restarted at the last touch (a click, the timer, the stunt)
         if now.duration_since(self.last_touched) >= FACE_SLEEP_AFTER {
             self.yawning = Some(now);
-            return FaceFrame { mask: &FACE_YAWN1, glasses: false, blink: false, asleep: false };
+            return FaceFrame { mask: &FACE_YAWN1, glasses: false, blink: false, asleep: false, eat: None };
         }
-        FaceFrame { mask: &FACE_HAPPY, glasses: false, blink, asleep: false }
+        if let Some(e) = self.eating {
+            let t = now.duration_since(e);
+            let ease = |part: f32| part.clamp(0.0, 1.0);
+            let (mask, swallow) = if t < EAT_LEAD {
+                (&FACE_GRIN, 0.0)
+            } else if t < EAT_LEAD + EAT_SLIDE {
+                (&FACE_GRIN, ease((t - EAT_LEAD).as_secs_f32() / EAT_SLIDE.as_secs_f32()))
+            } else if t < EAT_LEAD + EAT_SLIDE + EAT_CHEW {
+                // chewing: the mouth opens and closes
+                if (t.as_millis() / 150) % 2 == 0 {
+                    (&FACE_GRIN, 1.0)
+                } else {
+                    (&FACE_YAWN1, 1.0)
+                }
+            } else if t < EAT_LEAD + EAT_SLIDE + EAT_CHEW + EAT_QUEASY {
+                (&FACE_DIZZY, 1.0)
+            } else if t < EAT_LEAD + EAT_SLIDE + EAT_CHEW + EAT_QUEASY + EAT_SPIT {
+                let spitting = (t - EAT_LEAD - EAT_SLIDE - EAT_CHEW - EAT_QUEASY).as_secs_f32() / EAT_SPIT.as_secs_f32();
+                (&FACE_PAUSED, 1.0 - ease(spitting))
+            } else {
+                // done: it didn't digest any of it
+                self.eating = None;
+                self.next_eat = now + Duration::from_secs(45 + u64::from((now.duration_since(self.born).as_millis() / 700 % 30) as u32));
+                (&FACE_HAPPY, 0.0)
+            };
+            return FaceFrame { mask, glasses: false, blink: false, asleep: false, eat: Some(swallow) };
+        }
+        FaceFrame { mask: &FACE_HAPPY, glasses: false, blink, asleep: false, eat: None }
     }
 }
 
@@ -1274,6 +1357,53 @@ mod tests {
         assert_eq!(f.frame(false, false, false, at(600)).mask, FACE_CUTE[0], "the reactions cycle");
         // the z drifts between two spots
         assert_ne!(z_spots(1000), z_spots(1800));
+    }
+
+    #[test]
+    fn the_face_eats_the_wordmark_and_spits_it_back_out() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut f = FaceState::new(at(0));
+        f.next_eat = at(5000);
+        // lead: mouth opens, the wordmark still sits where it belongs
+        let frame = f.frame(false, false, false, at(5100));
+        assert_eq!((frame.mask, frame.eat), (&FACE_GRIN, Some(0.0)));
+        // sliding: halfway swallowed
+        let frame = f.frame(false, false, false, at(6000));
+        let mid = frame.eat.expect("the wordmark is in motion");
+        assert!(0.2 < mid && mid < 0.8, "mid-slide at {mid}");
+        // chewing: fully swallowed and the mouth moves
+        let a = f.frame(false, false, false, at(7000));
+        let b = f.frame(false, false, false, at(7150));
+        assert_eq!(a.eat, Some(1.0));
+        assert_ne!(a.mask, b.mask, "the mouth moves while it chews");
+        // queasy: it can't digest the thing
+        assert_eq!(f.frame(false, false, false, at(7900)).mask, &FACE_DIZZY);
+        // spitting: the wordmark comes back out
+        let frame = f.frame(false, false, false, at(8700));
+        assert_eq!(frame.mask, &FACE_PAUSED);
+        let out = frame.eat.expect("mid-spit");
+        assert!(0.0 < out && out < 1.0, "mid-spit at {out}");
+        // done: whole again, and the next stunt is far away
+        let frame = f.frame(false, false, false, at(9500));
+        assert_eq!((frame.mask, frame.eat), (&FACE_HAPPY, Some(0.0)));
+        assert!(f.next_eat >= at(9500) + Duration::from_secs(40), "next_eat at {:?}", f.next_eat);
+        // a click mid-stunt cancels it outright
+        f.next_eat = at(12000);
+        f.frame(false, false, false, at(12100));
+        f.on_click(at(12200));
+        assert_eq!(f.frame(false, false, false, at(12250)).eat, None);
+        // and it never fires while the timer is busy
+        f.next_eat = at(20000);
+        let _ = f.frame(true, false, false, at(20500));
+        assert!(f.eating.is_none(), "no stunt during a focus");
+        // it even wakes the sleeper up to do it
+        let mut f = FaceState::new(at(0));
+        f.next_eat = at(3000);
+        f.asleep = true;
+        let frame = f.frame(false, false, false, at(3200));
+        assert!(!frame.asleep, "the stunt wakes it");
+        assert_eq!(frame.eat, Some(0.0));
     }
 
     #[test]
