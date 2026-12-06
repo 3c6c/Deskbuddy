@@ -548,21 +548,20 @@ impl App {
                 self.face.chat_tick(self.idle(), self.pomo.state() == State::Running, now);
             }
             let frame = self.face.frame(focus, brk, paused, now);
-            // while the stunt runs the buddy stretches right from its home spot, wide
-            // and fat over the text — it just ate it — and the face gets fat with it
-            let text_w = ui
-                .painter()
-                .layout_no_wrap("DeskBuddy".to_owned(), egui::FontId::proportional(16.0), egui::Color32::TRANSPARENT)
-                .size()
-                .x;
+            // while the stunt runs the buddy stretches right from its home spot over
+            // the text — it just ate it — and the face gets fat with it. At full
+            // stretch it covers everything to the sidebar's right edge.
             let paint_rect = match frame.stretch {
                 None => rect,
                 Some(p) => {
-                    let extra = (text_w + 22.0 - rect.width()).max(50.0);
+                    let extra = ui.available_width().max(50.0);
                     let t = p.clamp(-0.3, 1.3);
                     egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() + extra * t, rect.height()))
                 }
             };
+            // the wordmark paints BEFORE the body: as the buddy stretches over it,
+            // the text visibly disappears into its mouth, and reappears on the way back
+            ui.label(egui::RichText::new("DeskBuddy").size(16.0).strong());
             ui.painter().rect_filled(paint_rect, 8.0, accent);
             let grid = paint_rect.shrink(3.0);
             let cell_w = grid.width() / 10.0;
@@ -587,19 +586,19 @@ impl App {
             };
             if frame.stretch.map_or(false, |p| p >= 0.999) {
                 // fully stretched: the sketch face — spread rounded eyes and a
-                // two-segment mouth, drawn as clean shapes instead of stretched cells
+                // two-segment mouth, drawn as clean shapes instead of stretched cells,
+                // shivering with the rest of the body
                 let (w, h) = (paint_rect.width(), paint_rect.height());
                 let at = |fx: f32, fy: f32, fw: f32, fh: f32| {
                     egui::Rect::from_min_size(
-                        egui::pos2(paint_rect.left() + fx * w, paint_rect.top() + fy * h),
+                        egui::pos2(paint_rect.left() + fx * w + jitter, paint_rect.top() + fy * h),
                         egui::vec2(fw * w, fh * h),
                     )
                 };
                 let painter = ui.painter();
                 painter.rect_filled(at(0.14, 0.20, 0.13, 0.26), 3.0, on_accent);
                 painter.rect_filled(at(0.72, 0.20, 0.13, 0.26), 3.0, on_accent);
-                painter.rect_filled(at(0.14, 0.58, 0.38, 0.20), 4.0, on_accent);
-                painter.rect_filled(at(0.64, 0.58, 0.22, 0.20), 4.0, on_accent);
+                painter.rect_filled(at(0.10, 0.56, 0.76, 0.24), 6.0, on_accent);
             } else {
             for (y, row) in frame.mask.iter().enumerate() {
                 // a blink closes the eyes: row 2 empties, row 3 becomes the closed pair
@@ -924,9 +923,9 @@ const FACE_QUEASY: [&str; 10] = [
     "..........", "..........", ".#.#..#.#.", "..#....#..", ".#.#..#.#.", "..........", ".##.##.##.", "..........", "..........", "..........",
 ];
 /// Fully stretched over the wordmark: the features spread to the corners and the mouth
-/// pulls into two segments — the stretched face of the sketch.
+/// opens into one wide bar across the whole body.
 const FACE_STRETCHED: [&str; 10] = [
-    "..........", "..........", ".##....##.", ".##....##.", "..........", "..........", ".#####.##.", ".#####.##.", "..........", "..........",
+    "..........", "..........", ".##....##.", ".##....##.", "..........", "..........", ".########.", ".########.", "..........", "..........",
 ];
 const FACE_GRIN: [&str; 10] = [
     "..........", "..........", "..##..##..", "..##..##..", "..........", "..........", ".########.", ".########.", "..######..", "..........",
@@ -1221,7 +1220,9 @@ impl FaceState {
                 Eat::Stretch(start) => {
                     let t = now.duration_since(start);
                     if t < EAT_STRETCH {
-                        (&FACE_GRIN, Some(smooth(t.as_secs_f32() / EAT_STRETCH.as_secs_f32())), None)
+                        // chomping: the mouth opens and closes while the body stretches
+                        let mask = if (t.as_millis() / 110) % 2 == 0 { &FACE_GRIN } else { &FACE_HAPPY };
+                        (mask, Some(smooth(t.as_secs_f32() / EAT_STRETCH.as_secs_f32())), None)
                     } else {
                         // fully stretched over the text: stuck, shouting for help
                         self.eating = Some(Eat::Stuck { clicks: 0, since: now });
