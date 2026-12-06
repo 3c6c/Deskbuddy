@@ -573,16 +573,34 @@ impl App {
             } else {
                 0.0
             };
+            // half a pixel of overlap: at stretched sizes the cells are fractional and
+            // exact float boundaries leave hairline seams between them
             let pixel = |painter: &egui::Painter, x: usize, y: usize| {
                 painter.rect_filled(
                     egui::Rect::from_min_size(
                         egui::pos2(grid.left() + x as f32 * cell_w + jitter, grid.top() + y as f32 * cell_h),
-                        egui::vec2(cell_w, cell_h),
+                        egui::vec2(cell_w + 0.6, cell_h + 0.6),
                     ),
                     0.0,
                     on_accent,
                 );
             };
+            if frame.stretch.map_or(false, |p| p >= 0.999) {
+                // fully stretched: the sketch face — spread rounded eyes and a
+                // two-segment mouth, drawn as clean shapes instead of stretched cells
+                let (w, h) = (paint_rect.width(), paint_rect.height());
+                let at = |fx: f32, fy: f32, fw: f32, fh: f32| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(paint_rect.left() + fx * w, paint_rect.top() + fy * h),
+                        egui::vec2(fw * w, fh * h),
+                    )
+                };
+                let painter = ui.painter();
+                painter.rect_filled(at(0.14, 0.20, 0.13, 0.26), 3.0, on_accent);
+                painter.rect_filled(at(0.72, 0.20, 0.13, 0.26), 3.0, on_accent);
+                painter.rect_filled(at(0.14, 0.58, 0.38, 0.20), 4.0, on_accent);
+                painter.rect_filled(at(0.64, 0.58, 0.22, 0.20), 4.0, on_accent);
+            } else {
             for (y, row) in frame.mask.iter().enumerate() {
                 // a blink closes the eyes: row 2 empties, row 3 becomes the closed pair
                 let row = if frame.blink {
@@ -599,6 +617,7 @@ impl App {
                         pixel(ui.painter(), x, y);
                     }
                 }
+            }
             }
             // the eyes follow the mouse across the desk — they only move when it does;
             // the heartbeat publishes both positions from its X11 watcher
