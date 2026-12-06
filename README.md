@@ -20,7 +20,8 @@ due dates, reminders and recurring to-dos — and watch your streaks grow.
 - **Pomodoro timer** — focus / short break / long break rounds (25 / 5 / 15 min, 4
   rounds, adjustable from 10 seconds up), a colour-coded ring, a chime at phase end,
   automatic Do-Not-Disturb while you focus, and a gentle pause with time refunded if
-  you walk away.
+  you walk away — announced with a critical notification, with a welcome-back tease
+  when you return.
 - **Tasks & reminders** — add a *Timer* task to focus on, or a *Reminder* that pings you
   at a date and time with Snooze / Done buttons. Repeating tasks (daily, weekdays,
   weekly) respawn themselves when finished.
@@ -30,6 +31,11 @@ due dates, reminders and recurring to-dos — and watch your streaks grow.
   window; right-click opens a menu with the timer and quit.
 - **Care nudges** — every so often, a small reminder to drink water, blink and stretch.
   Five minutes away resets the count.
+- **DeskBuddy, the mascot** — a pixel buddy living next to its name. It greets you on
+  startup, mutters when you leave the desk and teases you when you come back, dozes off
+  with a floating *z* if ignored, and every so often it pounces on its own name and
+  refuses to let go until you click it free. During a focus it wears nerd glasses and
+  its eyes follow your mouse; on a break it reminds you to walk and drink water.
 
 ## Quick start
 
@@ -52,7 +58,7 @@ no Wayland support yet).
    install -Dm755 target/release/desk-buddy ~/.local/bin/desk-buddy
    ```
 
-   (`~/.local/bin` should be on your `PATH`; `cargo test` runs the 136-test suite.)
+   (`~/.local/bin` should be on your `PATH`; `cargo test` runs the 145-test suite.)
 
 3. **Run it:**
 
@@ -72,12 +78,13 @@ no Wayland support yet).
 ## The four tabs
 
 - **Stats** *(home)* — finished tasks and focus minutes for the week, current and longest
-  streaks, a year grid you can flip between *Tasks* and *Focus*, weekday bars, and the
-  details of any selected day. A daily recap notification (default 9 PM, adjustable) sums
-  the day up.
+  streaks, a GitHub-style year grid you can flip between *Tasks* and *Focus* (3/6/12-month
+  windows and earlier years, when there is data), weekday bars, and the details of any
+  selected day. A daily recap notification (default 9 PM, adjustable) sums the day up.
 - **Timer** — the countdown ring with rounds and dots, Start / Pause / Resume, Skip and
-  Reset, the task you're focusing on, and settings: durations, rounds, chime,
-  Do-Not-Disturb and care nudges. `Space` starts or pauses from anywhere in the app.
+  Reset, the task you're focusing on (long names elide instead of covering the stats),
+  and settings: durations, rounds, chime, Do-Not-Disturb and care nudges. `Space` starts
+  or pauses from anywhere in the app.
 - **Tasks** — a composer with kind (*Timer* or *Reminder*), date, reminder time (AM/PM),
   repeat and notes; Today / Upcoming / Done / History views with counts; an edit dialog;
   and reminder notifications with **Snooze 10 min** and **Done** buttons. Missed
