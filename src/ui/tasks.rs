@@ -260,14 +260,15 @@ impl TasksTab {
         }
     }
 
-    /// One task: a fixed-height card — check circle and title at the left, the due chip
-    /// anchored at the right with Focus and Edit revealed on hover. Done rows are
-    /// compact. Hover is pointer-in-rect, not `response.hovered()`: the appearing
-    /// buttons steal hover from the row and the row would flicker them away again.
+    /// One task, laid out like a proper task card: a small when-line, the title and
+    /// the notes stacked at the left; the focus duration, the due chip and a circular
+    /// focus button at the right (the actions reveal on hover). Done rows are compact.
+    /// Hover is pointer-in-rect, not `response.hovered()`: the appearing buttons steal
+    /// hover from the row and the row would flicker them away again.
     fn row(&mut self, ui: &mut egui::Ui, db: &Connection, t: &Task, today: NaiveDate, red: egui::Color32) {
         let v = ui.visuals().clone();
         let (done, is_active) = (t.status == "done", t.status == "active");
-        let height = if done { 38.0 } else { 48.0 };
+        let height = if done { 36.0 } else { 60.0 };
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
         let hovered = ui.input(|i| i.pointer.latest_pos()).map(|p| rect.contains(p)).unwrap_or(false);
         let (fill, edge) = surface(&v);
@@ -289,37 +290,106 @@ impl TasksTab {
                 if check.on_hover_text(if done { "Reopen" } else { "Mark done" }).clicked() {
                     let _ = tasks::set_done(db, t.id, !done);
                 }
-                ui.add_space(6.0);
-                let mut title = egui::RichText::new(&t.title).size(15.0);
-                if done {
-                    title = title.strikethrough().weak();
-                }
-                ui.add(egui::Label::new(title).truncate());
-                if t.kind == "reminder" {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                    icon(ui.painter(), rect.center(), Icon::Bell, v.weak_text_color(), 1.0);
-                }
-                // the right cluster: the chip stays anchored at the edge while the
-                // actions appear to its left
+                ui.add_space(8.0);
+                // the text stack: when-line over the title, notes under it
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .layout(egui::Layout::top_down(egui::Align::LEFT))
+                        .max_rect(egui::Rect::from_min_max(
+                            ui.cursor().left_top(),
+                            egui::pos2(ui.max_rect().right() - 150.0, ui.cursor().bottom()),
+                        )),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        if !done {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if t.kind == "reminder" {
+                                    let (b, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                                    icon(ui.painter(), b.center(), Icon::Bell, v.weak_text_color(), 1.0);
+                                }
+                                let mut when = String::new();
+                                if let Some(due) = t.due {
+                                    when.push_str(&due_text(due, today));
+                                }
+                                if let Some(time) = t.remind_time {
+                                    if !when.is_empty() {
+                                        when.push_str(" · ");
+                                    }
+                                    when.push_str(&time.format("%-I:%M %p").to_string());
+                                }
+                                if let Some(r) = t.repeat {
+                                    when.push_str(&format!(" · {}", r.as_str()));
+                                }
+                                if !when.is_empty() {
+                                    ui.label(egui::RichText::new(when.to_uppercase()).size(10.0).weak());
+                                }
+                            });
+                        }
+                        let mut title = egui::RichText::new(&t.title).size(15.0);
+                        if done {
+                            title = title.strikethrough().weak();
+                        } else {
+                            title = title.strong();
+                        }
+                        ui.add(egui::Label::new(title).truncate());
+                        if !t.notes.is_empty() && !done {
+                            ui.add(egui::Label::new(egui::RichText::new(&t.notes).size(11.0).weak()).truncate());
+                        }
+                    },
+                );
+                // the right cluster: the focus duration, the due chip, then the
+                // hover-revealed actions with the circular focus button rightmost
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(14.0);
-                    if let Some(due) = t.due {
-                        let overdue = !done && due < today;
-                        let chip = egui::RichText::new(chip_text(due, t.remind_time, t.reminded, t.repeat, today)).small().color(if overdue { red } else { v.weak_text_color() });
-                        egui::Frame::none().fill(v.extreme_bg_color).rounding(10.0).inner_margin(egui::Margin::symmetric(8.0, 2.0)).show(ui, |ui| ui.label(chip));
-                    }
+                    ui.add_space(12.0);
                     let show = (hovered && !done) || is_active;
                     if show && ui.button("Edit").clicked() {
                         self.open(t);
                     }
+                    let focus_secs = tasks::focus_total(db, t.id);
+                    if focus_secs > 0 {
+                        let chip = egui::RichText::new(spent(focus_secs)).small().weak();
+                        egui::Frame::none()
+                            .fill(v.extreme_bg_color)
+                            .rounding(10.0)
+                            .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                            .show(ui, |ui| ui.label(chip));
+                    }
                     // done rows and reminders can't be the focus target
-                    if show && !done && t.kind == "pomodoro" {
-                        let focus = ui
-                            .add(egui::Button::new(if is_active { "● Focusing" } else { "Focus" }).selected(is_active))
-                            .on_hover_text("Make this the timer's focus task");
-                        if focus.clicked() && !is_active {
+                    if !done && t.kind == "pomodoro" {
+                        let (circle, circle_resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+                        let cc = circle.center();
+                        let painter = ui.painter();
+                        if is_active {
+                            painter.circle_filled(cc, 13.0, v.selection.bg_fill);
+                            icon(painter, cc, Icon::Check, v.selection.stroke.color, 1.0);
+                        } else {
+                            painter.circle_filled(cc, 12.5, v.extreme_bg_color);
+                            painter.circle_stroke(cc, 12.5, egui::Stroke::new(1.0_f32, v.text_color().gamma_multiply(0.35)));
+                            // a small play arrow: focus on this
+                            let a = egui::pos2(cc.x - 3.0, cc.y - 5.0);
+                            let b = egui::pos2(cc.x - 3.0, cc.y + 5.0);
+                            let tip = egui::pos2(cc.x + 5.0, cc.y);
+                            painter.add(egui::Shape::convex_polygon(vec![a, tip, b], v.text_color().gamma_multiply(0.8), egui::Stroke::NONE));
+                        }
+                        if circle_resp
+                            .on_hover_text(if is_active { "Focusing" } else { "Focus on this" })
+                            .clicked()
+                            && !is_active
+                        {
                             let _ = tasks::set_active(db, Some(t.id));
                         }
+                    }
+                    if let Some(due) = t.due {
+                        let overdue = !done && due < today;
+                        let chip = egui::RichText::new(chip_text(due, t.remind_time, t.reminded, t.repeat, today))
+                            .small()
+                            .color(if overdue { red } else { v.weak_text_color() });
+                        egui::Frame::none()
+                            .fill(v.extreme_bg_color)
+                            .rounding(10.0)
+                            .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                            .show(ui, |ui| ui.label(chip));
                     }
                 });
             });

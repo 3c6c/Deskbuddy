@@ -588,6 +588,16 @@ pub fn get_int(conn: &Connection, key: &str, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
+/// Total completed focus seconds logged on a task.
+pub fn focus_total(conn: &Connection, id: i64) -> i64 {
+    conn.query_row(
+        "SELECT COALESCE(SUM(seconds), 0) FROM sessions WHERE task_id = ?1 AND completed = 1",
+        [id],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

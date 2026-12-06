@@ -92,7 +92,7 @@ pub fn apply_palette(ctx: &egui::Context, p: &Palette) {
     // text fields: a darker well, not a raised surface
     v.extreme_bg_color = if p.light { white(170) } else { egui::Color32::from_black_alpha(70) };
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-        w.rounding = egui::Rounding::same(8.0);
+        w.rounding = egui::Rounding::same(7.0);
     }
     v.window_rounding = egui::Rounding::same(14.0);
     v.menu_rounding = egui::Rounding::same(10.0);
@@ -119,15 +119,15 @@ pub fn apply_style(ctx: &egui::Context) {
         s.text_styles = [
             (TextStyle::Heading, FontId::new(20.0, Proportional)),
             (TextStyle::Body, FontId::new(14.0, Proportional)),
-            (TextStyle::Button, FontId::new(13.0, Proportional)),
-            (TextStyle::Small, FontId::new(12.0, Proportional)),
+            (TextStyle::Button, FontId::new(12.0, Proportional)),
+            (TextStyle::Small, FontId::new(11.0, Proportional)),
             (TextStyle::Monospace, FontId::new(13.0, egui::FontFamily::Monospace)),
         ]
         .into();
         s.spacing.item_spacing = egui::vec2(8.0, 8.0);
         // tight buttons: padded text, not slabs
-        s.spacing.button_padding = egui::vec2(10.0, 3.0);
-        s.spacing.interact_size.y = 24.0;
+        s.spacing.button_padding = egui::vec2(8.0, 2.0);
+        s.spacing.interact_size.y = 20.0;
     });
 }
 
@@ -181,7 +181,7 @@ pub fn right_label(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Color3
 pub fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let v = ui.visuals();
     let (fill, on) = (v.selection.bg_fill, v.selection.stroke.color);
-    ui.add(egui::Button::new(egui::RichText::new(text).size(15.0).color(on)).fill(fill).min_size(egui::vec2(96.0, 30.0)))
+    ui.add(egui::Button::new(egui::RichText::new(text).size(13.0).color(on)).fill(fill).min_size(egui::vec2(78.0, 24.0)))
 }
 
 /// An on/off switch: a pill with a sliding knob, for the settings forms.
@@ -211,7 +211,7 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], selected: usize) -> Option
         ui.spacing_mut().item_spacing.x = 2.0;
         for (i, label) in options.iter().enumerate() {
             let text = if i == selected { egui::RichText::new(*label).color(on) } else { egui::RichText::new(*label) };
-            if ui.add(egui::Button::new(text).selected(i == selected).min_size(egui::vec2(0.0, 24.0))).clicked() {
+            if ui.add(egui::Button::new(text).selected(i == selected).min_size(egui::vec2(0.0, 21.0))).clicked() {
                 clicked = Some(i);
             }
         }
