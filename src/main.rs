@@ -947,6 +947,11 @@ const FACE_DIZZY: [&str; 10] = [
 const FACE_QUEASY: [&str; 10] = [
     "..........", "..........", ".#.#..#.#.", "..#....#..", ".#.#..#.#.", "..........", ".##.##.##.", "..........", "..........", "..........",
 ];
+/// Fully stretched over the wordmark: the features spread to the corners and the mouth
+/// pulls into two segments — the stretched face of the sketch.
+const FACE_STRETCHED: [&str; 10] = [
+    "..........", "..........", ".##....##.", ".##....##.", "..........", "..........", ".#####.##.", ".#####.##.", "..........", "..........",
+];
 const FACE_GRIN: [&str; 10] = [
     "..........", "..........", "..##..##..", "..##..##..", "..........", "..........", ".########.", ".########.", "..######..", "..........",
 ];
@@ -1149,6 +1154,11 @@ impl FaceState {
     /// yawns and dozes off; rapid clicks cycle the reaction faces; and every minute or
     /// so of quiet it eats the wordmark and spits it back out.
     fn frame(&mut self, focus: bool, brk: bool, paused: bool, now: Instant) -> FaceFrame {
+        // expired speech goes away this frame, whatever else is going on — chat_tick
+        // is gated during the stunt and could never clear it there
+        if self.speech.as_ref().map_or(false, |(_, until)| now >= *until) {
+            self.speech = None;
+        }
         if let Some((i, since)) = self.playing {
             if now.duration_since(since) < FACE_REACTION {
                 // stuck over the wordmark: reactions play in place, stretched
@@ -1253,7 +1263,7 @@ impl FaceState {
                         self.say("Fine, I'll let it go.".into(), now, Duration::from_secs(5));
                         (&FACE_HAPPY, Some(1.0), None)
                     } else {
-                        (&FACE_QUEASY, Some(1.0), Some(0.5))
+                        (&FACE_STRETCHED, Some(1.0), Some(0.5))
                     }
                 }
                 Eat::Shrink(start) => {
