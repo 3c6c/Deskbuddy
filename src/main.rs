@@ -119,9 +119,15 @@ struct App {
     /// For asking X how long since the last key or mouse input; None without X.
     x: Option<(x11rb::rust_connection::RustConnection, u32)>,
     idle_check: Instant,
+    /// The main window's X id, found once by title, and when its map state was last
+    /// checked — the ground truth behind `visible`.
+    xwin: Option<x11rb::protocol::xproto::Window>,
+    xwin_checked: Instant,
     /// The running focus was auto-paused because the user was away; cleared on resume,
     /// skip, reset, or once the welcome-back notice has been shown.
     away_paused: bool,
+    /// The sidebar brand's clicks and sleep.
+    face: FaceState,
     nudger: care::Nudger,
     nudge_check: Instant,
 }
@@ -176,7 +182,10 @@ impl App {
                 (conn, root)
             }),
             idle_check: Instant::now(),
+            xwin: None,
+            xwin_checked: Instant::now() - Duration::from_secs(10),
             away_paused: false,
+            face: FaceState::new(Instant::now()),
             nudger: care::Nudger::new(care::random()),
             nudge_check: Instant::now(),
         })
@@ -459,6 +468,61 @@ impl App {
         }
     }
 
+    /// Whether the main window is actually mapped on screen, from the X server —
+    /// bookkeeping says so otherwise. `self.visible` follows this.
+    fn sync_visible(&mut self) {
+        const CHECK_EVERY: Duration = Duration::from_millis(250);
+        let (Some((conn, root)), now) = (self.x.as_ref(), Instant::now()) else { return };
+        let do_check = match self.xwin {
+            Some(_) => self.xwin_checked.elapsed() >= CHECK_EVERY,
+            None => self.xwin_checked.elapsed() >= Duration::from_secs(2),
+        };
+        if !do_check {
+            return;
+        }
+        self.xwin_checked = now;
+        use x11rb::protocol::xproto::{self, ConnectionExt};
+        let named = |w: &u32| -> bool {
+            let title = |prop: xproto::Atom, kind: xproto::Atom| -> Option<Vec<u8>> {
+                let cookie = conn.get_property(false, *w, prop, kind, 0, 64).ok()?;
+                cookie.reply().ok().map(|p| p.value)
+            };
+            let atom = |name: &[u8]| -> Option<u32> {
+                let cookie = conn.intern_atom(false, name).ok()?;
+                cookie.reply().ok().map(|a| a.atom)
+            };
+            // both title properties: modern toolkits only set _NET_WM_NAME (UTF8_STRING)
+            let (Some(utf8), Some(net_wm_name)) = (atom(b"UTF8_STRING"), atom(b"_NET_WM_NAME")) else {
+                return false;
+            };
+            title(net_wm_name, utf8)
+                .or_else(|| title(xproto::AtomEnum::WM_NAME.into(), xproto::AtomEnum::STRING.into()))
+                .as_deref()
+                == Some(b"desk-buddy".as_slice())
+        };
+        let find = |root: u32| -> Option<xproto::Window> {
+            let tree = match conn.query_tree(root).ok().and_then(|c| c.reply().ok()) {
+                Some(tree) => tree,
+                None => return None,
+            };
+            tree.children.into_iter().find(|w| named(w))
+        };
+        let visible_of = |w: u32| -> Option<bool> {
+            let attributes = conn.get_window_attributes(w).ok()?.reply().ok()?;
+            Some(attributes.map_state == xproto::MapState::VIEWABLE)
+        };
+        let w = match self.xwin {
+            Some(w) => w,
+            None => {
+                self.xwin = find(*root);
+                return;
+            }
+        };
+        if let Some(visible) = visible_of(w) {
+            self.visible = visible;
+        }
+    }
+
     fn idle(&self) -> Option<Duration> {
         use x11rb::protocol::screensaver::ConnectionExt;
         let (conn, root) = self.x.as_ref()?;
@@ -523,21 +587,64 @@ impl App {
         let (accent, on_accent) = (v.selection.bg_fill, v.selection.stroke.color);
         let width = ui.available_width();
 
-        // the brand: the timer's ring in an accent chip, and the wordmark
+        // the brand: a pixellated buddy — glasses through a focus, a yawn and a doze
+        // when left alone five seconds, cute faces when poked — plus the wordmark
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
             ui.painter().rect_filled(rect, 8.0, accent);
-            let c = rect.center();
-            let stroke = egui::Stroke::new(1.8_f32, on_accent);
-            let arc: Vec<egui::Pos2> = (0..=20)
-                .map(|i| {
-                    let a = (-45.0 + i as f32 * 270.0 / 20.0).to_radians();
-                    c + egui::vec2(a.cos(), a.sin()) * 6.0
-                })
-                .collect();
-            ui.painter().add(egui::Shape::line(arc, stroke));
-            ui.painter().line_segment([c + egui::vec2(0.0, -7.5), c + egui::vec2(0.0, -2.0)], stroke);
+            let now = Instant::now();
+            let focus = self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus;
+            let brk = self.pomo.state() == State::Running && self.pomo.phase() != Phase::Focus;
+            let paused = self.pomo.state() == State::Paused;
+            if response.clicked() {
+                self.face.on_click(now);
+            }
+            let frame = self.face.frame(focus, brk, paused, now);
+            let grid = rect.shrink(2.0);
+            let cell = grid.width() / 10.0;
+            let pixel = |painter: &egui::Painter, x: usize, y: usize| {
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(grid.left() + x as f32 * cell, grid.top() + y as f32 * cell),
+                        egui::Vec2::splat(cell),
+                    ),
+                    0.0,
+                    on_accent,
+                );
+            };
+            for (y, row) in frame.mask.iter().enumerate() {
+                // a blink closes the eyes: row 2 empties, row 3 becomes the closed pair
+                let row = if frame.blink {
+                    match y {
+                        2 => "..........",
+                        3 => ".###..###.",
+                        _ => *row,
+                    }
+                } else {
+                    *row
+                };
+                for (x, c) in row.chars().enumerate() {
+                    if c == '#' {
+                        pixel(ui.painter(), x, y);
+                    }
+                }
+            }
+            if frame.glasses {
+                for (y, row) in FACE_GLASSES.iter().enumerate() {
+                    for (x, c) in row.chars().enumerate() {
+                        if c == '#' {
+                            pixel(ui.painter(), x, y);
+                        }
+                    }
+                }
+            }
+            if frame.asleep {
+                for (x, y) in z_spots(now.duration_since(self.face.born).as_millis()) {
+                    pixel(ui.painter(), x, y);
+                }
+            }
+            let _ = response.on_hover_text("Poke it. It likes that.");
             ui.label(egui::RichText::new("DeskBuddy").size(16.0).strong());
         });
         ui.add_space(14.0);
@@ -555,14 +662,14 @@ impl App {
             } else if response.hovered() {
                 painter.rect_filled(r, 10.0, v.text_color().gamma_multiply(0.05));
             }
-            let chip = egui::Rect::from_center_size(egui::pos2(r.left() + 26.0, r.center().y), egui::vec2(26.0, 26.0));
+            let chip = egui::Rect::from_center_size(egui::pos2(r.left() + 24.0, r.center().y), egui::vec2(22.0, 22.0));
             if selected {
                 painter.rect_filled(chip, 8.0, accent);
             }
             let ink = if selected { v.text_color() } else { v.text_color().gamma_multiply(0.72) };
-            ui::icon(painter, chip.center(), tab.icon(), if selected { on_accent } else { ink });
+            ui::icon(painter, chip.center(), tab.icon(), if selected { on_accent } else { ink }, 0.72);
             painter.text(
-                egui::pos2(r.left() + 48.0, r.center().y),
+                egui::pos2(r.left() + 46.0, r.center().y),
                 egui::Align2::LEFT_CENTER,
                 tab.label(),
                 egui::FontId::proportional(15.0),
@@ -584,9 +691,9 @@ impl App {
                 ui.painter().rect_filled(rect, 10.0, v.text_color().gamma_multiply(0.05));
             }
             let ink = v.text_color().gamma_multiply(0.72);
-            ui::icon(ui.painter(), egui::pos2(rect.left() + 26.0, rect.center().y), ui::Icon::Power, ink);
+            ui::icon(ui.painter(), egui::pos2(rect.left() + 24.0, rect.center().y), ui::Icon::Power, ink, 0.72);
             ui.painter().text(
-                egui::pos2(rect.left() + 48.0, rect.center().y),
+                egui::pos2(rect.left() + 46.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 "Quit",
                 egui::FontId::proportional(15.0),
@@ -679,6 +786,157 @@ fn set_dunst_level(level: u32) {
     if !spawn_reaped("dunstctl", &["set-pause-level", &level.to_string()]) {
         eprintln!("desk-buddy: dunstctl not found, Do Not Disturb skipped");
     }
+}
+
+/// The brand face: 10×10 pixel frames, `#` lit, on the accent chip.
+const FACE_HAPPY: [&str; 10] = [
+    "..........", "..........", "..##..##..", "..##..##..", "..........", "..........", ".##....##.", "..######..", "..........", "..........",
+];
+/// The photo face: arched eyes and a smile — on a break.
+const FACE_BREAK: [&str; 10] = [
+    "..........", "..........", ".###..###.", ".#.#..#.#.", "..........", "..........", "..#....#..", "..######..", "..........", "..........",
+];
+/// Eyes for a running focus; the glasses are an overlay so they can sit on any frame.
+const FACE_FOCUS: [&str; 10] = [
+    "..........", "..........", "..........", ".##....##.", ".##....##.", "..........", "..######..", "..........", "..........", "..........",
+];
+const FACE_PAUSED: [&str; 10] = [
+    "..........", "..........", "..##..##..", "..##..##..", "..........", "...####...", "..######..", "..######..", "...####...", "..........",
+];
+const FACE_SLEEP: [&str; 10] = [
+    "..........", "..........", "..........", ".###..###.", "..........", "..........", "..........", "...####...", "..........", "..........",
+];
+const FACE_YAWN1: [&str; 10] = [
+    "..........", "..........", "..........", ".###..###.", "..........", "..........", "..######..", "..######..", "..........", "..........",
+];
+const FACE_YAWN2: [&str; 10] = [
+    "..........", "..........", "..........", ".##....##.", "..........", "..######..", ".########.", ".########.", "..######..", "..........",
+];
+/// The reactions rapid clicking cycles through.
+const FACE_TONGUE: [&str; 10] = [
+    "..........", "..........", "..##..##..", "..##..##..", "..........", "..........", "..######..", "...####...", "....##....", "..........",
+];
+const FACE_WINK: [&str; 10] = [
+    "..........", "..........", "......##..", "..##..##..", "..........", "..........", "..######..", "...####...", "..........", "..........",
+];
+const FACE_DIZZY: [&str; 10] = [
+    "..........", "..........", ".#.#..#.#.", "..#....#..", ".#.#..#.#.", "..........", "...####...", "...####...", "..........", "..........",
+];
+const FACE_GRIN: [&str; 10] = [
+    "..........", "..........", "..##..##..", "..##..##..", "..........", "..........", ".########.", ".########.", "..######..", "..........",
+];
+const FACE_CUTE: [&[&str; 10]; 4] = [&FACE_TONGUE, &FACE_WINK, &FACE_DIZZY, &FACE_GRIN];
+/// Glasses for the focus: two rims, a bridge, temple arms — an overlay on any frame.
+const FACE_GLASSES: [&str; 10] = [
+    "..........", "..........", "####..####", "#..####..#", "#..#..#..#", "####..####", "..........", "..........", "..........", "..........",
+];
+
+/// Clicks within this window of each other count as rapid.
+const FACE_STREAK: Duration = Duration::from_millis(900);
+/// How long a reaction face holds when the clicking stops.
+const FACE_REACTION: Duration = Duration::from_millis(900);
+/// Untouched for this long: yawn, then sleep.
+const FACE_SLEEP_AFTER: Duration = Duration::from_secs(5);
+/// A blink every so often, for this long.
+const FACE_BLINK_EVERY: Duration = Duration::from_secs(4);
+const FACE_BLINK_FOR: Duration = Duration::from_millis(150);
+
+/// What the frame draws: the pixel mask, whether the glasses overlay is on, whether
+/// this frame blinks, and whether it is asleep (a `z` drifts).
+#[derive(Debug, PartialEq, Eq)]
+struct FaceFrame {
+    mask: &'static [&'static str; 10],
+    glasses: bool,
+    blink: bool,
+    asleep: bool,
+}
+
+/// The brand face's memory: clicks and the sleep choreography.
+struct FaceState {
+    /// When it was constructed: blinks are phased against this.
+    born: Instant,
+    /// When it was last touched (constructed, clicked, or the timer kept it busy).
+    last_touched: Instant,
+    /// Clicks kept alive by `FACE_STREAK` between them.
+    streak: u32,
+    /// (index into FACE_CUTE, since) the reaction the clicking started.
+    playing: Option<(usize, Instant)>,
+    /// The yawn in progress.
+    yawning: Option<Instant>,
+    /// Yawned and gone to sleep.
+    asleep: bool,
+}
+
+impl FaceState {
+    fn new(now: Instant) -> Self {
+        FaceState { born: now, last_touched: now, streak: 0, playing: None, yawning: None, asleep: false }
+    }
+
+    /// A tap on the face: wake, count the streak, start the next reaction face.
+    fn on_click(&mut self, now: Instant) {
+        self.streak = match self.last_touched {
+            t if now.duration_since(t) < FACE_STREAK => self.streak + 1,
+            _ => 1,
+        };
+        self.last_touched = now;
+        self.asleep = false;
+        self.yawning = None;
+        self.playing = Some(((self.streak as usize - 1) % FACE_CUTE.len(), now));
+    }
+
+    /// The frame to draw. While a focus runs it wears glasses and stays awake; on a
+    /// break it grins with closed eyes; paused it gapes; untouched for five seconds it
+    /// yawns and dozes off; rapid clicks cycle the reaction faces.
+    fn frame(&mut self, focus: bool, brk: bool, paused: bool, now: Instant) -> FaceFrame {
+        if let Some((i, since)) = self.playing {
+            if now.duration_since(since) < FACE_REACTION {
+                return FaceFrame { mask: FACE_CUTE[i], glasses: focus, blink: false, asleep: false };
+            }
+            self.playing = None;
+        }
+        // the timer keeps it busy: no dozing off during a focus or its break
+        if focus || brk {
+            self.last_touched = now;
+            self.asleep = false;
+            self.yawning = None;
+        }
+        let since_born = now.duration_since(self.born);
+        let blink = since_born.as_millis() % (FACE_BLINK_EVERY.as_millis() + FACE_BLINK_FOR.as_millis()) < FACE_BLINK_FOR.as_millis();
+        if focus {
+            return FaceFrame { mask: &FACE_FOCUS, glasses: true, blink, asleep: false };
+        }
+        if brk {
+            return FaceFrame { mask: &FACE_BREAK, glasses: false, blink: false, asleep: false };
+        }
+        if paused {
+            return FaceFrame { mask: &FACE_PAUSED, glasses: false, blink: false, asleep: false };
+        }
+        if self.asleep {
+            return FaceFrame { mask: &FACE_SLEEP, glasses: false, blink: false, asleep: true };
+        }
+        if let Some(y) = self.yawning {
+            // two frames of yawn, then straight into the sleeping face
+            let since = now.duration_since(y);
+            if since >= Duration::from_millis(1200) {
+                self.asleep = true;
+                return FaceFrame { mask: &FACE_SLEEP, glasses: false, blink: false, asleep: true };
+            }
+            let mask = if since < Duration::from_millis(600) { &FACE_YAWN1 } else { &FACE_YAWN2 };
+            return FaceFrame { mask, glasses: false, blink: false, asleep: false };
+        }
+        if now.duration_since(self.last_touched) >= FACE_SLEEP_AFTER {
+            self.yawning = Some(now);
+            return FaceFrame { mask: &FACE_YAWN1, glasses: false, blink: false, asleep: false };
+        }
+        FaceFrame { mask: &FACE_HAPPY, glasses: false, blink, asleep: false }
+    }
+}
+
+/// The little `z` over a sleeping face: a three-row glyph at one of two spots,
+/// alternating with the milliseconds given, so it drifts.
+fn z_spots(ms: u128) -> [(usize, usize); 7] {
+    let (ox, oy) = if (ms / 700) % 2 == 0 { (6, 0) } else { (7, 0) };
+    [(ox, oy), (ox + 1, oy), (ox + 2, oy), (ox + 1, oy + 1), (ox, oy + 2), (ox + 1, oy + 2), (ox + 2, oy + 2)]
 }
 
 /// Ten minutes on, rounded up to a whole minute (reminder times are HH:MM).
@@ -791,6 +1049,10 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide(ctx);
         }
+        // trust the X server over our bookkeeping: the window can be mapped by anyone
+        // (we start hidden on autostart), and the tray menu's Show/Hide label and the
+        // face animation have to follow what is actually on screen
+        self.sync_visible();
         // Space acts like the tray's right-click, except while typing. Consumed, so a
         // focused button (Start, after a click) doesn't take it too and undo the toggle.
         let typing = ctx.wants_keyboard_input();
@@ -865,14 +1127,17 @@ impl eframe::App for App {
         self.away_check();
         self.do_not_disturb();
 
-        // keep frames coming while a phase runs, hidden or not: that is what keeps the
-        // clock going when the window is not on screen. While a focus sits paused by
-        // away-time, one frame a second keeps watch for the user's return.
+        // keep frames coming: a running phase ticks the clock (hidden or not), an
+        // away-paused one keeps watch for the user's return, and otherwise the brand
+        // face blinks and yawns on its own schedule. Frames also drive sync_visible,
+        // so they can never stop entirely.
         if self.pomo.state() == State::Running {
             let ring_on_screen = self.visible && self.tab == Tab::Pomodoro;
             ctx.request_repaint_after(frame_delay(ring_on_screen, self.pomo.remaining()));
         } else if self.away_paused {
             ctx.request_repaint_after(Duration::from_secs(1));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(600));
         }
     }
 
@@ -960,6 +1225,55 @@ mod tests {
         assert_eq!(menu_labels(true, State::Idle), ["Hide window", "Start timer", "Quit DeskBuddy"]);
         assert_eq!(menu_labels(false, State::Running), ["Show window", "Pause timer", "Quit DeskBuddy"]);
         assert_eq!(menu_labels(false, State::Paused)[1], "Resume timer");
+    }
+
+    #[test]
+    fn the_face_reacts_to_clicks_yawns_and_sleeps() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut f = FaceState::new(at(0));
+        // awake and happy by default, with the occasional blink
+        let frame = f.frame(false, false, false, at(100));
+        assert_eq!(frame.mask, &FACE_HAPPY);
+        // each rapid click starts the next reaction face
+        f.on_click(at(200));
+        assert_eq!(f.frame(false, false, false, at(300)).mask, FACE_CUTE[0]);
+        f.on_click(at(500));
+        assert_eq!(f.frame(false, false, false, at(600)).mask, FACE_CUTE[1]);
+        // clicking stops: the reaction holds, then the face is itself again
+        assert_eq!(f.frame(false, false, false, at(1200)).mask, FACE_CUTE[1]);
+        assert_eq!(f.frame(false, false, false, at(1500)).mask, &FACE_HAPPY);
+        // five untouched seconds: a yawn, then out like a light
+        let frame = f.frame(false, false, false, at(6500));
+        assert_eq!(frame.mask, &FACE_YAWN1);
+        let _ = f.frame(false, false, false, at(7200));
+        let frame = f.frame(false, false, false, at(7800));
+        assert_eq!(frame.mask, &FACE_SLEEP);
+        assert!(frame.asleep);
+        // a click wakes it, and the streak starts over
+        f.on_click(at(7900));
+        let frame = f.frame(false, false, false, at(7950));
+        assert_eq!(frame.mask, FACE_CUTE[0]);
+        // a running focus: glasses on and awake, even mid-doze; a break is the photo face
+        f.playing = None;
+        f.yawning = Some(at(8000));
+        f.asleep = true;
+        let frame = f.frame(true, false, false, at(8100));
+        assert_eq!((frame.mask, frame.glasses, frame.asleep), (&FACE_FOCUS, true, false));
+        assert_eq!(f.frame(false, true, false, at(8200)).mask, &FACE_BREAK);
+        // paused gapes; the focus glasses pair with the blink transform's closed eyes
+        assert_eq!(f.frame(false, false, true, at(8300)).mask, &FACE_PAUSED);
+        // four rapid clicks land on the last reaction; the fifth wraps around
+        let mut f = FaceState::new(at(0));
+        f.on_click(at(0));
+        f.on_click(at(100));
+        f.on_click(at(200));
+        f.on_click(at(300));
+        assert_eq!(f.frame(false, false, false, at(400)).mask, FACE_CUTE[3], "the fourth click");
+        f.on_click(at(500));
+        assert_eq!(f.frame(false, false, false, at(600)).mask, FACE_CUTE[0], "the reactions cycle");
+        // the z drifts between two spots
+        assert_ne!(z_spots(1000), z_spots(1800));
     }
 
     #[test]

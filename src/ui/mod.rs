@@ -230,16 +230,18 @@ pub enum Icon {
 }
 
 /// Small line icons, drawn instead of emoji: egui's emoji fonts lack most of them.
-pub fn icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: egui::Color32) {
-    let stroke = egui::Stroke::new(1.6_f32, color);
-    let at = |x: f32, y: f32| center + egui::vec2(x, y);
+/// `scale` shrinks the glyphs for tighter spots (1.0 is the full size).
+pub fn icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: egui::Color32, scale: f32) {
+    let stroke = egui::Stroke::new(1.6 * scale, color);
+    let at = |x: f32, y: f32| center + egui::vec2(x * scale, y * scale);
+    let r = |v: f32| v * scale;
     match icon {
         Icon::Power => {
             // an open arc, the gap at twelve o'clock, the stub crossing it
             painter.add(egui::Shape::Path(egui::epaint::PathShape::line(
                 (0..=20).map(|i| {
                     let a = (-45.0 + i as f32 * 270.0 / 20.0).to_radians();
-                    center + egui::vec2(a.cos(), a.sin()) * 7.5
+                    center + egui::vec2(a.cos(), a.sin()) * r(7.5)
                 }).collect(),
                 stroke,
             )));
@@ -247,17 +249,17 @@ pub fn icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: egui
         }
         Icon::Grid => {
             for (x, y) in [(-3.5, -3.5), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
-                painter.rect_stroke(egui::Rect::from_center_size(at(x, y), egui::vec2(5.0, 5.0)), 1.0, stroke);
+                painter.rect_stroke(egui::Rect::from_center_size(at(x, y), egui::Vec2::splat(r(5.0))), r(1.0), stroke);
             }
         }
         Icon::Palette => {
             // a framed picture: a sun over the mountains
-            painter.rect_stroke(egui::Rect::from_center_size(center, egui::vec2(14.0, 12.0)), 2.0, stroke);
-            painter.circle_filled(at(3.5, -2.5), 1.4, color);
+            painter.rect_stroke(egui::Rect::from_center_size(center, egui::vec2(r(14.0), r(12.0))), r(2.0), stroke);
+            painter.circle_filled(at(3.5, -2.5), r(1.4), color);
             painter.add(egui::Shape::line(vec![at(-5.5, 3.5), at(-2.0, -0.5), at(1.0, 2.5), at(2.5, 1.0)], stroke));
         }
         Icon::Clock => {
-            painter.circle_stroke(center, 7.0, stroke);
+            painter.circle_stroke(center, r(7.0), stroke);
             painter.line_segment([center, at(0.0, -4.5)], stroke);
             painter.line_segment([center, at(3.5, 0.0)], stroke);
         }
@@ -266,7 +268,7 @@ pub fn icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: egui
         }
         Icon::Bell => {
             painter.add(egui::Shape::line(vec![at(-5.0, 3.0), at(-4.0, -2.0), at(0.0, -5.0), at(4.0, -2.0), at(5.0, 3.0), at(-5.0, 3.0)], stroke));
-            painter.circle_filled(at(0.0, 5.0), 1.3, color);
+            painter.circle_filled(at(0.0, 5.0), r(1.3), color);
         }
     }
 }

@@ -469,7 +469,7 @@ fn details(ui: &mut egui::Ui, c: &Cache, today: NaiveDate, selected: NaiveDate) 
         for t in &c.day_tasks {
             ui.horizontal(|ui| {
                 let (spot, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                icon(ui.painter(), spot.center(), Icon::Check, check);
+                icon(ui.painter(), spot.center(), Icon::Check, check, 1.0);
                 ui.label(&t.title);
                 let at = t.completed_at.as_deref().and_then(|s| s.get(11..19)).and_then(|s| NaiveTime::parse_from_str(s, "%H:%M:%S").ok());
                 if let Some(at) = at {
@@ -480,7 +480,7 @@ fn details(ui: &mut egui::Ui, c: &Cache, today: NaiveDate, selected: NaiveDate) 
         if secs > 0 {
             ui.horizontal(|ui| {
                 let (spot, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                icon(ui.painter(), spot.center(), Icon::Clock, check);
+                icon(ui.painter(), spot.center(), Icon::Clock, check, 1.0);
                 ui.label(format!("{} · {}", plural(sessions, "focus session"), hours(secs)));
             });
         }

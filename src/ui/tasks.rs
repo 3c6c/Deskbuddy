@@ -281,7 +281,7 @@ impl TasksTab {
                 let c = spot.center();
                 if done {
                     ui.painter().circle_filled(c, 9.0, v.selection.bg_fill);
-                    icon(ui.painter(), c, Icon::Check, v.selection.stroke.color);
+                    icon(ui.painter(), c, Icon::Check, v.selection.stroke.color, 1.0);
                 } else {
                     let fill = if check.hovered() { v.selection.bg_fill.gamma_multiply(0.3) } else { egui::Color32::TRANSPARENT };
                     ui.painter().circle(c, 9.0, fill, egui::Stroke::new(1.5_f32, v.text_color().gamma_multiply(0.6)));
@@ -297,7 +297,7 @@ impl TasksTab {
                 ui.add(egui::Label::new(title).truncate());
                 if t.kind == "reminder" {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                    icon(ui.painter(), rect.center(), Icon::Bell, v.weak_text_color());
+                    icon(ui.painter(), rect.center(), Icon::Bell, v.weak_text_color(), 1.0);
                 }
                 // the right cluster: the chip stays anchored at the edge while the
                 // actions appear to its left
