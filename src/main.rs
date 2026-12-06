@@ -592,7 +592,7 @@ impl App {
         // when left alone, cute faces when poked, and every so often it eats the
         // wordmark and spits it back out
         ui.add_space(8.0);
-        let (home_poked, sit_target) = ui.horizontal(|ui| {
+        let (home_poked, stretch_target, stretched) = ui.horizontal(|ui| {
             let (rect, response) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::click());
             let focus = self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus;
             let brk = self.pomo.state() == State::Running && self.pomo.phase() != Phase::Focus;
@@ -602,35 +602,36 @@ impl App {
                 self.face.chat_tick(self.idle(), self.pomo.state() == State::Running, now);
             }
             let frame = self.face.frame(focus, brk, paused, now);
-            // while the stunt runs the buddy leaves its home and sits on the wordmark,
-            // big and bulky — the chip body and the face paint into the same rect
-            let sit_target = frame.sit.map(|_| {
-                egui::Rect::from_min_size(egui::pos2(rect.right() + 8.0, rect.center().y - 30.0), egui::vec2(66.0, 66.0))
-            });
-            let paint_rect = match sit_target {
+            // while the stunt runs the buddy stretches right from its home spot, wide
+            // and fat over the text — it just ate it — and the face gets fat with it
+            let text_w = ui
+                .painter()
+                .layout_no_wrap("DeskBuddy".to_owned(), egui::FontId::proportional(16.0), egui::Color32::TRANSPARENT)
+                .size()
+                .x;
+            let paint_rect = match frame.stretch {
                 None => rect,
-                Some(target) => {
-                    let t = frame.sit.unwrap_or(0.0).clamp(-0.3, 1.3);
-                    egui::Rect::from_min_max(
-                        egui::pos2(rect.left() + (target.left() - rect.left()) * t, rect.top() + (target.top() - rect.top()) * t),
-                        egui::pos2(rect.right() + (target.right() - rect.right()) * t, rect.bottom() + (target.bottom() - rect.bottom()) * t),
-                    )
+                Some(p) => {
+                    let extra = (text_w + 22.0 - rect.width()).max(50.0);
+                    let t = p.clamp(-0.3, 1.3);
+                    egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() + extra * t, rect.height()))
                 }
             };
             ui.painter().rect_filled(paint_rect, 8.0, accent);
             let grid = paint_rect.shrink(3.0);
-            let cell = grid.width() / 10.0;
+            let cell_w = grid.width() / 10.0;
+            let cell_h = grid.height() / 10.0;
             // queasy: the whole face shivers, half a cell side to side
             let jitter = if frame.queasy.is_some() && (now.duration_since(self.face.born).as_millis() / 90) % 2 == 0 {
-                cell / 2.0
+                cell_w / 2.0
             } else {
                 0.0
             };
             let pixel = |painter: &egui::Painter, x: usize, y: usize| {
                 painter.rect_filled(
                     egui::Rect::from_min_size(
-                        egui::pos2(grid.left() + x as f32 * cell + jitter, grid.top() + y as f32 * cell),
-                        egui::Vec2::splat(cell),
+                        egui::pos2(grid.left() + x as f32 * cell_w + jitter, grid.top() + y as f32 * cell_h),
+                        egui::vec2(cell_w, cell_h),
                     ),
                     0.0,
                     on_accent,
@@ -657,7 +658,7 @@ impl App {
                 // nerd glasses at half-cell resolution: two thick-rimmed rectangular
                 // lenses with open interiors, a shared bridge wall, small eyes behind
                 // the glass, and temple arms running to the edges
-                let u = cell / 2.0;
+                let u = cell_w / 2.0;
                 let at_units = |gx0: f32, gy0: f32, gx1: f32, gy1: f32| {
                     egui::Rect::from_min_max(
                         egui::pos2(grid.left() + gx0 * u, grid.top() + gy0 * u),
@@ -685,21 +686,23 @@ impl App {
                 painter.rect_filled(at_units(14.0 + gx, ey0, 16.0 + gx, ey1), 0.0, on_accent);
             }
             if frame.asleep {
-                paint_z(ui.painter(), grid, cell / 2.0, now.duration_since(self.face.born).as_millis(), on_accent);
+                paint_z(ui.painter(), grid, cell_w / 2.0, now.duration_since(self.face.born).as_millis(), on_accent);
             }
             // queasy: a sweat drop slides down the temple as the face shivers
             if let Some(progress) = frame.queasy {
                 let step = 1 + (progress * 4.0) as usize;
                 pixel(ui.painter(), 9, step.min(6));
             }
-            let poked = response.clicked() && frame.sit.is_none();
+            let poked = response.clicked() && frame.stretch.is_none();
             let _ = response.on_hover_text("Poke it. It likes that.");
-            // the wordmark: hidden while the buddy sits on it, back once it hops off
-            if frame.sit.is_none() {
+            // the wordmark: hidden while the buddy is stretched over it, back once it
+            // snaps back
+            if frame.stretch.is_none() {
                 ui.label(egui::RichText::new("DeskBuddy").size(16.0).strong());
             }
-            (poked, sit_target)
-        }).inner;
+            (poked, paint_rect, frame.stretch.is_some())
+        })
+        .inner;
         // the speech slot: always reserved between the brand and the tabs, so nothing
         // jumps when it talks. One line, shrinking to fit the sidebar's width — never
         // wraps into the rows below.
@@ -788,11 +791,11 @@ impl App {
                 let _ = tasks::set_setting(&self.db, "ui_tab", tab.name());
             }
         }
-        // the stuck buddy is clickable where it sits — over the tabs — not where it
-        // lives; allocating late wins it the overlap
+        // the stretched buddy is clickable across its whole stretched body; allocating
+        // late wins it the overlap over the tabs it now covers
         let mut poked = home_poked;
-        if let Some(target) = sit_target {
-            let sit_click = ui.allocate_rect(target, egui::Sense::click());
+        if stretched {
+            let sit_click = ui.allocate_rect(stretch_target, egui::Sense::click());
             poked |= sit_click.clicked();
             let _ = sit_click.on_hover_text("Click to help!");
         }
@@ -973,10 +976,11 @@ const RESCUED_LINES: [&str; 3] = ["Phew!", "It's out!", "Free at last!"];
 /// A blink every so often, for this long.
 const FACE_BLINK_EVERY: Duration = Duration::from_secs(4);
 const FACE_BLINK_FOR: Duration = Duration::from_millis(150);
-/// The eat-the-wordmark stunt: the buddy lunges over the wordmark and sits on it, big
-/// and bulky, shouting for help — and only lets it go once it has been clicked free.
-const EAT_LUNGE: Duration = Duration::from_millis(700);
-const EAT_RETURN: Duration = Duration::from_millis(800);
+/// The eat-the-wordmark stunt: the buddy stretches right from its home spot, wide and
+/// fat over the text — it just ate it — shouting for help, and only snaps back once it
+/// has been clicked free.
+const EAT_STRETCH: Duration = Duration::from_millis(900);
+const EAT_SHRINK: Duration = Duration::from_millis(900);
 /// Sat ignored for this long, it gives up and hops home by itself.
 const EAT_STUCK_LIMIT: Duration = Duration::from_secs(45);
 /// How many clicks free the wordmark.
@@ -984,15 +988,15 @@ const EAT_RESCUE_CLICKS: u32 = 3;
 
 /// What the frame draws: the pixel mask, whether the glasses overlay is on, whether
 /// this frame blinks, whether it is asleep (a `z` drifts), how far the buddy has
-/// lunged onto the wordmark's spot (None = it sits at home), and — while queasy — the
-/// sweat drop's progress down the temple.
+/// stretched over the text (None = normal size), and — while queasy — the sweat
+/// drop's progress down the temple.
 #[derive(Debug, PartialEq)]
 struct FaceFrame {
     mask: &'static [&'static str; 10],
     glasses: bool,
     blink: bool,
     asleep: bool,
-    sit: Option<f32>,
+    stretch: Option<f32>,
     queasy: Option<f32>,
 }
 
@@ -1030,12 +1034,12 @@ struct FaceState {
 /// The stages of the wordmark stunt.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Eat {
-    /// Sliding over the wordmark, mouth open.
-    Lunge(Instant),
-    /// Sat on it, stuck, shouting for help. `clicks` counts the rescue attempts.
-    Sitting { clicks: u32, since: Instant },
-    /// Hopping home with the wordmark free.
-    Return(Instant),
+    /// Stretching right over the text, mouth open.
+    Stretch(Instant),
+    /// Fully stretched, stuck, shouting for help. `clicks` counts the rescue attempts.
+    Stuck { clicks: u32, since: Instant },
+    /// Snapping back to normal with the wordmark free.
+    Shrink(Instant),
 }
 
 impl FaceState {
@@ -1104,9 +1108,9 @@ impl FaceState {
     /// face is stuck on the wordmark, clicks are rescue attempts instead —
     /// `EAT_RESCUE_CLICKS` of them pop the wordmark free.
     fn on_click(&mut self, now: Instant) {
-        if matches!(self.eating, Some(Eat::Sitting { .. })) {
+        if matches!(self.eating, Some(Eat::Stuck { .. })) {
             let rescued = match self.eating {
-                Some(Eat::Sitting { clicks, .. }) => clicks + 1 >= EAT_RESCUE_CLICKS,
+                Some(Eat::Stuck { clicks, .. }) => clicks + 1 >= EAT_RESCUE_CLICKS,
                 _ => false,
             };
             self.streak = self.streak.wrapping_add(1);
@@ -1115,12 +1119,12 @@ impl FaceState {
             self.yawning = None;
             self.playing = Some(((self.streak as usize - 1) % FACE_CUTE.len(), now));
             if rescued {
-                // clear the reaction so the hop home plays cleanly
+                // clear the reaction so the snap-back plays cleanly
                 self.playing = None;
-                self.eating = Some(Eat::Return(now));
+                self.eating = Some(Eat::Shrink(now));
                 self.say(pick(&RESCUED_LINES), now, Duration::from_secs(5));
             } else {
-                if let Some(Eat::Sitting { clicks, .. }) = self.eating.as_mut() {
+                if let Some(Eat::Stuck { clicks, .. }) = self.eating.as_mut() {
                     *clicks += 1;
                 }
                 // the next reaction face plays in place, as the rescue attempt
@@ -1147,9 +1151,9 @@ impl FaceState {
     fn frame(&mut self, focus: bool, brk: bool, paused: bool, now: Instant) -> FaceFrame {
         if let Some((i, since)) = self.playing {
             if now.duration_since(since) < FACE_REACTION {
-                // stuck on the wordmark: reactions play in place, not from home
-                let sit = if matches!(self.eating, Some(Eat::Sitting { .. })) { Some(1.0) } else { None };
-                return FaceFrame { mask: FACE_CUTE[i], glasses: focus, blink: false, asleep: false, sit, queasy: None };
+                // stuck over the wordmark: reactions play in place, stretched
+                let stretch = if matches!(self.eating, Some(Eat::Stuck { .. })) { Some(1.0) } else { None };
+                return FaceFrame { mask: FACE_CUTE[i], glasses: focus, blink: false, asleep: false, stretch, queasy: None };
             }
             self.playing = None;
         }
@@ -1180,44 +1184,44 @@ impl FaceState {
         }
         self.was_brk = brk;
         if focus {
-            return FaceFrame { mask: &FACE_FOCUS, glasses: true, blink, asleep: false, sit: None, queasy: None };
+            return FaceFrame { mask: &FACE_FOCUS, glasses: true, blink, asleep: false, stretch: None, queasy: None };
         }
         if brk {
-            return FaceFrame { mask: &FACE_BREAK, glasses: false, blink: false, asleep: false, sit: None, queasy: None };
+            return FaceFrame { mask: &FACE_BREAK, glasses: false, blink: false, asleep: false, stretch: None, queasy: None };
         }
         if paused {
-            return FaceFrame { mask: &FACE_PAUSED, glasses: false, blink: false, asleep: false, sit: None, queasy: None };
+            return FaceFrame { mask: &FACE_PAUSED, glasses: false, blink: false, asleep: false, stretch: None, queasy: None };
         }
         // the stunt fires on schedule even out of a nap — it wakes the face up — and
         // counts as activity, so the sleep countdown restarts after it
         if self.eating.is_none() && now >= self.next_eat {
-            self.eating = Some(Eat::Lunge(now));
+            self.eating = Some(Eat::Stretch(now));
             self.asleep = false;
             self.yawning = None;
             self.last_touched = now;
         }
         if self.asleep {
             // no pushing the schedule here: when the stunt comes due it wakes the face
-            return FaceFrame { mask: &FACE_SLEEP, glasses: false, blink: false, asleep: true, sit: None, queasy: None };
+            return FaceFrame { mask: &FACE_SLEEP, glasses: false, blink: false, asleep: true, stretch: None, queasy: None };
         }
         if let Some(y) = self.yawning {
             // two frames of yawn, then straight into the sleeping face
             let since = now.duration_since(y);
             if since >= Duration::from_millis(1200) {
                 self.asleep = true;
-                return FaceFrame { mask: &FACE_SLEEP, glasses: false, blink: false, asleep: true, sit: None, queasy: None };
+                return FaceFrame { mask: &FACE_SLEEP, glasses: false, blink: false, asleep: true, stretch: None, queasy: None };
             }
             let mask = if since < Duration::from_millis(600) { &FACE_YAWN1 } else { &FACE_YAWN2 };
-            return FaceFrame { mask, glasses: false, blink: false, asleep: false, sit: None, queasy: None };
+            return FaceFrame { mask, glasses: false, blink: false, asleep: false, stretch: None, queasy: None };
         }
         // the doze countdown restarted at the last touch (a click, the timer, the stunt)
         // — and it holds off while the stunt is in flight, so its final frame can land
         if self.eating.is_none() && now.duration_since(self.last_touched) >= FACE_SLEEP_AFTER {
             self.yawning = Some(now);
-            return FaceFrame { mask: &FACE_YAWN1, glasses: false, blink: false, asleep: false, sit: None, queasy: None };
+            return FaceFrame { mask: &FACE_YAWN1, glasses: false, blink: false, asleep: false, stretch: None, queasy: None };
         }
         if let Some(e) = self.eating {
-            // smoothstep for the moves; the return overshoots and springs back
+            // smoothstep for the stretch; the snap-back overshoots and springs
             let smooth = |part: f32| {
                 let c = part.clamp(0.0, 1.0);
                 c * c * (3.0 - 2.0 * c)
@@ -1227,49 +1231,49 @@ impl FaceState {
                 let (c1, c3) = (1.70158_f32, 2.70158_f32);
                 1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
             };
-            let (mask, sit, queasy) = match e {
-                Eat::Lunge(start) => {
+            let (mask, stretch, queasy) = match e {
+                Eat::Stretch(start) => {
                     let t = now.duration_since(start);
-                    if t < EAT_LUNGE {
-                        (&FACE_GRIN, Some(smooth(t.as_secs_f32() / EAT_LUNGE.as_secs_f32())), None)
+                    if t < EAT_STRETCH {
+                        (&FACE_GRIN, Some(smooth(t.as_secs_f32() / EAT_STRETCH.as_secs_f32())), None)
                     } else {
-                        // landed on the wordmark: stuck, shouting for help
-                        self.eating = Some(Eat::Sitting { clicks: 0, since: now });
+                        // fully stretched over the text: stuck, shouting for help
+                        self.eating = Some(Eat::Stuck { clicks: 0, since: now });
                         self.say("HELP ME!".into(), now, Duration::from_secs(4));
                         (&FACE_QUEASY, Some(1.0), Some(0.4))
                     }
                 }
-                Eat::Sitting { clicks: _, since } => {
+                Eat::Stuck { clicks: _, since } => {
                     // stuck: keep shouting, and give up eventually if nobody comes
                     if self.speech.is_none() {
                         self.say("HELP ME!".into(), now, Duration::from_secs(4));
                     }
                     if now.duration_since(since) >= EAT_STUCK_LIMIT {
-                        self.eating = Some(Eat::Return(now));
+                        self.eating = Some(Eat::Shrink(now));
                         self.say("Fine, I'll let it go.".into(), now, Duration::from_secs(5));
                         (&FACE_HAPPY, Some(1.0), None)
                     } else {
                         (&FACE_QUEASY, Some(1.0), Some(0.5))
                     }
                 }
-                Eat::Return(start) => {
+                Eat::Shrink(start) => {
                     let t = now.duration_since(start);
-                    if t >= EAT_RETURN {
-                        // home again, the wordmark back where it belongs
+                    if t >= EAT_SHRINK {
+                        // normal again, the wordmark back where it belongs
                         self.eating = None;
                         self.last_touched = now;
                         self.next_eat = now
                             + Duration::from_secs(45 + u64::from((now.duration_since(self.born).as_millis() / 700 % 30) as u32));
                         (&FACE_HAPPY, None, None)
                     } else {
-                        // hopping home, overshooting past the home spot and springing back
-                        (&FACE_HAPPY, Some(1.0 - bounce(t.as_secs_f32() / EAT_RETURN.as_secs_f32())), None)
+                        // snapping back, squashing a little past normal and springing up
+                        (&FACE_HAPPY, Some(1.0 - bounce(t.as_secs_f32() / EAT_SHRINK.as_secs_f32())), None)
                     }
                 }
             };
-            return FaceFrame { mask, glasses: false, blink: false, asleep: false, sit, queasy };
+            return FaceFrame { mask, glasses: false, blink: false, asleep: false, stretch, queasy };
         }
-        FaceFrame { mask: &FACE_HAPPY, glasses: false, blink, asleep: false, sit: None, queasy: None }
+        FaceFrame { mask: &FACE_HAPPY, glasses: false, blink, asleep: false, stretch: None, queasy: None }
     }
 }
 
@@ -1510,8 +1514,9 @@ impl eframe::App for App {
             ctx.request_repaint_after(frame_delay(ring_on_screen, self.pomo.remaining()));
         } else if self.away_paused {
             ctx.request_repaint_after(Duration::from_secs(1));
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(600));
+        } else if self.face.eating.is_some() || self.visible {
+            // the stunt and the face animations need ~30 fps to read as smooth
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
 
@@ -1651,7 +1656,7 @@ mod tests {
     }
 
     #[test]
-    fn the_buddy_lunges_on_the_wordmark_and_needs_rescuing() {
+    fn the_buddy_stretches_over_the_wordmark_and_needs_rescuing() {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut f = FaceState::new(at(0));
@@ -1659,13 +1664,13 @@ mod tests {
         // the schedule hits while it is dozing: the yawn yields to the lunge
         let frame = f.frame(false, false, false, at(5100));
         assert_eq!(frame.mask, &FACE_GRIN);
-        assert_eq!(frame.sit, Some(0.0), "the lunge starts");
+        assert_eq!(frame.stretch, Some(0.0), "the stretch starts");
         let frame = f.frame(false, false, false, at(5400));
-        let early = frame.sit.expect("lunging");
-        assert!(0.0 < early && early < 0.5, "mid-lunge at {early}");
-        // landed: sat on the wordmark, shouting for help
+        let early = frame.stretch.expect("stretching");
+        assert!(0.0 < early && early < 0.5, "mid-stretch at {early}");
+        // landed: fully stretched over the wordmark, shouting for help
         let frame = f.frame(false, false, false, at(6100));
-        assert_eq!(frame.sit, Some(1.0));
+        assert_eq!(frame.stretch, Some(1.0));
         assert_eq!(frame.mask, &FACE_QUEASY);
         assert!(f.speech.as_ref().is_some_and(|(s, _)| s == "HELP ME!"), "shouting");
         // left alone it keeps shouting
@@ -1676,21 +1681,21 @@ mod tests {
         assert!(f.speech.as_ref().is_some_and(|(s, _)| s != "HELP ME!"), "a stuck line");
         f.on_click(at(10200));
         let frame = f.frame(false, false, false, at(10250));
-        assert_eq!(frame.sit, Some(1.0), "still stuck after two clicks");
+        assert_eq!(frame.stretch, Some(1.0), "still stuck after two clicks");
         f.on_click(at(10300));
         let frame = f.frame(false, false, false, at(10400));
-        let hop = frame.sit.expect("hopping home");
-        assert!(hop < 1.0, "on its way home at {hop}");
+        let shrink = frame.stretch.expect("snapping back");
+        assert!(shrink < 1.0, "snapping back at {shrink}");
         // landed back: wordmark restored, home spot, relieved
         let frame = f.frame(false, false, false, at(11200));
-        assert_eq!(frame.sit, None);
+        assert_eq!(frame.stretch, None);
         assert_eq!(frame.mask, &FACE_HAPPY);
         assert!(f.speech.as_ref().is_some_and(|(s, _)| s != "HELP ME!"), "relieved");
         // a click mid-lunge cancels the whole stunt outright
         f.next_eat = at(20000);
         let _ = f.frame(false, false, false, at(20100));
         f.on_click(at(20200));
-        assert_eq!(f.frame(false, false, false, at(20250)).sit, None);
+        assert_eq!(f.frame(false, false, false, at(20250)).stretch, None);
         // and it never fires while the timer is busy
         f.next_eat = at(30000);
         let _ = f.frame(true, false, false, at(30500));
@@ -1701,7 +1706,7 @@ mod tests {
         f.asleep = true;
         let frame = f.frame(false, false, false, at(3200));
         assert!(!frame.asleep, "the stunt wakes it");
-        assert_eq!(frame.sit, Some(0.0));
+        assert_eq!(frame.stretch, Some(0.0));
         // a focus starting gets a word of encouragement — said once, not on every frame
         let mut f = FaceState::new(at(0));
         f.speech = None;
@@ -1724,10 +1729,10 @@ mod tests {
         f.frame(false, false, false, at(5100));
         f.frame(false, false, false, at(6100));
         let frame = f.frame(false, false, false, at(6100 + 46_500));
-        assert_eq!(frame.sit, Some(1.0), "the hop starts");
+        assert_eq!(frame.stretch, Some(1.0), "the snap-back starts");
         let frame = f.frame(false, false, false, at(6100 + 46_900));
-        let given_up = frame.sit.expect("moving");
-        assert!(given_up < 1.0, "gave up and is on its way home at {given_up}");
+        let given_up = frame.stretch.expect("snapping back");
+        assert!(given_up < 1.0, "gave up and is snapping back at {given_up}");
     }
 
     #[test]
