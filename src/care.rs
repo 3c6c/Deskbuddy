@@ -28,6 +28,9 @@ pub struct Nudger {
     gap: Duration,
     /// The last message shown, so the next one differs.
     last: usize,
+    /// While a focus runs, nudges come every five minutes of work instead of the
+    /// sparse everyday cadence.
+    focus: bool,
 }
 
 /// A gap of 30–60 minutes from a random number.
@@ -35,9 +38,23 @@ fn gap(random: u64) -> Duration {
     Duration::from_secs(30 * 60 + random % (30 * 60 + 1))
 }
 
+/// While focusing: a nudge every five minutes of work.
+const FOCUS_GAP: Duration = Duration::from_secs(5 * 60);
+
 impl Nudger {
     pub fn new(random: u64) -> Self {
-        Nudger { active: Duration::ZERO, gap: gap(random), last: MESSAGES.len() }
+        Nudger { active: Duration::ZERO, gap: gap(random), last: MESSAGES.len(), focus: false }
+    }
+
+    /// Entering or leaving a focus: the cadence switches to a five-minute work
+    /// rhythm — restarting the count, so the first nudge comes five minutes into
+    /// the focus — and back to the sparse everyday gap.
+    pub fn set_focus(&mut self, focus: bool, random: u64) {
+        if self.focus != focus {
+            self.focus = focus;
+            self.active = Duration::ZERO;
+            self.gap = if focus { FOCUS_GAP } else { gap(random) };
+        }
     }
 
     /// `elapsed` since the last call, `idle` since the last input (None: unknown, counted
@@ -53,7 +70,7 @@ impl Nudger {
             return None;
         }
         self.active = Duration::ZERO;
-        self.gap = gap(random);
+        self.gap = if self.focus { FOCUS_GAP } else { gap(random) };
         // never the same message twice in a row
         let mut pick = (random % MESSAGES.len() as u64) as usize;
         if pick == self.last {
@@ -104,6 +121,35 @@ mod tests {
             assert_eq!(n.tick(MIN, Some(Duration::ZERO), 0), None, "25 minutes before the break don't count");
         }
         assert!(n.tick(MIN, None, 0).is_some(), "unknown idle counts as active");
+    }
+
+    #[test]
+    fn a_focus_tightens_the_cadence_to_five_minutes_of_work() {
+        let mut n = Nudger::new(30 * 60); // 60 min gap
+        n.set_focus(true, 30 * 60);
+        for _ in 0..4 {
+            assert_eq!(n.tick(MIN, Some(Duration::ZERO), 0), None);
+        }
+        assert!(n.tick(MIN, Some(Duration::ZERO), 0).is_some(), "five minutes of focus nudges");
+        // leaving the focus: the next gap is the everyday 30–60 min again
+        n.set_focus(false, 0);
+        for _ in 0..29 {
+            assert_eq!(n.tick(MIN, Some(Duration::ZERO), 0), None);
+        }
+        assert!(n.tick(MIN, Some(Duration::ZERO), 0).is_some());
+    }
+
+    #[test]
+    fn entering_focus_restarts_the_count_from_five_minutes() {
+        let mut n = Nudger::new(0); // 30 min gap, 25 min already worked
+        for _ in 0..25 {
+            n.tick(MIN, Some(Duration::ZERO), 0);
+        }
+        // entering the focus restarts the count: the first nudge comes five
+        // minutes into the focus, not instantly
+        n.set_focus(true, 0);
+        assert_eq!(n.tick(MIN, Some(Duration::ZERO), 0), None);
+        assert!(n.tick(4 * MIN, Some(Duration::ZERO), 0).is_some(), "five minutes into the focus");
     }
 
     #[test]

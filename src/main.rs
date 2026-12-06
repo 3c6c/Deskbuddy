@@ -377,6 +377,9 @@ impl App {
         if tasks::get_setting(&self.db, "care").as_deref() == Some("off") {
             return;
         }
+                // the nudger tightens its cadence while a focus runs
+        self.nudger
+            .set_focus(self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus, care::random());
         if let Some(message) = self.nudger.tick(elapsed, self.idle(), care::random()) {
             if !spawn_reaped("notify-send", &["-a", "DeskBuddy", "-u", "critical", "-t", "8000", "-i", "face-smile", "Take care", message]) {
                 eprintln!("desk-buddy: notify-send not found, skipped");

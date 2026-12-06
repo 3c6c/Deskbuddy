@@ -29,8 +29,9 @@ due dates, reminders and recurring to-dos — and watch your streaks grow.
   weekday bars, per-day details and an end-of-day recap notification.
 - **Tray icon** — green / red / blue with the timer phase. Left-click shows or hides the
   window; right-click opens a menu with the timer and quit.
-- **Care nudges** — every so often, a small reminder to drink water, blink and stretch.
-  Five minutes away resets the count.
+- **Care nudges** — while a focus runs, a reminder every five minutes (drink water,
+  blink, stretch); outside focus they come every 30–60 minutes. Five minutes away
+  resets the count.
 - **DeskBuddy, the mascot** — a pixel buddy living next to its name. It greets you on
   startup, mutters when you leave the desk and teases you when you come back, dozes off
   with a floating *z* if ignored, and every so often it pounces on its own name and
