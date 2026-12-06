@@ -119,6 +119,9 @@ struct App {
     /// For asking X how long since the last key or mouse input; None without X.
     x: Option<(x11rb::rust_connection::RustConnection, u32)>,
     idle_check: Instant,
+    /// The running focus was auto-paused because the user was away; cleared on resume,
+    /// skip, reset, or once the welcome-back notice has been shown.
+    away_paused: bool,
     nudger: care::Nudger,
     nudge_check: Instant,
 }
@@ -173,6 +176,7 @@ impl App {
                 (conn, root)
             }),
             idle_check: Instant::now(),
+            away_paused: false,
             nudger: care::Nudger::new(care::random()),
             nudge_check: Instant::now(),
         })
@@ -406,19 +410,52 @@ impl App {
         }
     }
 
-    /// Once a second during a running focus: away (no input) for 5 minutes pauses it,
-    /// and those minutes don't count as focus.
+    /// Once a second during a focus: away (no input) for 5 minutes pauses it, and those
+    /// minutes don't count; back at a focus paused this way, one notice offers to
+    /// continue. `away_paused` keeps the return notice to once per episode.
     fn away_check(&mut self) {
-        let focusing = self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus;
-        if !focusing || self.idle_check.elapsed() < Duration::from_secs(1) {
+        let state = self.pomo.state();
+        let running_focus = state == State::Running && self.pomo.phase() == Phase::Focus;
+        // resumed, skipped or reset on their own: the away episode is over
+        if self.away_paused && state != State::Paused {
+            self.away_paused = false;
+        }
+        if !running_focus && !self.away_paused {
+            return;
+        }
+        if self.idle_check.elapsed() < Duration::from_secs(1) {
             return;
         }
         self.idle_check = Instant::now();
-        let Some(idle) = self.idle() else { return };
-        if idle >= AWAY && self.pomo.away(idle) {
-            let body = format!("You were away {} min, so it doesn't count. Press Space to resume.", idle.as_secs() / 60);
-            Self::notify("Focus paused", &body);
-            self.tray_phase();
+        let idle = self.idle();
+        let (paused_by_away, action) = away_action(self.away_paused, running_focus, idle);
+        self.away_paused = paused_by_away;
+        match action {
+            Some(Away::Pause) => {
+                let idle = idle.unwrap_or(AWAY);
+                self.pomo.away(idle);
+                self.tray_phase();
+                // critical, so dunst can't hold it while the user is out: the record of
+                // the automatic pause is still on screen when they come back
+                Self::notify_urgent(
+                    "Focus paused",
+                    &format!(
+                        "You were away {} min, so it doesn't count. The timer was set back to {}.",
+                        idle.as_secs() / 60,
+                        ui::pomodoro::clock(self.pomo.remaining())
+                    ),
+                );
+            }
+            Some(Away::Greet) => {
+                Self::notify(
+                    "Welcome back",
+                    &format!(
+                        "Your focus was paused while you were away, at {}. Press Space to continue.",
+                        ui::pomodoro::clock(self.pomo.remaining())
+                    ),
+                );
+            }
+            None => {}
         }
     }
 
@@ -442,6 +479,14 @@ impl App {
 
     fn notify(head: &str, body: &str) {
         if !spawn_reaped("notify-send", &["-a", "DeskBuddy", head, body]) {
+            eprintln!("desk-buddy: notify-send not found, skipped");
+        }
+    }
+
+    /// A critical notification: dunst shows it over Do Not Disturb and keeps it until
+    /// dismissed — the record of an automatic action waits for the user to come back.
+    fn notify_urgent(head: &str, body: &str) {
+        if !spawn_reaped("notify-send", &["-a", "DeskBuddy", "-u", "critical", head, body]) {
             eprintln!("desk-buddy: notify-send not found, skipped");
         }
     }
@@ -562,6 +607,39 @@ const CHIME: &str = "/usr/share/sounds/freedesktop/stereo/complete.oga";
 /// could not start.
 /// No input for this long pauses a running focus.
 const AWAY: Duration = Duration::from_secs(300);
+
+/// Input within the last minute means the user is back at a focus we paused for them.
+const BACK: Duration = Duration::from_secs(60);
+
+/// The automatic action idleness calls for.
+#[derive(Debug, PartialEq, Eq)]
+enum Away {
+    /// Pause the focus and give the away minutes back.
+    Pause,
+    /// The user is back at a focus paused this way: greet them once.
+    Greet,
+}
+
+/// What idleness means for a focus, as (next `away_paused` flag, action). Away for
+/// `AWAY` during a running focus: pause it. Back (input within `BACK`) at a focus
+/// paused this way: greet once. Still away, or no idle reading (no X): keep waiting
+/// quietly. The caller clears the flag itself when the focus resumed, was skipped or
+/// was reset.
+fn away_action(paused_by_away: bool, running_focus: bool, idle: Option<Duration>) -> (bool, Option<Away>) {
+    if running_focus {
+        return match idle {
+            Some(idle) if idle >= AWAY => (true, Some(Away::Pause)),
+            _ => (false, None),
+        };
+    }
+    if paused_by_away {
+        return match idle {
+            Some(idle) if idle < BACK => (false, Some(Away::Greet)),
+            _ => (true, None),
+        };
+    }
+    (false, None)
+}
 
 /// Do Not Disturb, as far as DeskBuddy is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -788,10 +866,13 @@ impl eframe::App for App {
         self.do_not_disturb();
 
         // keep frames coming while a phase runs, hidden or not: that is what keeps the
-        // clock going when the window is not on screen
+        // clock going when the window is not on screen. While a focus sits paused by
+        // away-time, one frame a second keeps watch for the user's return.
         if self.pomo.state() == State::Running {
             let ring_on_screen = self.visible && self.tab == Tab::Pomodoro;
             ctx.request_repaint_after(frame_delay(ring_on_screen, self.pomo.remaining()));
+        } else if self.away_paused {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 
@@ -879,6 +960,22 @@ mod tests {
         assert_eq!(menu_labels(true, State::Idle), ["Hide window", "Start timer", "Quit DeskBuddy"]);
         assert_eq!(menu_labels(false, State::Running), ["Show window", "Pause timer", "Quit DeskBuddy"]);
         assert_eq!(menu_labels(false, State::Paused)[1], "Resume timer");
+    }
+
+    #[test]
+    fn away_pauses_a_focus_and_greets_the_return() {
+        let away = Duration::from_secs(400);
+        // idle past AWAY during a focus: pause
+        assert_eq!(away_action(false, true, Some(away)), (true, Some(Away::Pause)));
+        // still away at the paused focus: keep waiting quietly
+        assert_eq!(away_action(true, false, Some(away)), (true, None));
+        // back — input within a minute: one welcome, and the episode ends
+        assert_eq!(away_action(true, false, Some(Duration::from_secs(2))), (false, Some(Away::Greet)));
+        assert_eq!(away_action(false, false, Some(Duration::from_secs(2))), (false, None));
+        // present at a running focus, or no idle reading at all: nothing
+        assert_eq!(away_action(false, true, Some(Duration::from_secs(2))), (false, None));
+        assert_eq!(away_action(false, true, None), (false, None));
+        assert_eq!(away_action(true, false, None), (true, None));
     }
 
     #[test]
