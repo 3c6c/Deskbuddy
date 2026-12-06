@@ -649,16 +649,17 @@ impl App {
                     let ox1 = ox0 + 10.0;
                     let ix0 = ox0 + 2.0;
                     let ix1 = ox1 - 2.0;
-                    let (oy0, oy1) = (6.0, 16.0);
-                    let (iy0, iy1) = (8.0, 14.0);
+                    // the frames ride a little high: the mouth keeps a clear row below
+                    let (oy0, oy1) = (4.0, 14.0);
+                    let (iy0, iy1) = (6.0, 12.0);
                     painter.rect_filled(at_units(ox0, oy0, ox1, iy0), 0.0, on_accent);
                     painter.rect_filled(at_units(ox0, iy1, ox1, oy1), 0.0, on_accent);
                     painter.rect_filled(at_units(ox0, oy0, ix0, oy1), 0.0, on_accent);
                     painter.rect_filled(at_units(ix1, oy0, ox1, oy1), 0.0, on_accent);
                 }
                 // the eyes, behind the glass
-                painter.rect_filled(at_units(4.0, 9.0, 6.0, 12.0), 0.0, on_accent);
-                painter.rect_filled(at_units(14.0, 9.0, 16.0, 12.0), 0.0, on_accent);
+                painter.rect_filled(at_units(4.0, 7.0, 6.0, 10.0), 0.0, on_accent);
+                painter.rect_filled(at_units(14.0, 7.0, 16.0, 10.0), 0.0, on_accent);
             }
             if frame.asleep {
                 for (x, y) in z_spots(now.duration_since(self.face.born).as_millis()) {
@@ -892,9 +893,9 @@ const FACE_BREAK: [&str; 10] = [
     "..........", "..........", ".###..###.", ".#.#..#.#.", "..........", "..........", "..#....#..", "..######..", "..........", "..........",
 ];
 /// The focus face: no eyes (they are drawn behind the half-cell glasses) and a flat,
-/// working mouth just under the frames.
+/// working mouth a row below the frames, so the two never touch.
 const FACE_FOCUS: [&str; 10] = [
-    "..........", "..........", "..........", "..........", "..........", "..........", "..........", "..######..", "..........", "..........",
+    "..........", "..........", "..........", "..........", "..........", "..........", "..........", "..........", "..######..", "..........",
 ];
 const FACE_PAUSED: [&str; 10] = [
     "..........", "..........", "..##..##..", "..##..##..", "..........", "...####...", "..######..", "..######..", "...####...", "..........",
