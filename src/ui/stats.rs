@@ -203,8 +203,9 @@ pub struct StatsTab {
 
 impl StatsTab {
     pub fn new() -> Self {
-        // the activity grid opens on the Focus view: that is the point of the app
-        StatsTab { view: View::LastMonths(12), focus: true, selected: None, cache: None, recap: None }
+        // the grid opens on Tasks: the contribution-graph reading is the familiar one;
+        // Focus is one switch away
+        StatsTab { view: View::LastMonths(12), focus: false, selected: None, cache: None, recap: None }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, db: &Connection, today: NaiveDate) {
@@ -361,8 +362,9 @@ impl StatsTab {
 
         let accent = ui.visuals().selection.bg_fill;
         let base = ui.visuals().widgets.inactive.bg_fill;
-        // brighter steps: the empty tint stays quiet, but every filled level reads
-        let shades = [0.15, 0.45, 0.68, 0.86, 1.0].map(|t| base.lerp_to_gamma(accent, t));
+        // filled steps read clearly on dark themes, while empty cells stay quiet so
+        // activity pops
+        let shades = [0.08, 0.5, 0.72, 0.88, 1.0].map(|t| base.lerp_to_gamma(accent, t));
         let weak = ui.visuals().text_color().gamma_multiply(0.75);
         let font = egui::FontId::proportional(11.0);
 
