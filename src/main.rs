@@ -670,29 +670,37 @@ impl App {
                     ui.painter_at(clip).galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, ui.visuals().text_color());
                 }
             }
-            // speech: a floating bubble beside the face, over the panels, with a tail
-            if let Some((text, until)) = self.face.speech.clone() {
-                if now < until {
-                    let v = ui.visuals().clone();
-                    let galley = ui.painter().layout_no_wrap(text, egui::FontId::proportional(12.0), v.text_color());
-                    let (fill, edge) = surface(&v);
-                    let pad = egui::vec2(10.0, 7.0);
-                    let size = galley.size() + 2.0 * pad;
-                    let bubble = egui::Rect::from_min_size(egui::pos2(rect.right() + 12.0, rect.center().y - size.y / 2.0), size);
-                    let layer = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("face-bubble")));
-                    layer.rect_filled(bubble, 6.0, fill);
-                    layer.rect_stroke(bubble, 6.0, egui::Stroke::new(1.0_f32, edge));
-                    let cy = rect.center().y;
-                    layer.add(egui::Shape::convex_polygon(
-                        vec![egui::pos2(bubble.left(), cy - 5.0), egui::pos2(bubble.left(), cy + 5.0), egui::pos2(bubble.left() - 6.0, cy)],
-                        fill,
-                        egui::Stroke::NONE,
-                    ));
-                    layer.galley(egui::pos2(bubble.left() + pad.x, bubble.center().y - galley.size().y / 2.0), galley, v.text_color());
-                }
-            }
         });
-        ui.add_space(14.0);
+        // the speech slot: always reserved between the brand and the tabs, so nothing
+        // jumps when it talks. The tail points up at the face.
+        let (slot, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
+        let now = Instant::now();
+        if let Some((text, until)) = self.face.speech.clone() {
+            if now < until {
+                let v = ui.visuals().clone();
+                let mut job = egui::text::LayoutJob::simple(text.clone(), egui::FontId::proportional(11.0), v.text_color(), slot.width() - 14.0);
+                job.wrap.max_width = slot.width() - 14.0;
+                let galley = ui.painter().layout_job(job);
+                let (fill, edge) = surface(&v);
+                let pad = egui::vec2(7.0, 4.0);
+                let bubble = egui::Rect::from_min_size(
+                    egui::pos2(slot.left() + 24.0, slot.center().y - (galley.size().y + 2.0 * pad.y) / 2.0),
+                    galley.size() + 2.0 * pad,
+                );
+                let painter = ui.painter_at(slot.expand(2.0));
+                painter.rect_filled(bubble, 6.0, fill);
+                painter.rect_stroke(bubble, 6.0, egui::Stroke::new(1.0_f32, edge));
+                // the tail: from the bubble's top up toward the chip
+                let tip = egui::pos2(slot.left() + 22.0, slot.top());
+                painter.add(egui::Shape::convex_polygon(
+                    vec![egui::pos2(bubble.left() + 4.0, bubble.top() + 0.5), egui::pos2(bubble.left() + 16.0, bubble.top() + 0.5), tip],
+                    fill,
+                    egui::Stroke::NONE,
+                ));
+                painter.galley(egui::pos2(bubble.left() + pad.x, bubble.center().y - galley.size().y / 2.0), galley, v.text_color());
+            }
+        }
+        ui.add_space(6.0);
 
         let rows: Vec<(Tab, egui::Response)> = [Tab::Stats, Tab::Pomodoro, Tab::Tasks, Tab::Theme]
             .into_iter()
@@ -841,9 +849,10 @@ const FACE_HAPPY: [&str; 10] = [
 const FACE_BREAK: [&str; 10] = [
     "..........", "..........", ".###..###.", ".#.#..#.#.", "..........", "..........", "..#....#..", "..######..", "..........", "..........",
 ];
-/// Eyes for a running focus; the glasses are an overlay so they can sit on any frame.
+/// Eyes for a running focus — small dots behind the lenses; the glasses' bottom band
+/// takes the mouth's place, so the mask has none.
 const FACE_FOCUS: [&str; 10] = [
-    "..........", "..........", "..........", ".##....##.", ".##....##.", "..........", "..######..", "..........", "..........", "..........",
+    "..........", "..........", "..........", "..........", ".#.....#.", "..........", "..........", "..........", "..........", "..........",
 ];
 const FACE_PAUSED: [&str; 10] = [
     "..........", "..........", "..##..##..", "..##..##..", "..........", "...####...", "..######..", "..######..", "...####...", "..........",
@@ -871,9 +880,11 @@ const FACE_GRIN: [&str; 10] = [
     "..........", "..........", "..##..##..", "..##..##..", "..........", "..........", ".########.", ".########.", "..######..", "..........",
 ];
 const FACE_CUTE: [&[&str; 10]; 4] = [&FACE_TONGUE, &FACE_WINK, &FACE_DIZZY, &FACE_GRIN];
-/// Glasses for the focus: two rims, a bridge, temple arms — an overlay on any frame.
+/// Nerd glasses for the focus: thick rectangular rims low on the face, a bridge, lens
+/// interiors open for the eyes, and temple arms running to the edges. An overlay on
+/// any frame.
 const FACE_GLASSES: [&str; 10] = [
-    "..........", "..........", "####..####", "#..####..#", "#..#..#..#", "####..####", "..........", "..........", "..........", "..........",
+    "..........", "..........", "..........", "####..####", "#..####..#", "#..#..#..#", "####..####", "..........", "..........", "..........",
 ];
 
 /// Clicks within this window of each other count as rapid.
@@ -895,6 +906,7 @@ const CHAT_MILESTONES: [(Duration, &str); 3] = [
 const STARTUP_LINES: [&str; 3] = ["DeskBuddy, reporting for duty.", "Ready when you are.", "Let's get things done."];
 const RETURN_LINES: [&str; 3] =
     ["Are you getting distracted, hm?", "Oh, you're back. The tasks missed you.", "Back from the void, I see."];
+const FOCUS_LINES: [&str; 3] = ["Let's do it!", "Glasses on. Let's work.", "Locked in. Go."];
 /// A blink every so often, for this long.
 const FACE_BLINK_EVERY: Duration = Duration::from_secs(4);
 const FACE_BLINK_FOR: Duration = Duration::from_millis(150);
@@ -942,6 +954,9 @@ struct FaceState {
     away_since: Option<Instant>,
     /// The next chatter milestone to mutter.
     chat_stage: usize,
+    /// Whether the previous frame was a running focus: the "let's do it" line fires on
+    /// the rising edge only.
+    was_focus: bool,
 }
 
 impl FaceState {
@@ -960,6 +975,7 @@ impl FaceState {
             speech: None,
             away_since: None,
             chat_stage: 0,
+            was_focus: false,
         };
         face.say(pick(&STARTUP_LINES), now, Duration::from_secs(5));
         face
@@ -1043,6 +1059,11 @@ impl FaceState {
         }
         let since_born = now.duration_since(self.born);
         let blink = since_born.as_millis() % (FACE_BLINK_EVERY.as_millis() + FACE_BLINK_FOR.as_millis()) < FACE_BLINK_FOR.as_millis();
+        // a focus starting deserves a word of encouragement
+        if focus && !self.was_focus {
+            self.say(pick(&FOCUS_LINES), now, Duration::from_secs(5));
+        }
+        self.was_focus = focus;
         if focus {
             return FaceFrame { mask: &FACE_FOCUS, glasses: true, blink, asleep: false, eat: None };
         }
@@ -1505,6 +1526,14 @@ mod tests {
         let frame = f.frame(false, false, false, at(3200));
         assert!(!frame.asleep, "the stunt wakes it");
         assert_eq!(frame.eat, Some(0.0));
+        // a focus starting gets a word of encouragement — said once, not on every frame
+        let mut f = FaceState::new(at(0));
+        f.speech = None;
+        let _ = f.frame(true, false, false, at(100));
+        assert!(f.speech.is_some(), "glasses on, a line is said");
+        f.speech = None;
+        let _ = f.frame(true, false, false, at(300));
+        assert!(f.speech.is_none(), "no re-saying while the focus runs");
     }
 
     #[test]
