@@ -657,9 +657,12 @@ impl App {
                     painter.rect_filled(at_units(ox0, oy0, ix0, oy1), 0.0, on_accent);
                     painter.rect_filled(at_units(ix1, oy0, ox1, oy1), 0.0, on_accent);
                 }
-                // the eyes, behind the glass
-                painter.rect_filled(at_units(4.0, 7.0, 6.0, 10.0), 0.0, on_accent);
-                painter.rect_filled(at_units(14.0, 7.0, 16.0, 10.0), 0.0, on_accent);
+                // the eyes, behind the glass: glancing around like someone reading,
+                // blinking behind the lenses
+                let (gx, gy, eye_blink) = focus_gaze(now.duration_since(self.face.born).as_millis());
+                let (ey0, ey1) = if eye_blink { (9.5, 10.0) } else { (7.0 + gy, 10.0 + gy) };
+                painter.rect_filled(at_units(4.0 + gx, ey0, 6.0 + gx, ey1), 0.0, on_accent);
+                painter.rect_filled(at_units(14.0 + gx, ey0, 16.0 + gx, ey1), 0.0, on_accent);
             }
             if frame.asleep {
                 for (x, y) in z_spots(now.duration_since(self.face.born).as_millis()) {
@@ -1168,6 +1171,20 @@ impl FaceState {
     }
 }
 
+/// The eyes behind the glasses, in half-cell offsets from their centred spot: a slow
+/// reading pattern — left, centre, right, a look down at the task — plus whether they
+/// are mid-blink at `ms` since the face was born.
+fn focus_gaze(ms: u128) -> (f32, f32, bool) {
+    let (gx, gy) = match (ms / 3500) % 6 {
+        1 => (-2.0_f32, 0.0),
+        3 => (2.0, 0.0),
+        4 => (0.0, 1.5),
+        _ => (0.0, 0.0),
+    };
+    let blink = (ms % 5200) >= 500 && (ms % 5200) < 1000;
+    (gx, gy, blink)
+}
+
 /// A random line, by the clock's low bits.
 fn pick(lines: &[&str]) -> String {
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_millis();
@@ -1571,6 +1588,18 @@ mod tests {
         f.speech = None;
         let _ = f.frame(true, false, false, at(300));
         assert!(f.speech.is_none(), "no re-saying while the focus runs");
+    }
+
+    #[test]
+    fn the_focused_gaze_moves_and_blinks_behind_the_glass() {
+        // a slow reading pattern, plus a blink behind the lenses
+        assert_eq!(focus_gaze(100), (0.0, 0.0, false), "centred stare at first");
+        assert_eq!(focus_gaze(3600), (-2.0, 0.0, false), "glanced left");
+        assert_eq!(focus_gaze(7300), (0.0, 0.0, false), "back to centre");
+        assert_eq!(focus_gaze(11500), (2.0, 0.0, false), "glanced right");
+        assert_eq!(focus_gaze(15000), (0.0, 1.5, false), "looked down at the task");
+        assert!(focus_gaze(700).2, "mid-blink");
+        assert!(!focus_gaze(1200).2, "blink over");
     }
 
     #[test]
