@@ -562,8 +562,20 @@ impl App {
                 }
             };
             // the wordmark paints BEFORE the body: as the buddy stretches over it,
-            // the text visibly disappears into its mouth, and reappears on the way back
-            ui.label(egui::RichText::new("DeskBuddy").size(16.0).strong());
+            // the text visibly disappears into its mouth, and reappears on the way
+            // back. One unbreakable galley at an exact rect — ui.label would wrap at
+            // the stretched row width and leave stray glyphs behind.
+            let mark_rect = egui::Rect::from_min_max(
+                egui::pos2(rect.right() + 8.0, rect.top()),
+                egui::pos2(ui.max_rect().right() + 10.0, rect.bottom()),
+            );
+            let mark = ui.painter().layout_no_wrap(
+                "DeskBuddy".to_owned(),
+                egui::FontId::proportional(16.0),
+                ui.visuals().text_color(),
+            );
+            ui.painter()
+                .galley(egui::pos2(mark_rect.left(), rect.center().y - mark.size().y / 2.0), mark, ui.visuals().text_color());
             ui.painter().rect_filled(paint_rect, 8.0, accent);
             let grid = paint_rect.shrink(3.0);
             let cell_w = grid.width() / 10.0;
@@ -672,11 +684,6 @@ impl App {
             }
             let poked = response.clicked() && frame.stretch.is_none();
             let _ = response.on_hover_text("Poke it. It likes that.");
-            // the wordmark: hidden while the buddy is stretched over it, back once it
-            // snaps back
-            if frame.stretch.is_none() {
-                ui.label(egui::RichText::new("DeskBuddy").size(16.0).strong());
-            }
             (poked, paint_rect, frame.stretch.is_some())
         })
         .inner;
