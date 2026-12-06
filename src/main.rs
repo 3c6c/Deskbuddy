@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use pomodoro::{Event, Phase, Pomodoro, Settings, State};
-use ui::Palette;
+use ui::{surface, Palette};
 
 /// Shared between the UI thread and the tray thread.
 struct Shared {
@@ -598,6 +598,8 @@ impl App {
             let focus = self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus;
             let brk = self.pomo.state() == State::Running && self.pomo.phase() != Phase::Focus;
             let paused = self.pomo.state() == State::Paused;
+            // the face watches the desk: mutters when it is left alone, teases on return
+            self.face.chat_tick(self.idle(), self.pomo.state() == State::Running, now);
             if response.clicked() {
                 self.face.on_click(now);
             }
@@ -666,6 +668,27 @@ impl App {
                         egui::pos2(ui.clip_rect().right(), rect.bottom()),
                     );
                     ui.painter_at(clip).galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, ui.visuals().text_color());
+                }
+            }
+            // speech: a floating bubble beside the face, over the panels, with a tail
+            if let Some((text, until)) = self.face.speech.clone() {
+                if now < until {
+                    let v = ui.visuals().clone();
+                    let galley = ui.painter().layout_no_wrap(text, egui::FontId::proportional(12.0), v.text_color());
+                    let (fill, edge) = surface(&v);
+                    let pad = egui::vec2(10.0, 7.0);
+                    let size = galley.size() + 2.0 * pad;
+                    let bubble = egui::Rect::from_min_size(egui::pos2(rect.right() + 12.0, rect.center().y - size.y / 2.0), size);
+                    let layer = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("face-bubble")));
+                    layer.rect_filled(bubble, 6.0, fill);
+                    layer.rect_stroke(bubble, 6.0, egui::Stroke::new(1.0_f32, edge));
+                    let cy = rect.center().y;
+                    layer.add(egui::Shape::convex_polygon(
+                        vec![egui::pos2(bubble.left(), cy - 5.0), egui::pos2(bubble.left(), cy + 5.0), egui::pos2(bubble.left() - 6.0, cy)],
+                        fill,
+                        egui::Stroke::NONE,
+                    ));
+                    layer.galley(egui::pos2(bubble.left() + pad.x, bubble.center().y - galley.size().y / 2.0), galley, v.text_color());
                 }
             }
         });
@@ -859,6 +882,19 @@ const FACE_STREAK: Duration = Duration::from_millis(900);
 const FACE_REACTION: Duration = Duration::from_millis(900);
 /// Untouched for this long: yawn, then sleep.
 const FACE_SLEEP_AFTER: Duration = Duration::from_secs(5);
+/// No input for this long and the face starts talking to itself.
+const CHAT_AWAY: Duration = Duration::from_secs(60);
+/// Input again after having been away: it has something to say about that.
+const CHAT_BACK: Duration = Duration::from_secs(5);
+/// Idle-chatter milestones: how long away, and what it mutters.
+const CHAT_MILESTONES: [(Duration, &str); 3] = [
+    (Duration::from_secs(60), "Hmm, nobody at the desk."),
+    (Duration::from_secs(180), "I hope you're drinking water."),
+    (Duration::from_secs(420), "I counted all the pixels. Twice."),
+];
+const STARTUP_LINES: [&str; 3] = ["DeskBuddy, reporting for duty.", "Ready when you are.", "Let's get things done."];
+const RETURN_LINES: [&str; 3] =
+    ["Are you getting distracted, hm?", "Oh, you're back. The tasks missed you.", "Back from the void, I see."];
 /// A blink every so often, for this long.
 const FACE_BLINK_EVERY: Duration = Duration::from_secs(4);
 const FACE_BLINK_FOR: Duration = Duration::from_millis(150);
@@ -900,13 +936,72 @@ struct FaceState {
     eating: Option<Instant>,
     /// When the next stunt may start (awake idle only; postponed while busy).
     next_eat: Instant,
+    /// What it is saying, and until when the bubble stays up.
+    speech: Option<(String, Instant)>,
+    /// When the user was last seen going idle, if they are away right now.
+    away_since: Option<Instant>,
+    /// The next chatter milestone to mutter.
+    chat_stage: usize,
 }
 
 impl FaceState {
     fn new(now: Instant) -> Self {
         // first stunt a comfortable while after launch; later ones 45–75 s apart
         let jitter = u64::from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_millis() / 32 % 30);
-        FaceState { born: now, last_touched: now, streak: 0, playing: None, yawning: None, asleep: false, eating: None, next_eat: now + Duration::from_secs(45 + jitter) }
+        let mut face = FaceState {
+            born: now,
+            last_touched: now,
+            streak: 0,
+            playing: None,
+            yawning: None,
+            asleep: false,
+            eating: None,
+            next_eat: now + Duration::from_secs(45 + jitter),
+            speech: None,
+            away_since: None,
+            chat_stage: 0,
+        };
+        face.say(pick(&STARTUP_LINES), now, Duration::from_secs(5));
+        face
+    }
+
+    /// Say something for a while.
+    fn say(&mut self, text: String, now: Instant, hold: Duration) {
+        self.speech = Some((text, now + hold));
+    }
+
+    /// The away/back watcher: mutter at the empty desk, tease on the return. Silence
+    /// while the timer runs — the face is working, and the focus has its own notices.
+    fn chat_tick(&mut self, idle: Option<Duration>, busy: bool, now: Instant) {
+        if self.speech.as_ref().map_or(false, |(_, until)| now >= *until) {
+            self.speech = None;
+        }
+        let Some(idle) = idle else { return };
+        if busy {
+            self.away_since = None;
+            self.chat_stage = 0;
+            return;
+        }
+        if idle >= CHAT_AWAY {
+            if self.away_since.is_none() {
+                self.away_since = Some(now);
+            }
+            let away = now.duration_since(self.away_since.unwrap());
+            // catch up to the newest passed milestone and mutter only that one
+            let mut passed = None;
+            while self.chat_stage < CHAT_MILESTONES.len() && away >= CHAT_MILESTONES[self.chat_stage].0 {
+                passed = Some(CHAT_MILESTONES[self.chat_stage].1);
+                self.chat_stage += 1;
+            }
+            if let Some(text) = passed {
+                self.say(text.into(), now, Duration::from_secs(6));
+            }
+        } else if idle < CHAT_BACK && self.away_since.take().is_some() {
+            self.chat_stage = 0;
+            if now.duration_since(self.away_since.unwrap_or(now)) >= CHAT_AWAY {
+                self.say(pick(&RETURN_LINES), now, Duration::from_secs(5));
+            }
+        }
     }
 
     /// A tap on the face: wake, count the streak, start the next reaction face — and
@@ -1013,6 +1108,12 @@ impl FaceState {
         }
         FaceFrame { mask: &FACE_HAPPY, glasses: false, blink, asleep: false, eat: None }
     }
+}
+
+/// A random line, by the clock's low bits.
+fn pick(lines: &[&str]) -> String {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_millis();
+    lines[(ms as usize) % lines.len()].to_string()
 }
 
 /// The little `z` over a sleeping face: a three-row glyph at one of two spots,
@@ -1404,6 +1505,34 @@ mod tests {
         let frame = f.frame(false, false, false, at(3200));
         assert!(!frame.asleep, "the stunt wakes it");
         assert_eq!(frame.eat, Some(0.0));
+    }
+
+    #[test]
+    fn the_face_chatters_when_left_alone_and_teases_on_return() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut f = FaceState::new(at(0));
+        assert!(f.speech.is_some(), "a greeting on startup");
+        // at the desk: nothing to say
+        f.chat_tick(Some(Duration::from_secs(10)), false, at(11_000));
+        // away: the watcher arms, no line has passed yet
+        f.chat_tick(Some(Duration::from_secs(61)), false, at(62_000));
+        assert!(f.away_since.is_some());
+        assert_eq!(f.chat_stage, 0);
+        // past the first milestone: it mutters
+        f.chat_tick(Some(Duration::from_secs(125)), false, at(126_000));
+        assert_eq!(f.chat_stage, 1);
+        assert!(f.speech.is_some());
+        // two milestones passed in one gap: only the newest is said
+        f.chat_tick(Some(Duration::from_secs(500)), false, at(501_000));
+        assert_eq!(f.chat_stage, 3);
+        // back at the desk after real absence: a tease, and the watcher resets
+        f.chat_tick(Some(Duration::from_secs(2)), false, at(502_000));
+        assert!(f.away_since.is_none() && f.chat_stage == 0);
+        assert!(f.speech.is_some(), "it said something about the return");
+        // a running focus silences the chit-chat
+        f.chat_tick(Some(Duration::from_secs(70)), true, at(510_000));
+        assert!(f.away_since.is_none());
     }
 
     #[test]
