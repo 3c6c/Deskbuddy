@@ -634,13 +634,31 @@ impl App {
                 }
             }
             if frame.glasses {
-                for (y, row) in FACE_GLASSES.iter().enumerate() {
-                    for (x, c) in row.chars().enumerate() {
-                        if c == '#' {
-                            pixel(ui.painter(), x, y);
-                        }
-                    }
+                // nerd glasses at half-cell resolution: two thick-rimmed rectangular
+                // lenses with open interiors, a shared bridge wall, small eyes behind
+                // the glass, and temple arms running to the edges
+                let u = cell / 2.0;
+                let at_units = |gx0: f32, gy0: f32, gx1: f32, gy1: f32| {
+                    egui::Rect::from_min_max(
+                        egui::pos2(grid.left() + gx0 * u, grid.top() + gy0 * u),
+                        egui::pos2(grid.left() + gx1 * u, grid.top() + gy1 * u),
+                    )
+                };
+                let painter = ui.painter();
+                for ox0 in [0.0_f32, 10.0] {
+                    let ox1 = ox0 + 10.0;
+                    let ix0 = ox0 + 2.0;
+                    let ix1 = ox1 - 2.0;
+                    let (oy0, oy1) = (6.0, 16.0);
+                    let (iy0, iy1) = (8.0, 14.0);
+                    painter.rect_filled(at_units(ox0, oy0, ox1, iy0), 0.0, on_accent);
+                    painter.rect_filled(at_units(ox0, iy1, ox1, oy1), 0.0, on_accent);
+                    painter.rect_filled(at_units(ox0, oy0, ix0, oy1), 0.0, on_accent);
+                    painter.rect_filled(at_units(ix1, oy0, ox1, oy1), 0.0, on_accent);
                 }
+                // the eyes, behind the glass
+                painter.rect_filled(at_units(4.0, 9.0, 6.0, 12.0), 0.0, on_accent);
+                painter.rect_filled(at_units(14.0, 9.0, 16.0, 12.0), 0.0, on_accent);
             }
             if frame.asleep {
                 for (x, y) in z_spots(now.duration_since(self.face.born).as_millis()) {
@@ -672,33 +690,57 @@ impl App {
             }
         });
         // the speech slot: always reserved between the brand and the tabs, so nothing
-        // jumps when it talks. The tail points up at the face.
-        let (slot, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
+        // jumps when it talks. One line, shrinking to fit the sidebar's width — never
+        // wraps into the rows below.
         let now = Instant::now();
+        let mut line = None;
         if let Some((text, until)) = self.face.speech.clone() {
             if now < until {
-                let v = ui.visuals().clone();
-                let mut job = egui::text::LayoutJob::simple(text.clone(), egui::FontId::proportional(11.0), v.text_color(), slot.width() - 14.0);
-                job.wrap.max_width = slot.width() - 14.0;
-                let galley = ui.painter().layout_job(job);
-                let (fill, edge) = surface(&v);
-                let pad = egui::vec2(7.0, 4.0);
-                let bubble = egui::Rect::from_min_size(
-                    egui::pos2(slot.left() + 24.0, slot.center().y - (galley.size().y + 2.0 * pad.y) / 2.0),
-                    galley.size() + 2.0 * pad,
-                );
-                let painter = ui.painter_at(slot.expand(2.0));
-                painter.rect_filled(bubble, 6.0, fill);
-                painter.rect_stroke(bubble, 6.0, egui::Stroke::new(1.0_f32, edge));
-                // the tail: from the bubble's top up toward the chip
-                let tip = egui::pos2(slot.left() + 22.0, slot.top());
-                painter.add(egui::Shape::convex_polygon(
-                    vec![egui::pos2(bubble.left() + 4.0, bubble.top() + 0.5), egui::pos2(bubble.left() + 16.0, bubble.top() + 0.5), tip],
-                    fill,
-                    egui::Stroke::NONE,
-                ));
-                painter.galley(egui::pos2(bubble.left() + pad.x, bubble.center().y - galley.size().y / 2.0), galley, v.text_color());
+                let color = ui.visuals().text_color();
+                // the bubble starts 24 px into the slot and pads 7 px before the text
+                let max_w = ui.available_width() - 24.0 - 7.0 - 2.0;
+                for size in [12.0_f32, 11.0, 10.0, 9.0, 8.0] {
+                    let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(size), color);
+                    if galley.size().x <= max_w {
+                        line = Some(galley);
+                        break;
+                    }
+                }
+                if line.is_none() {
+                    // even the smallest size overflows: elide at 8 pt instead of clipping
+                    let mut t = text.clone();
+                    while t.chars().count() > 4 {
+                        t.pop();
+                        let galley = ui.painter().layout_no_wrap(format!("{t}…"), egui::FontId::proportional(8.0), color);
+                        if galley.size().x <= max_w {
+                            line = Some(galley);
+                            break;
+                        }
+                    }
+                }
             }
+        }
+        let slot_h = line.as_ref().map_or(24.0, |g| (g.size().y + 10.0).max(24.0));
+        let (slot, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), slot_h), egui::Sense::hover());
+        if let Some(galley) = line {
+            let v = ui.visuals().clone();
+            let (fill, edge) = surface(&v);
+            let pad = egui::vec2(7.0, 4.0);
+            let bubble = egui::Rect::from_min_size(
+                egui::pos2(slot.left() + 24.0, slot.center().y - (galley.size().y + 2.0 * pad.y) / 2.0),
+                galley.size() + 2.0 * pad,
+            );
+            let painter = ui.painter_at(slot.expand(2.0));
+            painter.rect_filled(bubble, 6.0, fill);
+            painter.rect_stroke(bubble, 6.0, egui::Stroke::new(1.0_f32, edge));
+            // the tail: from the bubble's top up toward the face
+            let tip = egui::pos2(slot.left() + 22.0, slot.top());
+            painter.add(egui::Shape::convex_polygon(
+                vec![egui::pos2(bubble.left() + 4.0, bubble.top() + 0.5), egui::pos2(bubble.left() + 16.0, bubble.top() + 0.5), tip],
+                fill,
+                egui::Stroke::NONE,
+            ));
+            painter.galley(egui::pos2(bubble.left() + pad.x, bubble.center().y - galley.size().y / 2.0), galley, v.text_color());
         }
         ui.add_space(6.0);
 
@@ -849,10 +891,10 @@ const FACE_HAPPY: [&str; 10] = [
 const FACE_BREAK: [&str; 10] = [
     "..........", "..........", ".###..###.", ".#.#..#.#.", "..........", "..........", "..#....#..", "..######..", "..........", "..........",
 ];
-/// Eyes for a running focus — small dots behind the lenses; the glasses' bottom band
-/// takes the mouth's place, so the mask has none.
+/// The focus face: no eyes (they are drawn behind the half-cell glasses) and a flat,
+/// working mouth just under the frames.
 const FACE_FOCUS: [&str; 10] = [
-    "..........", "..........", "..........", "..........", ".#.....#.", "..........", "..........", "..........", "..........", "..........",
+    "..........", "..........", "..........", "..........", "..........", "..........", "..........", "..######..", "..........", "..........",
 ];
 const FACE_PAUSED: [&str; 10] = [
     "..........", "..........", "..##..##..", "..##..##..", "..........", "...####...", "..######..", "..######..", "...####...", "..........",
@@ -880,13 +922,6 @@ const FACE_GRIN: [&str; 10] = [
     "..........", "..........", "..##..##..", "..##..##..", "..........", "..........", ".########.", ".########.", "..######..", "..........",
 ];
 const FACE_CUTE: [&[&str; 10]; 4] = [&FACE_TONGUE, &FACE_WINK, &FACE_DIZZY, &FACE_GRIN];
-/// Nerd glasses for the focus: thick rectangular rims low on the face, a bridge, lens
-/// interiors open for the eyes, and temple arms running to the edges. An overlay on
-/// any frame.
-const FACE_GLASSES: [&str; 10] = [
-    "..........", "..........", "..........", "####..####", "#..####..#", "#..#..#..#", "####..####", "..........", "..........", "..........",
-];
-
 /// Clicks within this window of each other count as rapid.
 const FACE_STREAK: Duration = Duration::from_millis(900);
 /// How long a reaction face holds when the clicking stops.
@@ -899,14 +934,13 @@ const CHAT_AWAY: Duration = Duration::from_secs(60);
 const CHAT_BACK: Duration = Duration::from_secs(5);
 /// Idle-chatter milestones: how long away, and what it mutters.
 const CHAT_MILESTONES: [(Duration, &str); 3] = [
-    (Duration::from_secs(60), "Hmm, nobody at the desk."),
-    (Duration::from_secs(180), "I hope you're drinking water."),
-    (Duration::from_secs(420), "I counted all the pixels. Twice."),
+    (Duration::from_secs(60), "Hello? Anyone there?"),
+    (Duration::from_secs(180), "Drink some water."),
+    (Duration::from_secs(420), "I napped. Twice."),
 ];
-const STARTUP_LINES: [&str; 3] = ["DeskBuddy, reporting for duty.", "Ready when you are.", "Let's get things done."];
-const RETURN_LINES: [&str; 3] =
-    ["Are you getting distracted, hm?", "Oh, you're back. The tasks missed you.", "Back from the void, I see."];
-const FOCUS_LINES: [&str; 3] = ["Let's do it!", "Glasses on. Let's work.", "Locked in. Go."];
+const STARTUP_LINES: [&str; 3] = ["Reporting for duty.", "Ready when you are.", "Let's get things done."];
+const RETURN_LINES: [&str; 3] = ["Getting distracted, hm?", "The tasks missed you.", "Back from the void."];
+const FOCUS_LINES: [&str; 3] = ["Let's do it!", "Glasses on. Focus.", "Locked in. Go."];
 /// A blink every so often, for this long.
 const FACE_BLINK_EVERY: Duration = Duration::from_secs(4);
 const FACE_BLINK_FOR: Duration = Duration::from_millis(150);
@@ -1058,7 +1092,9 @@ impl FaceState {
             self.yawning = None;
         }
         let since_born = now.duration_since(self.born);
-        let blink = since_born.as_millis() % (FACE_BLINK_EVERY.as_millis() + FACE_BLINK_FOR.as_millis()) < FACE_BLINK_FOR.as_millis();
+        // no blinking behind the glasses: the rims would cut the closed eyes off
+        let blink = !focus
+            && since_born.as_millis() % (FACE_BLINK_EVERY.as_millis() + FACE_BLINK_FOR.as_millis()) < FACE_BLINK_FOR.as_millis();
         // a focus starting deserves a word of encouragement
         if focus && !self.was_focus {
             self.say(pick(&FOCUS_LINES), now, Duration::from_secs(5));
