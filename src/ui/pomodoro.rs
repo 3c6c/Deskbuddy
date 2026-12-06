@@ -92,8 +92,17 @@ impl PomodoroTab {
                         // the focus picker as the ring card's footer: what the timer counts toward
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Focusing on").weak());
-                            focus_picker(ui, db);
-                            right_label(ui, &stats_line(stats), 14.0, muted);
+                            // reserve exactly what the stats line measures: a long
+                            // task title elides instead of colliding with it
+                            let stats_text = stats_line(stats);
+                            let stats_w = ui
+                                .painter()
+                                .layout_no_wrap(stats_text.clone(), egui::FontId::proportional(12.0), muted)
+                                .size()
+                                .x
+                                + 16.0;
+                            focus_picker(ui, db, stats_w);
+                            right_label(ui, &stats_text, 12.0, muted);
                         });
                     });
                 });
@@ -108,15 +117,12 @@ pub fn stats_line(s: Stats) -> String {
     format!("{} min focused today · {sessions} · {}-day streak", s.minutes, s.streak)
 }
 
-fn focus_picker(ui: &mut egui::Ui, db: &Connection) {
+fn focus_picker(ui: &mut egui::Ui, db: &Connection, stats_room: f32) {
     let open = tasks::open_tasks(db).unwrap_or_default();
     let active = tasks::active(db).ok().flatten();
     let selected = active.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "(none)".into());
-    // reserve room for the stats line on the right: a long task title must never
-    // push this combobox under it
-    let stats_room = 280.0;
     egui::ComboBox::from_id_salt("focus-task")
-        .width((ui.available_width() - stats_room).max(140.0))
+        .width((ui.available_width() - stats_room).max(120.0))
         .selected_text(selected)
         .show_ui(ui, |ui| {
         if ui.selectable_label(active.is_none(), "(none)").clicked() {
