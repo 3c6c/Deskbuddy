@@ -123,6 +123,8 @@ struct App {
     /// checked — the ground truth behind `visible`.
     xwin: Option<x11rb::protocol::xproto::Window>,
     xwin_checked: Instant,
+    /// The window's position on the root, refreshed with the map check.
+    xwin_pos: Option<(i32, i32)>,
     /// The running focus was auto-paused because the user was away; cleared on resume,
     /// skip, reset, or once the welcome-back notice has been shown.
     away_paused: bool,
@@ -184,6 +186,7 @@ impl App {
             idle_check: Instant::now(),
             xwin: None,
             xwin_checked: Instant::now() - Duration::from_secs(10),
+            xwin_pos: None,
             away_paused: false,
             face: FaceState::new(Instant::now()),
             nudger: care::Nudger::new(care::random()),
@@ -468,6 +471,14 @@ impl App {
         }
     }
 
+    /// The mouse position on screen, in physical pixels.
+    fn pointer_screen(&self) -> Option<(f32, f32)> {
+        let (conn, root) = self.x.as_ref()?;
+        use x11rb::protocol::xproto::ConnectionExt;
+        let p = conn.query_pointer(*root).ok()?.reply().ok()?;
+        Some((f32::from(p.root_x), f32::from(p.root_y)))
+    }
+
     /// Whether the main window is actually mapped on screen, from the X server —
     /// bookkeeping says so otherwise. `self.visible` follows this.
     fn sync_visible(&mut self) {
@@ -520,6 +531,15 @@ impl App {
         };
         if let Some(visible) = visible_of(w) {
             self.visible = visible;
+        }
+        // where the window sits on the root, so the face can look at the mouse
+        if let Some(pos) = conn
+            .translate_coordinates(w, *root, 0, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| (i32::from(r.dst_x), i32::from(r.dst_y)))
+        {
+            self.xwin_pos = Some(pos);
         }
     }
 
@@ -654,6 +674,21 @@ impl App {
                     }
                 }
             }
+            // the eyes follow the mouse across the desk — they only move when it does
+            let (gx, gy) = if frame.glasses {
+                let mouse = self.pointer_screen();
+                let ppp = ui.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
+                let center = rect.center();
+                match (mouse, self.xwin_pos) {
+                    (Some((mx, my)), Some((wx, wy))) => {
+                        gaze_towards((mx - wx as f32) / ppp - center.x, (my - wy as f32) / ppp - center.y)
+                    }
+                    _ => (0.0, 0.0),
+                }
+            } else {
+                (0.0, 0.0)
+            };
+            let eye_blinking = frame.glasses && eye_blink(now.duration_since(self.face.born).as_millis());
             if frame.glasses {
                 // nerd glasses at half-cell resolution: two thick-rimmed rectangular
                 // lenses with open interiors, a shared bridge wall, small eyes behind
@@ -680,8 +715,7 @@ impl App {
                 }
                 // the eyes, behind the glass: glancing around like someone reading,
                 // blinking behind the lenses
-                let (gx, gy, eye_blink) = focus_gaze(now.duration_since(self.face.born).as_millis());
-                let (ey0, ey1) = if eye_blink { (9.5, 10.0) } else { (7.0 + gy, 10.0 + gy) };
+                let (ey0, ey1) = if eye_blinking { (9.5, 10.0) } else { (7.0 + gy, 10.0 + gy) };
                 painter.rect_filled(at_units(4.0 + gx, ey0, 6.0 + gx, ey1), 0.0, on_accent);
                 painter.rect_filled(at_units(14.0 + gx, ey0, 16.0 + gx, ey1), 0.0, on_accent);
             }
@@ -1287,18 +1321,17 @@ impl FaceState {
     }
 }
 
-/// The eyes behind the glasses, in half-cell offsets from their centred spot: a slow
-/// reading pattern — left, centre, right, a look down at the task — plus whether they
-/// are mid-blink at `ms` since the face was born.
-fn focus_gaze(ms: u128) -> (f32, f32, bool) {
-    let (gx, gy) = match (ms / 3500) % 6 {
-        1 => (-2.0_f32, 0.0),
-        3 => (2.0, 0.0),
-        4 => (0.0, 1.5),
-        _ => (0.0, 0.0),
-    };
-    let blink = (ms % 5200) >= 500 && (ms % 5200) < 1000;
-    (gx, gy, blink)
+/// Eye offsets (half-cells) for a pointer `dx`/`dy` away from the face, in logical
+/// points: the eyes lead toward the mouse and clamp at the lens edges — they only move
+/// when the mouse does.
+fn gaze_towards(dx: f32, dy: f32) -> (f32, f32) {
+    ((dx / 150.0).clamp(-2.0, 2.0), (dy / 100.0).clamp(-1.5, 1.5))
+}
+
+/// Whether the eyes are mid-blink at `ms` since the face was born.
+fn eye_blink(ms: u128) -> bool {
+    let t = ms % 5200;
+    t >= 500 && t < 1000
 }
 
 /// A random line, by the clock's low bits.
@@ -1520,8 +1553,12 @@ impl eframe::App for App {
         // face blinks and yawns on its own schedule. Frames also drive sync_visible,
         // so they can never stop entirely.
         if self.pomo.state() == State::Running {
-            let ring_on_screen = self.visible && self.tab == Tab::Pomodoro;
-            ctx.request_repaint_after(frame_delay(ring_on_screen, self.pomo.remaining()));
+            // a visible window animates the ring AND the face's mouse-following eyes
+            if self.visible {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else {
+                ctx.request_repaint_after(frame_delay(false, self.pomo.remaining()));
+            }
         } else if self.away_paused {
             ctx.request_repaint_after(Duration::from_secs(1));
         } else if self.face.eating.is_some() || self.visible {
@@ -1746,15 +1783,17 @@ mod tests {
     }
 
     #[test]
-    fn the_focused_gaze_moves_and_blinks_behind_the_glass() {
-        // a slow reading pattern, plus a blink behind the lenses
-        assert_eq!(focus_gaze(100), (0.0, 0.0, false), "centred stare at first");
-        assert_eq!(focus_gaze(3600), (-2.0, 0.0, false), "glanced left");
-        assert_eq!(focus_gaze(7300), (0.0, 0.0, false), "back to centre");
-        assert_eq!(focus_gaze(11500), (2.0, 0.0, false), "glanced right");
-        assert_eq!(focus_gaze(15000), (0.0, 1.5, false), "looked down at the task");
-        assert!(focus_gaze(700).2, "mid-blink");
-        assert!(!focus_gaze(1200).2, "blink over");
+    fn the_gaze_follows_the_pointer_and_the_eyes_blink() {
+        // the eyes lead toward the mouse, clamped at the lens edges
+        assert_eq!(gaze_towards(0.0, 0.0), (0.0, 0.0));
+        assert_eq!(gaze_towards(300.0, 0.0), (2.0, 0.0), "far right");
+        assert_eq!(gaze_towards(-300.0, 0.0), (-2.0, 0.0), "far left");
+        assert_eq!(gaze_towards(75.0, 50.0), (0.5, 0.5), "partway");
+        assert_eq!(gaze_towards(0.0, -200.0), (0.0, -1.5), "far up");
+        // blinks: a 500 ms window every 5.2 s
+        assert!(eye_blink(700));
+        assert!(!eye_blink(300));
+        assert!(!eye_blink(1200));
     }
 
     #[test]
