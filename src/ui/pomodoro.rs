@@ -112,7 +112,13 @@ fn focus_picker(ui: &mut egui::Ui, db: &Connection) {
     let open = tasks::open_tasks(db).unwrap_or_default();
     let active = tasks::active(db).ok().flatten();
     let selected = active.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "(none)".into());
-    egui::ComboBox::from_id_salt("focus-task").selected_text(selected).show_ui(ui, |ui| {
+    // reserve room for the stats line on the right: a long task title must never
+    // push this combobox under it
+    let stats_room = 280.0;
+    egui::ComboBox::from_id_salt("focus-task")
+        .width((ui.available_width() - stats_room).max(140.0))
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
         if ui.selectable_label(active.is_none(), "(none)").clicked() {
             let _ = tasks::set_active(db, None);
         }

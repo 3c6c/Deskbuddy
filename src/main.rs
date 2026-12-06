@@ -554,9 +554,11 @@ impl App {
             let paint_rect = match frame.stretch {
                 None => rect,
                 Some(p) => {
-                    let extra = ui.available_width().max(50.0);
+                    // consume everything to the right, divider included: the full row
+                    // plus the sidebar's own margin
+                    let full = ui.max_rect().right() + 10.0 - rect.left();
                     let t = p.clamp(-0.3, 1.3);
-                    egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() + extra * t, rect.height()))
+                    egui::Rect::from_min_size(rect.min, egui::vec2(full * t, rect.height()))
                 }
             };
             // the wordmark paints BEFORE the body: as the buddy stretches over it,
