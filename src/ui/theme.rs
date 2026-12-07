@@ -556,7 +556,7 @@ impl ThemeTab {
         let walls = self.walls.clone();
         let avail = ui.available_width().max(1.0);
         let columns = (((avail + GAP) / (WALL_MIN_W + GAP)).floor() as usize).max(1);
-        let tile_w = ((avail - GAP * (columns - 1) as f32) / columns as f32).min(240.0);
+        let tile_w = ((avail - GAP * (columns - 1) as f32) / columns as f32).min(320.0);
         let tile_size = egui::vec2(tile_w, (tile_w * 10.0 / 16.0).round());
 
         for row in walls.chunks(columns) {

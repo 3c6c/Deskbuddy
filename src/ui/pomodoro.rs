@@ -447,13 +447,13 @@ fn render_timer_hero(
         FocusDisplayMode::Clock => render_clock_dial(ui, pomo, p, view_h),
         FocusDisplayMode::DotMatrix => render_dot_matrix(ui, pomo, p, compact),
         FocusDisplayMode::Segmented => render_segmented_display(ui, pomo, p, compact),
-        FocusDisplayMode::Minimal => render_minimal_display(ui, pomo, p, compact),
+        FocusDisplayMode::Minimal => render_minimal_display(ui, pomo, p, view_h, compact),
     }
 }
 
 fn render_clock_dial(ui: &mut egui::Ui, pomo: &Pomodoro, p: &Palette, view_h: f32) {
     let size = (view_h - 210.0)
-        .clamp(170.0, 210.0)
+        .clamp(170.0, 280.0)
         .min(ui.available_width().max(120.0));
     ui.vertical_centered(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
@@ -486,7 +486,7 @@ fn render_clock_dial(ui: &mut egui::Ui, pomo: &Pomodoro, p: &Palette, view_h: f3
             ));
         }
 
-        let font_size = (size * 0.19).clamp(32.0, 40.0);
+        let font_size = (size * 0.20).clamp(32.0, 52.0);
         ui.painter().text(
             center - egui::vec2(0.0, font_size * 0.24),
             egui::Align2::CENTER_CENTER,
@@ -720,12 +720,19 @@ fn paint_seven_seg_colon(
     }
 }
 
-fn render_minimal_display(ui: &mut egui::Ui, pomo: &Pomodoro, p: &Palette, compact: bool) {
+fn render_minimal_display(
+    ui: &mut egui::Ui,
+    pomo: &Pomodoro,
+    p: &Palette,
+    view_h: f32,
+    compact: bool,
+) {
+    let font_size = (view_h.max(400.0) * 0.11).clamp(52.0, 84.0);
     ui.vertical_centered(|ui| {
         ui.add_space(if compact { 12.0 } else { 24.0 });
         ui.label(
             egui::RichText::new(clock(pomo.remaining()))
-                .font(fonts::mono(600, 56.0))
+                .font(fonts::mono(600, font_size))
                 .color(p.fg),
         );
         ui.add_space(4.0);
@@ -762,8 +769,10 @@ fn progress_metrics(remaining: Duration, total: Duration) -> ProgressMetrics {
 fn render_progress_meter(ui: &mut egui::Ui, pomo: &Pomodoro, p: &Palette) {
     let metrics = progress_metrics(pomo.remaining(), pomo.total());
     let avail = ui.available_width();
-    let meter_w = if avail >= 360.0 {
-        avail.min(520.0)
+    let meter_w = if avail >= 760.0 {
+        680.0
+    } else if avail >= 360.0 {
+        (avail * 0.89).clamp(320.0, 680.0).min(avail)
     } else {
         avail.max(120.0)
     };
@@ -1089,9 +1098,17 @@ mod tests {
             &db,
             &palette,
         );
-        assert_eq!(pomo.phase(), Phase::ShortBreak, "idle: the pill arms its phase");
+        assert_eq!(
+            pomo.phase(),
+            Phase::ShortBreak,
+            "idle: the pill arms its phase"
+        );
         assert_eq!(pomo.state(), State::Idle);
-        assert_eq!(pomo.remaining(), Duration::from_secs(5 * 60), "armed at full length");
+        assert_eq!(
+            pomo.remaining(),
+            Duration::from_secs(5 * 60),
+            "armed at full length"
+        );
         assert!(events.is_empty(), "arming is silent, like select_phase");
     }
 

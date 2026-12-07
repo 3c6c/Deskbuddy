@@ -26,6 +26,9 @@ const DIZZY_DURATION: Duration = Duration::from_millis(2800);
 const WAKE_STRETCH_DURATION: Duration = Duration::from_millis(800);
 const BITE_DURATION: Duration = Duration::from_millis(2200);
 const OVERHEAT_DURATION: Duration = Duration::from_secs(8);
+const CURSOR_PROXIMITY: f32 = 120.0;
+const CURSOR_GAZE_RADIUS: f32 = 220.0;
+const CURSOR_STATIONARY_AFTER: Duration = Duration::from_secs(12);
 
 const KONAMI_SEQ: [egui::Key; 10] = [
     egui::Key::ArrowUp,
@@ -316,6 +319,7 @@ pub struct BuddyEngine {
     sidebar_toggles: Vec<Instant>,
     tease_flips: Vec<Instant>,
     prev_pointer_offset: Option<egui::Vec2>,
+    last_pointer_moved_at: Instant,
     prev_pointer_vel: Option<egui::Vec2>,
     prev_desktop_idle: Option<Duration>,
     wordmark_hover_since: Option<Instant>,
@@ -363,6 +367,7 @@ impl BuddyEngine {
             sidebar_toggles: Vec::new(),
             tease_flips: Vec::new(),
             prev_pointer_offset: None,
+            last_pointer_moved_at: now,
             prev_pointer_vel: None,
             prev_desktop_idle: None,
             wordmark_hover_since: None,
@@ -866,20 +871,26 @@ impl BuddyEngine {
             .prev_pointer_offset
             .is_some_and(|prev| (offset - prev).length() > 1.5);
         if moved {
+            self.last_pointer_moved_at = ctx.now;
             self.wake_from_sleep(ctx.now, true);
         }
 
-        if offset.length() < 120.0 && !self.sleeping {
-            let norm = offset / 120.0;
+        let close_range = offset.length() < CURSOR_PROXIMITY;
+        let pointer_active = ctx
+            .now
+            .saturating_duration_since(self.last_pointer_moved_at)
+            <= CURSOR_STATIONARY_AFTER;
+        if self.sleeping {
+            self.gaze = egui::Vec2::ZERO;
+        } else if close_range || pointer_active {
+            let norm = offset / CURSOR_GAZE_RADIUS;
             let len = norm.length();
             self.gaze = if len > 1.0 { norm / len } else { norm };
-            if ctx.hovered {
+            if close_range && ctx.hovered {
                 self.props.adjust_curiosity(0.01);
             }
-        } else if !self.sleeping {
-            self.gaze = self.ambient_glance(ctx.now);
         } else {
-            self.gaze = egui::Vec2::ZERO;
+            self.gaze = self.ambient_glance(ctx.now);
         }
 
         self.tease_flips
@@ -1494,13 +1505,24 @@ fn paint_reconstruct_blocks(
     }
 }
 
-fn face_point(body_rect: egui::Rect, nx: f32, ny: f32, gaze: egui::Vec2, slump: f32) -> egui::Pos2 {
-    let gx = gaze.x.clamp(-1.0, 1.0) * 0.055;
-    let gy = gaze.y.clamp(-1.0, 1.0) * 0.045 + slump.clamp(0.0, 1.0) * 0.14;
+fn face_point_scaled(
+    body_rect: egui::Rect,
+    nx: f32,
+    ny: f32,
+    gaze: egui::Vec2,
+    slump: f32,
+    gaze_weight: f32,
+) -> egui::Pos2 {
+    let gx = gaze.x.clamp(-1.0, 1.0) * 0.105 * gaze_weight;
+    let gy = gaze.y.clamp(-1.0, 1.0) * 0.085 * gaze_weight + slump.clamp(0.0, 1.0) * 0.14;
     egui::pos2(
         body_rect.left() + (nx + gx).clamp(0.08, 0.92) * body_rect.width(),
         body_rect.top() + (ny + gy).clamp(0.10, 0.92) * body_rect.height(),
     )
+}
+
+fn face_point(body_rect: egui::Rect, nx: f32, ny: f32, gaze: egui::Vec2, slump: f32) -> egui::Pos2 {
+    face_point_scaled(body_rect, nx, ny, gaze, slump, 1.0)
 }
 
 fn paint_face_features(
@@ -1523,7 +1545,11 @@ fn paint_face_features(
     } else {
         paint_eyes(painter, body_rect, palette, frame, stroke, thin);
     }
-    paint_mouth(painter, body_rect, palette, frame, stroke, thin);
+    let mouth_frame = BuddyFrame {
+        gaze: frame.gaze * 0.35,
+        ..frame.clone()
+    };
+    paint_mouth(painter, body_rect, palette, &mouth_frame, stroke, thin);
 }
 
 struct FaceCtx<'a> {
@@ -2494,5 +2520,54 @@ mod tests {
         let f_idle = idle_engine.frame(t0 + Duration::from_millis(100), false, false, false);
         assert_eq!(f_idle.active_tier, PriorityTier::IdleAmbient);
         assert_eq!(f_idle.expression, BuddyExpression::Shocked);
+    }
+
+    #[test]
+    fn far_cursor_and_unfocused_desktop_pointer_drive_buddy_gaze() {
+        let t0 = Instant::now();
+        let mut engine = BuddyEngine::new(t0);
+
+        let mut mid_ctx = tick_ctx(t0 + Duration::from_secs(1));
+        mid_ctx.pointer_offset = Some(egui::vec2(110.0, 0.0));
+        engine.tick(&mid_ctx);
+        let mid_gaze = engine.frame(mid_ctx.now, false, false, false).gaze;
+        assert!((mid_gaze - egui::vec2(0.5, 0.0)).length() < 1e-4);
+
+        let right_offset = egui::vec2(900.0, 300.0);
+        let mut right_ctx = tick_ctx(t0 + Duration::from_secs(21));
+        right_ctx.pointer_offset = Some(right_offset);
+        engine.tick(&right_ctx);
+        let right_gaze = engine.frame(right_ctx.now, false, false, false).gaze;
+        let expected_right = right_offset.normalized();
+        assert!(
+            (right_gaze - expected_right).length() < 1e-4,
+            "expected gaze {expected_right:?}, got {right_gaze:?}"
+        );
+
+        let left_offset = egui::vec2(-600.0, -150.0);
+        let mut left_ctx = tick_ctx(t0 + Duration::from_secs(22));
+        left_ctx.pointer_offset = Some(left_offset);
+        engine.tick(&left_ctx);
+        let left_gaze = engine.frame(left_ctx.now, false, false, false).gaze;
+        let expected_left = left_offset.normalized();
+        assert!(
+            (left_gaze - expected_left).length() < 1e-4,
+            "expected gaze {expected_left:?}, got {left_gaze:?}"
+        );
+
+        // Stationary far cursor for > 12s falls back to ambient glance during slot >= 20.
+        let mut stale_ctx = tick_ctx(t0 + Duration::from_secs(42));
+        stale_ctx.pointer_offset = Some(left_offset);
+        engine.tick(&stale_ctx);
+        let stale_gaze = engine.frame(stale_ctx.now, false, false, false).gaze;
+        assert_ne!(stale_gaze, egui::Vec2::ZERO);
+        assert!((stale_gaze - expected_left).length() > 0.1);
+
+        // Moving the far cursor again immediately restores smooth cursor gaze.
+        let mut resumed_ctx = tick_ctx(t0 + Duration::from_secs(43));
+        resumed_ctx.pointer_offset = Some(right_offset);
+        engine.tick(&resumed_ctx);
+        let resumed_gaze = engine.frame(resumed_ctx.now, false, false, false).gaze;
+        assert!((resumed_gaze - expected_right).length() < 1e-4);
     }
 }
