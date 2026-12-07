@@ -4,6 +4,7 @@
 mod care;
 mod engine;
 mod pomodoro;
+mod system_sense;
 mod tasks;
 mod tray;
 mod ui;
