@@ -1,0 +1,3 @@
+Bundled static fonts are licensed under the SIL Open Font License 1.1:
+- Plus Jakarta Sans (tokotype/PlusJakartaSans)
+- JetBrains Mono NL Nerd Font Mono (JetBrains / Nerd Fonts)

@@ -2,6 +2,7 @@
 //! style pass, glass cards, buttons, segmented switches and painted icons.
 
 pub mod backdrop;
+pub mod fonts;
 pub mod pomodoro;
 pub mod stats;
 pub mod tasks;
