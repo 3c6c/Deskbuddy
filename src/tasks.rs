@@ -405,6 +405,37 @@ pub fn set_active(conn: &Connection, id: Option<i64>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Convert a task between `pomodoro` and `reminder`; anything unknown reads as `pomodoro`,
+/// like `add_with`. `time` is kept for reminders only, so converting to a timer clears it
+/// and a reminder may be armed without one. A reminder that was the focus target stops
+/// being one: reminders cannot host focus. Like `update`, an already-fired reminder keeps
+/// its fired state only when its time is unchanged, so re-saving the editor does not make
+/// it ring again; a new time re-arms it.
+/// # Errors
+/// `QueryReturnedNoRows` when no task with that id exists.
+pub fn set_kind(
+    conn: &Connection,
+    id: i64,
+    kind: &str,
+    time: Option<NaiveTime>,
+) -> rusqlite::Result<()> {
+    let kind = if kind == "reminder" { "reminder" } else { "pomodoro" };
+    let time = time.filter(|_| kind == "reminder").map(|t| t.format("%H:%M").to_string());
+    let changed = conn.execute(
+        "UPDATE tasks SET
+             kind = ?1,
+             remind_time = CASE WHEN ?1 = 'reminder' THEN ?2 END,
+             reminded = CASE WHEN kind = 'reminder' AND remind_time IS ?2 THEN reminded ELSE 0 END,
+             status = CASE WHEN status = 'active' AND ?1 = 'reminder' THEN 'planned' ELSE status END
+         WHERE id = ?3",
+        params![kind, time, id],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
 /// Log a focus phase. `task_id` is dropped when the task no longer exists, so history
 /// survives a deleted task instead of failing the insert.
 pub fn add_session(
@@ -1277,6 +1308,67 @@ mod tests {
         assert_eq!(reminded, 1);
         let stamp = reminded_at.expect("the fire path stamps reminded_at");
         NaiveDateTime::parse_from_str(&stamp, "%Y-%m-%dT%H:%M:%S").expect("the stamp is a local timestamp");
+    }
+
+    #[test]
+    fn converting_the_focus_target_to_a_reminder_clears_active() {
+        let conn = db();
+        let p = add(&conn, "focus me", "pomodoro").unwrap().id;
+        let other = add(&conn, "other", "pomodoro").unwrap().id;
+        set_active(&conn, Some(p)).unwrap();
+        set_kind(&conn, p, "reminder", time("09:30")).unwrap();
+        let t = get(&conn, p);
+        assert_eq!(
+            (t.kind.as_str(), t.remind_time, t.reminded, t.status.as_str()),
+            ("reminder", time("09:30"), false, "planned"),
+            "the focus target is demoted cleanly"
+        );
+        assert!(active(&conn).unwrap().is_none(), "no active target left");
+        // a conversion that concerns nothing active leaves the target alone
+        set_active(&conn, Some(other)).unwrap();
+        set_kind(&conn, p, "pomodoro", None).unwrap();
+        assert_eq!(active(&conn).unwrap().unwrap().id, other);
+    }
+
+    #[test]
+    fn converting_to_a_timer_clears_the_reminder_bits_and_back() {
+        let conn = db();
+        let r = add_with(&conn, "ring", "reminder", "call back", Some(day("2026-12-05")), time("09:00")).unwrap();
+        mark_reminded(&conn, r.id).unwrap();
+        set_kind(&conn, r.id, "pomodoro", None).unwrap();
+        let t = get(&conn, r.id);
+        assert_eq!(
+            (t.kind.as_str(), t.remind_time, t.reminded),
+            ("pomodoro", None, false),
+            "a timer never carries a reminder time"
+        );
+        assert_eq!(t.due, Some(day("2026-12-05")), "due date untouched");
+        assert_eq!(t.notes.as_str(), "call back", "notes untouched");
+        assert_eq!(due_reminders(&conn, at("2026-12-05T09:00")).unwrap().len(), 0, "it no longer fires");
+        // back to a reminder: fresh arm, the time is set again
+        set_kind(&conn, r.id, "reminder", time("10:00")).unwrap();
+        let t = get(&conn, r.id);
+        assert_eq!((t.kind.as_str(), t.remind_time, t.reminded), ("reminder", time("10:00"), false));
+        // an unknown kind reads as pomodoro, like add
+        set_kind(&conn, r.id, "nonsense", None).unwrap();
+        assert_eq!(get(&conn, r.id).kind, "pomodoro");
+    }
+
+    #[test]
+    fn resaving_a_reminder_without_changing_its_time_keeps_it_fired() {
+        let conn = db();
+        let r = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), time("09:00")).unwrap();
+        mark_reminded(&conn, r.id).unwrap();
+        set_kind(&conn, r.id, "reminder", time("09:00")).unwrap();
+        assert!(get(&conn, r.id).reminded, "same time: stays fired");
+        set_kind(&conn, r.id, "reminder", time("10:00")).unwrap();
+        assert!(!get(&conn, r.id).reminded, "new time: re-arms");
+    }
+
+    #[test]
+    fn set_kind_of_a_missing_task_is_an_error() {
+        let conn = db();
+        assert!(matches!(set_kind(&conn, 999, "reminder", None), Err(rusqlite::Error::QueryReturnedNoRows)));
     }
 
 }

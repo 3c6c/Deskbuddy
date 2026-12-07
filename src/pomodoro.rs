@@ -102,7 +102,7 @@ impl Pomodoro {
             return Vec::new();
         }
         self.state = State::Running;
-        self.begin(Phase::Focus)
+        self.begin(self.phase)
     }
 
     pub fn pause(&mut self) {
@@ -133,6 +133,36 @@ impl Pomodoro {
         match self.state {
             State::Idle => Vec::new(),
             State::Running | State::Paused => self.end_phase(false),
+        }
+    }
+
+    /// Switch the phase by hand, the way the phase picker does. Idle arms the picked phase
+    /// for `start`, silently. Paused ends the current phase the way `skip` would — an
+    /// abandoned focus starts the picked break, a cut-short break goes idle with the picked
+    /// phase armed — and picking the phase already paused in changes nothing. A running
+    /// phase is left alone: no mid-focus reconfiguration. An explicitly picked break needs
+    /// no rounds to earn it; that rule governs automatic progression only.
+    pub fn select_phase(&mut self, phase: Phase) -> Vec<Event> {
+        match self.state {
+            State::Running => Vec::new(),
+            State::Idle => {
+                self.arm(phase);
+                Vec::new()
+            }
+            State::Paused if phase == self.phase => Vec::new(),
+            State::Paused => match self.phase {
+                Phase::Focus => {
+                    let mut events = vec![self.focus_ended(false)];
+                    self.state = State::Running;
+                    events.extend(self.begin(phase));
+                    events
+                }
+                Phase::ShortBreak | Phase::LongBreak => {
+                    let events = self.end_phase(false);
+                    self.arm(phase);
+                    events
+                }
+            },
         }
     }
 
@@ -171,6 +201,12 @@ impl Pomodoro {
     }
 
     fn begin(&mut self, phase: Phase) -> Vec<Event> {
+        self.arm(phase);
+        vec![Event::PhaseStarted(phase)]
+    }
+
+    /// Arm `phase` at full length: what `start` will begin.
+    fn arm(&mut self, phase: Phase) {
         self.phase = phase;
         self.total = match phase {
             Phase::Focus => self.settings.focus,
@@ -178,7 +214,6 @@ impl Pomodoro {
             Phase::LongBreak => self.settings.long,
         };
         self.remaining = self.total;
-        vec![Event::PhaseStarted(phase)]
     }
 
     /// The current phase is over, by countdown (`completed`) or by skip. Starts whatever follows.
@@ -508,6 +543,86 @@ mod tests {
             Settings::default(),
             Settings { focus: mins(25), short: mins(5), long: mins(15), rounds: 4 }
         );
+    }
+
+    #[test]
+    fn selecting_a_phase_while_idle_arms_it_silently() {
+        let mut p = Pomodoro::new(settings());
+        assert_eq!(p.select_phase(Phase::ShortBreak), Vec::new(), "arming is silent");
+        assert_eq!(
+            (p.state(), p.phase(), p.remaining(), p.total()),
+            (State::Idle, Phase::ShortBreak, mins(5), mins(5))
+        );
+        assert_eq!(p.settings(), settings(), "settings untouched");
+        // start begins what was selected, not always the focus
+        assert_eq!(p.start(), vec![Event::PhaseStarted(Phase::ShortBreak)]);
+        assert_eq!((p.state(), p.phase(), p.remaining()), (State::Running, Phase::ShortBreak, mins(5)));
+    }
+
+    #[test]
+    fn selecting_focus_while_idle_returns_to_the_focus_arm() {
+        let mut p = Pomodoro::new(settings());
+        p.select_phase(Phase::LongBreak);
+        assert_eq!(p.select_phase(Phase::Focus), Vec::new());
+        assert_eq!((p.phase(), p.remaining(), p.total()), (Phase::Focus, mins(25), mins(25)));
+        p.start();
+        assert_eq!(p.phase(), Phase::Focus);
+    }
+
+    #[test]
+    fn an_explicit_long_break_starts_without_being_earned() {
+        // the earned-long-break rule governs automatic progression only
+        let mut p = Pomodoro::new(settings());
+        p.select_phase(Phase::LongBreak);
+        p.start();
+        assert_eq!((p.state(), p.phase(), p.remaining()), (State::Running, Phase::LongBreak, mins(15)));
+    }
+
+    #[test]
+    fn selecting_a_break_while_paused_ends_the_focus_like_a_skip() {
+        let mut p = running();
+        p.tick(mins(3) + Duration::from_secs(30));
+        p.pause();
+        assert_eq!(
+            p.select_phase(Phase::ShortBreak),
+            vec![
+                Event::FocusEnded { completed: false, seconds: 210 },
+                Event::PhaseStarted(Phase::ShortBreak)
+            ],
+            "skip's exact event pattern"
+        );
+        assert_eq!((p.state(), p.phase(), p.remaining()), (State::Running, Phase::ShortBreak, mins(5)));
+        assert_eq!(p.settings(), settings(), "settings untouched");
+    }
+
+    #[test]
+    fn selecting_focus_while_paused_in_a_break_ends_the_break_like_a_skip() {
+        let mut p = running();
+        p.tick(mins(25));
+        assert_eq!(p.phase(), Phase::ShortBreak);
+        p.pause();
+        assert_eq!(p.select_phase(Phase::Focus), vec![Event::BreakEnded(Phase::ShortBreak)]);
+        assert_eq!(
+            (p.state(), p.phase(), p.round(), p.remaining()),
+            (State::Idle, Phase::Focus, 2, mins(25)),
+            "breaks end to idle: nothing starts by itself"
+        );
+    }
+
+    #[test]
+    fn selecting_the_running_phase_changes_nothing() {
+        // conservative: no mid-focus reconfiguration while the clock runs
+        let mut p = running();
+        p.tick(mins(2));
+        assert_eq!(p.select_phase(Phase::ShortBreak), Vec::new());
+        assert_eq!(
+            (p.state(), p.phase(), p.remaining(), p.round()),
+            (State::Running, Phase::Focus, mins(23), 1)
+        );
+        // the phase already paused in is no switch either
+        p.pause();
+        assert_eq!(p.select_phase(Phase::Focus), Vec::new());
+        assert_eq!((p.state(), p.phase(), p.remaining()), (State::Paused, Phase::Focus, mins(23)));
     }
 
 }
