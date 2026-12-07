@@ -905,14 +905,14 @@ impl TasksTab {
     ) {
         let mut close = false;
         let width = drawer_width(ui.ctx().screen_rect().width());
+        let confirm_del = self.draft.as_ref().is_some_and(|d| d.confirm_delete);
+        let reserved_h = if confirm_del { 184.0 } else { 148.0 };
         let panel = egui::SidePanel::right("task-editor-drawer")
             .resizable(false)
             .exact_width(width)
             .frame(egui::Frame::none().fill(p.surface).inner_margin(16.0))
             .show_inside(ui, |ui| {
-                // the action rows below (Save/Cancel/Delete) need ~200 px: the fields
-                // scroll instead of pushing the Delete button off the drawer
-                close = self.render_editor_shell(ui, db, today, ui.available_height() - 210.0, p);
+                close = self.render_editor_shell(ui, db, today, ui.available_height() - reserved_h, p);
             });
         let rect = panel.response.rect;
         ui.painter().vline(
@@ -2978,7 +2978,7 @@ mod tests {
             texts.iter().find(|(t, _)| t == s).map(|(_, r)| *r)
         };
         let row = |title: &str| {
-            tasks::due_until(&db, today)
+            tasks::open_tasks(&db)
                 .unwrap()
                 .into_iter()
                 .find(|r| r.title == title)
@@ -3009,6 +3009,7 @@ mod tests {
         );
 
         // touching the Rounds stepper stores the explicit value
+        tab.add = "Planned".into();
         let (texts, _) = run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]);
         let rounds_r = find(&texts, "Rounds").unwrap();
         let plus = texts
@@ -3065,15 +3066,6 @@ mod tests {
         let open_editor = |tab: &mut TasksTab| {
             drop(run_tab(&ctx, wide, tab, &db, today, None, vec![]));
             let (texts, _) = run_tab(&ctx, wide, tab, &db, today, None, vec![]);
-            eprintln!(
-                "DEBUG texts={} sample={:?}",
-                texts.len(),
-                &texts
-                    .iter()
-                    .take(12)
-                    .map(|(s, _)| s.clone())
-                    .collect::<Vec<_>>()
-            );
             let title_r = texts
                 .iter()
                 .find(|(s, _)| s == "Ship the release")
