@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, Timelike};
 use eframe::egui;
 
+use crate::care::{self, Care, CareKind};
 use crate::ui::{fonts, Palette};
 
 const BLINK_CLOSE: Duration = Duration::from_millis(140);
@@ -29,6 +30,266 @@ const OVERHEAT_DURATION: Duration = Duration::from_secs(8);
 const CURSOR_PROXIMITY: f32 = 120.0;
 const CURSOR_GAZE_RADIUS: f32 = 220.0;
 const CURSOR_STATIONARY_AFTER: Duration = Duration::from_secs(12);
+/// Every this many completed focuses in a session, Buddy gets dizzy instead of happy.
+const MARATHON_EVERY: u32 = 4;
+/// How often an idle (or break) moment comes: a face, and usually a line.
+const AMBIENT_EVERY: Duration = Duration::from_secs(30);
+/// How long an idle line stays up: long enough to read without staring.
+const AMBIENT_LINE_HOLD: Duration = Duration::from_secs(6);
+
+// Line pools. The first line is the classic one; later turns rotate through the rest.
+const HELLO: &[&str] = &[
+    "Oh, you're back.",
+    "Hey. Missed you. Barely.",
+    "Ready when you are.",
+    "Good to see you.",
+    "Back at it?",
+];
+const LOCKED_IN: &[&str] = &[
+    "Locked in.",
+    "Go get it.",
+    "Quiet mode. Go.",
+    "Deep work. I'll guard.",
+    "One thing. Go.",
+];
+const FOCUS_DONE: &[&str] = &[
+    "Another one down.",
+    "Nicely done.",
+    "That counted.",
+    "Look at you go.",
+    "Solid focus.",
+    "Proud of that one.",
+];
+const ALL_DONE: &[&str] = &[
+    "WE ARE UNSTOPPABLE.",
+    "Everything. Done.",
+    "Clean slate. Wow.",
+    "List: defeated.",
+];
+const MARATHON: &[&str] = &[
+    "My head is spinning.",
+    "So much focus. Woozy.",
+    "Marathon mode. Wow.",
+];
+const FOCUS_LEFT: &[&str] = &[
+    "We were so close.",
+    "Next time, then.",
+    "Unfinished. It's ok.",
+    "Partial credit.",
+];
+const BREAK_START: &[&str] = &[
+    "Finally.",
+    "Break. Drink water.",
+    "Stretch those legs.",
+    "Go look out a window.",
+    "Earned it.",
+];
+const BREAK_END: &[&str] = &["Already?", "Back to it.", "Rested? Good.", "Once more, then."];
+const TASK_NEW: &[&str] = &[
+    "More work. Excellent.",
+    "Noted.",
+    "Another one?",
+    "Bold. I like it.",
+    "On the list.",
+];
+const TASK_DONE: &[&str] = &[
+    "Nom. Gone.",
+    "Checked off.",
+    "One less thing.",
+    "Tidy.",
+    "Satisfying, right?",
+];
+const TASK_GONE: &[&str] = &[
+    "Gone. Just like that.",
+    "Farewell, task.",
+    "Deleted. Sniff.",
+    "It had a family.",
+];
+
+/// Idle moments, in turn: faces that otherwise only show in rare situations get airtime.
+const AMBIENT: [(BuddyExpression, Option<&str>); 12] = [
+    (BuddyExpression::Shocked, Some("achoo.")),
+    (BuddyExpression::Confused, Some("Hmm. Where'd I put that?")),
+    (BuddyExpression::Curious, Some("Ooh, what's that?")),
+    (BuddyExpression::Smug, Some("Heh. Nailed it.")),
+    (BuddyExpression::Suspicious, Some("I'm watching. Kindly.")),
+    (BuddyExpression::Happy, Some("la la la.")),
+    (BuddyExpression::Curious, Some("Hm?")),
+    (BuddyExpression::Bored, Some("*taps foot*")),
+    (BuddyExpression::Glitched, Some("bzzt.")),
+    (BuddyExpression::Confused, Some("Where was I?")),
+    (BuddyExpression::Sad, Some("*sigh* Pixels are hard.")),
+    (BuddyExpression::Smug, Some("Still here.")),
+];
+
+// Idle chatter about the time of day and the task list.
+const MORNING: &[&str] = &[
+    "Morning. Water first?",
+    "Fresh day. Fresh start.",
+    "Coffee, then conquer.",
+    "Easy start. Then focus.",
+];
+const MIDDAY: &[&str] = &[
+    "Lunch soon? Eat well.",
+    "Midday. Stretch a bit.",
+    "Half the day. Nice work.",
+];
+const AFTERNOON: &[&str] = &[
+    "Afternoon slump? Walk.",
+    "Steady pace. Nice.",
+    "Snack and a sip?",
+    "Still going. Respect.",
+];
+const EVENING: &[&str] = &[
+    "Evening. Wind down soon.",
+    "Almost done for today?",
+    "Good day's work.",
+];
+const LATE: &[&str] = &[
+    "It's late. Rest soon.",
+    "Sleep is productive too.",
+    "Screens off soon?",
+];
+const ALL_CLEAR: &[&str] = &["All clear. Enjoy it.", "Nothing pending. Nice.", "Empty list. Bliss."];
+
+/// Every line Buddy can say from a pool, for the fits-the-slot test.
+#[cfg(test)]
+pub const ALL_POOLS: [&[&str]; 17] = [
+    HELLO, LOCKED_IN, FOCUS_DONE, ALL_DONE, MARATHON, FOCUS_LEFT, BREAK_START, BREAK_END,
+    TASK_NEW, TASK_DONE, TASK_GONE, MORNING, MIDDAY, AFTERNOON, EVENING, LATE, ALL_CLEAR,
+];
+
+/// The time-of-day pool and Buddy's face for it.
+fn day_pool(hour: u32) -> (&'static [&'static str], BuddyExpression) {
+    match hour {
+        5..=10 => (MORNING, BuddyExpression::Happy),
+        11..=13 => (MIDDAY, BuddyExpression::Curious),
+        14..=17 => (AFTERNOON, BuddyExpression::Smug),
+        18..=21 => (EVENING, BuddyExpression::Neutral),
+        _ => (LATE, BuddyExpression::Exhausted),
+    }
+}
+
+/// A line about the open task count, `None` for an empty list (that one has a pool).
+fn tasks_line(open: i64) -> Option<(BuddyExpression, String)> {
+    match open {
+        ..=0 => None,
+        1 => Some((BuddyExpression::Happy, "One left. Easy.".to_owned())),
+        2..=3 => Some((BuddyExpression::Happy, format!("{open} left. Very doable."))),
+        _ => Some((BuddyExpression::Focused, format!("{open} to go. One at a time."))),
+    }
+}
+
+/// The settings key holding the comma-separated keys of found [`Secret`]s.
+pub const SECRETS_KEY: &str = "buddy_secrets";
+
+/// Easter eggs Buddy reports when found, so Settings can list them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Secret {
+    Poke,
+    Spin,
+    Bite,
+    Squish,
+    Snack,
+    Help,
+    CheatCode,
+    UnderTheHood,
+    NightOwl,
+    PartyHat,
+}
+
+impl Secret {
+    pub const ALL: [Secret; 10] = [
+        Secret::Poke,
+        Secret::Spin,
+        Secret::Bite,
+        Secret::Squish,
+        Secret::Snack,
+        Secret::Help,
+        Secret::CheatCode,
+        Secret::UnderTheHood,
+        Secret::NightOwl,
+        Secret::PartyHat,
+    ];
+
+    /// Stable storage key.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Secret::Poke => "poke",
+            Secret::Spin => "spin",
+            Secret::Bite => "bite",
+            Secret::Squish => "squish",
+            Secret::Snack => "snack",
+            Secret::Help => "help",
+            Secret::CheatCode => "cheat",
+            Secret::UnderTheHood => "debug",
+            Secret::NightOwl => "night",
+            Secret::PartyHat => "party",
+        }
+    }
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Secret::Poke => "Not a button",
+            Secret::Spin => "Spin cycle",
+            Secret::Bite => "Nom",
+            Secret::Squish => "Personal space",
+            Secret::Snack => "Snack time",
+            Secret::Help => "HELP!",
+            Secret::CheatCode => "Cheat code",
+            Secret::UnderTheHood => "Under the hood",
+            Secret::NightOwl => "Night owl",
+            Secret::PartyHat => "Party hat",
+        }
+    }
+
+    /// What to try, shown while the secret is still undiscovered.
+    #[must_use]
+    pub fn hint(self) -> &'static str {
+        match self {
+            Secret::Poke => "Buddy's patience for pokes has a limit.",
+            Secret::Spin => "Click Buddy. Faster. Five times faster.",
+            Secret::Bite => "Wiggle the cursor back and forth over Buddy.",
+            Secret::Squish => "Collapse and expand the sidebar, quickly.",
+            Secret::Snack => "Buddy thinks the logo looks tasty.",
+            Secret::Help => "Once Buddy is chewing the logo, don't help.",
+            Secret::CheatCode => "A classic code. Up, up, down, down…",
+            Secret::UnderTheHood => "Ctrl + Alt + the first letter of Buddy.",
+            Secret::NightOwl => "Keep Buddy up past midnight.",
+            Secret::PartyHat => "Come back on the first day of April.",
+        }
+    }
+
+    /// Whether this secret is in the stored comma-separated `found` list.
+    #[must_use]
+    pub fn is_in(self, found: &str) -> bool {
+        found.split(',').any(|k| k == self.key())
+    }
+}
+
+/// The `n`th break care line: only the get-up kinds (water, eyes, moving, breathing).
+fn break_care(n: usize) -> Care {
+    let pool: Vec<Care> = care::MESSAGES
+        .iter()
+        .copied()
+        .filter(|(k, _)| matches!(k, CareKind::Water | CareKind::Eyes | CareKind::Move | CareKind::Breath))
+        .collect();
+    pool.get((n * 7) % pool.len().max(1)).copied().unwrap_or(care::MESSAGES[0])
+}
+
+/// Buddy's face for a care line.
+fn care_face(kind: CareKind) -> BuddyExpression {
+    match kind {
+        CareKind::Water => BuddyExpression::Happy,
+        CareKind::Eyes => BuddyExpression::Curious,
+        CareKind::Posture => BuddyExpression::Suspicious,
+        CareKind::Move => BuddyExpression::Exhausted,
+        CareKind::Breath => BuddyExpression::Sleeping,
+        CareKind::Mind => BuddyExpression::Smug,
+    }
+}
 
 const KONAMI_SEQ: [egui::Key; 10] = [
     egui::Key::ArrowUp,
@@ -230,6 +491,12 @@ pub enum BuddyAppEvent {
     ThemeChanged,
     SettingsOpened,
     AppClosing,
+    /// A task was deleted (not completed).
+    TaskDeleted,
+    /// A focus phase ended early: reset, skipped or quit.
+    FocusAbandoned,
+    /// A care nudge is due: Buddy says it with a matching face.
+    CareNudge(Care),
 }
 
 /// Local desktop/system sensor events fed into [`BuddyEngine::apply_system_event`].
@@ -251,6 +518,8 @@ pub struct BuddyTickContext {
     pub hovered: bool,
     pub wordmark_hovered: bool,
     pub reduced_motion: bool,
+    /// Open tasks, when known: idle chatter mentions them.
+    pub open_tasks: Option<i64>,
 }
 
 /// Resolved visual frame consumed by [`paint_buddy`] and [`render_dialogue_slot`].
@@ -326,6 +595,14 @@ pub struct BuddyEngine {
     konami_progress: usize,
     next_ambient_micro: Instant,
     ambient_micro_idx: usize,
+    /// Ambient moments so far: they take turns between care, context and quirky faces.
+    ambient_count: usize,
+    /// Next turn per line pool, keyed by the pool's first line.
+    line_turns: std::collections::HashMap<&'static str, usize>,
+    /// Focuses completed since start, for the marathon dizzy spell.
+    focus_completions: u32,
+    /// Secrets found since the app last collected them.
+    discovered: Vec<Secret>,
 }
 
 impl Default for BuddyEngine {
@@ -372,8 +649,12 @@ impl BuddyEngine {
             prev_desktop_idle: None,
             wordmark_hover_since: None,
             konami_progress: 0,
-            next_ambient_micro: now + Duration::from_secs(70),
+            next_ambient_micro: now + AMBIENT_EVERY,
             ambient_micro_idx: 0,
+            ambient_count: 0,
+            line_turns: std::collections::HashMap::new(),
+            focus_completions: 0,
+            discovered: Vec::new(),
         }
     }
 
@@ -389,34 +670,52 @@ impl BuddyEngine {
         self.debug_open
     }
 
+    /// The secrets found since the last call, for the app to store and announce.
+    pub fn take_discoveries(&mut self) -> Vec<Secret> {
+        std::mem::take(&mut self.discovered)
+    }
+
+    fn discover(&mut self, secret: Secret) {
+        if !self.discovered.contains(&secret) {
+            self.discovered.push(secret);
+        }
+    }
+
+    /// The next line of `pool`: the classic first line first, then the rest in turn.
+    fn line(&mut self, pool: &'static [&'static str]) -> &'static str {
+        let Some(&first) = pool.first() else {
+            return "";
+        };
+        let turn = self.line_turns.entry(first).or_insert(0);
+        let line = pool[*turn % pool.len()];
+        *turn += 1;
+        line
+    }
+
     /// Handles an application lifecycle or user action event.
     pub fn on_app_event(&mut self, ev: BuddyAppEvent, now: Instant) {
         self.wake_from_sleep(now, false);
         match ev {
-            BuddyAppEvent::AppStarted => self.set_reaction(
-                PriorityTier::AppState,
-                BuddyExpression::Neutral,
-                Some("Oh, you're back."),
-                now,
-                Duration::from_secs(4),
-            ),
+            BuddyAppEvent::AppStarted => {
+                let line = self.line(HELLO);
+                self.set_reaction(
+                    PriorityTier::AppState,
+                    BuddyExpression::Neutral,
+                    Some(line),
+                    now,
+                    Duration::from_secs(4),
+                );
+            }
             BuddyAppEvent::FocusStarted
             | BuddyAppEvent::TimerResumed
             | BuddyAppEvent::TimerPaused
             | BuddyAppEvent::FocusCompleted { .. }
             | BuddyAppEvent::BreakStarted
-            | BuddyAppEvent::BreakEnded => self.handle_timer_app_event(ev, now),
-            BuddyAppEvent::TaskCreated => {
-                self.props.adjust_irritation(0.05);
-                self.set_reaction(
-                    PriorityTier::AppState,
-                    BuddyExpression::Suspicious,
-                    Some("More work. Excellent."),
-                    now,
-                    Duration::from_secs(4),
-                );
-            }
-            BuddyAppEvent::TaskCompleted { all_done } => self.handle_task_completed(all_done, now),
+            | BuddyAppEvent::BreakEnded
+            | BuddyAppEvent::FocusAbandoned => self.handle_timer_app_event(ev, now),
+            BuddyAppEvent::TaskCreated
+            | BuddyAppEvent::TaskDeleted
+            | BuddyAppEvent::TaskCompleted { .. } => self.handle_task_event(ev, now),
             BuddyAppEvent::ReminderTriggered => {
                 self.eating = None;
                 self.props.adjust_curiosity(0.15);
@@ -464,6 +763,13 @@ impl BuddyEngine {
                 now,
                 Duration::from_secs(4),
             ),
+            BuddyAppEvent::CareNudge((kind, line)) => self.set_reaction(
+                PriorityTier::AppState,
+                care_face(kind),
+                Some(line),
+                now,
+                Duration::from_secs(8),
+            ),
         }
     }
 
@@ -472,10 +778,11 @@ impl BuddyEngine {
             BuddyAppEvent::FocusStarted | BuddyAppEvent::TimerResumed => {
                 self.eating = None;
                 self.props.adjust_mood(0.05);
+                let line = self.line(LOCKED_IN);
                 self.set_reaction(
                     PriorityTier::CriticalTimer,
                     BuddyExpression::Focused,
-                    Some("Locked in."),
+                    Some(line),
                     now,
                     Duration::from_secs(4),
                 );
@@ -493,21 +800,36 @@ impl BuddyEngine {
             BuddyAppEvent::BreakStarted => {
                 self.props.adjust_energy(0.10);
                 self.props.adjust_mood(0.10);
+                let line = self.line(BREAK_START);
                 self.set_reaction(
                     PriorityTier::AppState,
                     BuddyExpression::Happy,
-                    Some("Finally."),
+                    Some(line),
                     now,
                     Duration::from_secs(4),
                 );
             }
-            BuddyAppEvent::BreakEnded => self.set_reaction(
-                PriorityTier::AppState,
-                BuddyExpression::Suspicious,
-                Some("Already?"),
-                now,
-                Duration::from_secs(4),
-            ),
+            BuddyAppEvent::BreakEnded => {
+                let line = self.line(BREAK_END);
+                self.set_reaction(
+                    PriorityTier::AppState,
+                    BuddyExpression::Suspicious,
+                    Some(line),
+                    now,
+                    Duration::from_secs(4),
+                );
+            }
+            BuddyAppEvent::FocusAbandoned => {
+                self.props.adjust_mood(-0.05);
+                let line = self.line(FOCUS_LEFT);
+                self.set_reaction(
+                    PriorityTier::AppState,
+                    BuddyExpression::Sad,
+                    Some(line),
+                    now,
+                    Duration::from_secs(4),
+                );
+            }
             _ => {}
         }
     }
@@ -515,26 +837,55 @@ impl BuddyEngine {
     fn handle_focus_completed(&mut self, all_tasks_done: bool, now: Instant) {
         self.props.adjust_energy(-0.12);
         self.props.adjust_mood(0.18);
-        let speech = if all_tasks_done {
-            "WE ARE UNSTOPPABLE."
+        self.focus_completions += 1;
+        let marathon = self.focus_completions.is_multiple_of(MARATHON_EVERY);
+        let (expr, speech) = if all_tasks_done {
+            (BuddyExpression::Happy, self.line(ALL_DONE))
+        } else if marathon {
+            self.dizzy_until = Some(now + DIZZY_DURATION);
+            (BuddyExpression::Dizzy, self.line(MARATHON))
         } else {
-            "Another one down."
+            (BuddyExpression::Happy, self.line(FOCUS_DONE))
         };
         self.set_reaction(
             PriorityTier::CriticalTimer,
-            BuddyExpression::Happy,
+            expr,
             Some(speech),
             now,
             Duration::from_secs(5),
         );
     }
 
+    fn handle_task_event(&mut self, ev: BuddyAppEvent, now: Instant) {
+        let (expr, line) = match ev {
+            BuddyAppEvent::TaskCompleted { all_done } => {
+                return self.handle_task_completed(all_done, now);
+            }
+            BuddyAppEvent::TaskCreated => {
+                self.props.adjust_irritation(0.05);
+                (BuddyExpression::Suspicious, self.line(TASK_NEW))
+            }
+            BuddyAppEvent::TaskDeleted => {
+                self.props.adjust_mood(-0.04);
+                (BuddyExpression::Sad, self.line(TASK_GONE))
+            }
+            _ => return,
+        };
+        self.set_reaction(
+            PriorityTier::AppState,
+            expr,
+            Some(line),
+            now,
+            Duration::from_secs(4),
+        );
+    }
+
     fn handle_task_completed(&mut self, all_done: bool, now: Instant) {
         self.props.adjust_mood(0.12);
         let (expr, speech) = if all_done {
-            (BuddyExpression::Happy, "WE ARE UNSTOPPABLE.")
+            (BuddyExpression::Happy, self.line(ALL_DONE))
         } else {
-            (BuddyExpression::Smug, "Nom. Gone.")
+            (BuddyExpression::Smug, self.line(TASK_DONE))
         };
         self.set_reaction(
             PriorityTier::AppState,
@@ -556,7 +907,11 @@ impl BuddyEngine {
             BuddySystemEvent::BatteryLow(pct) => {
                 self.props.adjust_energy(-0.25);
                 self.props.adjust_mood(-0.10);
-                (BuddyExpression::Exhausted, format!("Down to {pct}%."))
+                if pct <= 5 {
+                    (BuddyExpression::Screaming, format!("{pct}%! PLUG ME IN!"))
+                } else {
+                    (BuddyExpression::Exhausted, format!("Down to {pct}%."))
+                }
             }
             BuddySystemEvent::WokeFromSuspend => {
                 self.wake_from_sleep(now, true);
@@ -622,6 +977,7 @@ impl BuddyEngine {
             self.click_times.clear();
             self.props.adjust_irritation(0.20);
             self.dizzy_until = Some(now + DIZZY_DURATION);
+            self.discover(Secret::Spin);
             self.set_reaction(
                 PriorityTier::DirectInteraction,
                 BuddyExpression::Dizzy,
@@ -634,6 +990,7 @@ impl BuddyEngine {
 
         if self.click_times.len() >= 3 {
             self.props.adjust_irritation(0.14);
+            self.discover(Secret::Poke);
             self.set_reaction(
                 PriorityTier::DirectInteraction,
                 BuddyExpression::Angry,
@@ -689,6 +1046,7 @@ impl BuddyEngine {
         }
         if self.eating.is_none() {
             self.eating = Some(EatPhase::Stretch(now));
+            self.discover(Secret::Snack);
         }
     }
 
@@ -702,6 +1060,7 @@ impl BuddyEngine {
         if self.sidebar_toggles.len() >= 3 && !reduced_motion {
             self.sidebar_toggles.clear();
             self.squish_until = Some(now + SQUISH_DURATION);
+            self.discover(Secret::Squish);
             self.set_reaction(
                 PriorityTier::DirectInteraction,
                 BuddyExpression::Shocked,
@@ -717,6 +1076,9 @@ impl BuddyEngine {
         self.wake_from_sleep(now, false);
         if modifiers.ctrl && modifiers.alt && key == egui::Key::B {
             self.debug_open = !self.debug_open;
+            if self.debug_open {
+                self.discover(Secret::UnderTheHood);
+            }
             return;
         }
         if modifiers.ctrl || modifiers.alt || modifiers.command {
@@ -728,6 +1090,7 @@ impl BuddyEngine {
                 self.konami_progress = 0;
                 self.konami_glitch_until = Some(now + KONAMI_GLITCH_DURATION);
                 self.shades_until = Some(now + KONAMI_GLITCH_DURATION + KONAMI_SHADES_DURATION);
+                self.discover(Secret::CheatCode);
                 self.set_reaction(
                     PriorityTier::StuntOrEgg,
                     BuddyExpression::Smug,
@@ -819,6 +1182,7 @@ impl BuddyEngine {
         match phase {
             EatPhase::Stretch(start) if now.saturating_duration_since(start) >= EAT_STRETCH => {
                 self.eating = Some(EatPhase::Stuck(now));
+                self.discover(Secret::Help);
             }
             EatPhase::Stuck(since) if now.saturating_duration_since(since) >= EAT_STUCK_LIMIT => {
                 self.eating = Some(EatPhase::Shrink(now));
@@ -838,10 +1202,15 @@ impl BuddyEngine {
     }
 
     fn update_calendar_and_midnight(&mut self, ctx: &BuddyTickContext) {
-        self.party_hat = ctx.local_now.month() == 4 && ctx.local_now.day() == 1;
+        let party_hat = ctx.local_now.month() == 4 && ctx.local_now.day() == 1;
+        if party_hat && !self.party_hat {
+            self.discover(Secret::PartyHat);
+        }
+        self.party_hat = party_hat;
         let is_midnight = ctx.local_now.hour() < 4;
         if is_midnight && !ctx.focus_running && !self.midnight_notified {
             self.midnight_notified = true;
+            self.discover(Secret::NightOwl);
             self.props.adjust_energy(-0.10);
             self.set_reaction(
                 PriorityTier::DesktopSystem,
@@ -916,6 +1285,7 @@ impl BuddyEngine {
             self.tease_flips.clear();
             self.props.adjust_irritation(0.35);
             self.bite_until = Some(ctx.now + BITE_DURATION);
+            self.discover(Secret::Bite);
             self.set_reaction(
                 PriorityTier::DirectInteraction,
                 BuddyExpression::Shocked,
@@ -997,8 +1367,7 @@ impl BuddyEngine {
     }
 
     fn update_ambient_micro(&mut self, ctx: &BuddyTickContext) {
-        if ctx.break_running
-            || ctx.paused
+        if ctx.paused
             || self.sleeping
             || self.yawn_started.is_some()
             || self.wake_stretch_until.is_some_and(|u| ctx.now < u)
@@ -1008,20 +1377,64 @@ impl BuddyEngine {
         if self.eating.is_some() || ctx.now < self.next_ambient_micro {
             return;
         }
-        self.ambient_micro_idx = (self.ambient_micro_idx + 1) % 3;
-        self.next_ambient_micro = ctx.now + Duration::from_secs(65);
-        let (expr, line) = match self.ambient_micro_idx {
-            0 => (BuddyExpression::Shocked, Some("achoo.")),
-            1 => (BuddyExpression::Confused, None),
-            _ => (BuddyExpression::Curious, None),
+        self.next_ambient_micro = ctx.now + AMBIENT_EVERY;
+        self.ambient_count += 1;
+        let n = self.ambient_count;
+        if ctx.break_running {
+            // the break is the care moment: get up, drink, look away, breathe. AppState,
+            // so the line shows over the break's resting face
+            let (kind, line) = break_care(n);
+            self.set_reaction(
+                PriorityTier::AppState,
+                care_face(kind),
+                Some(line),
+                ctx.now,
+                AMBIENT_LINE_HOLD,
+            );
+            return;
+        }
+        let (expr, line): (BuddyExpression, Option<String>) = match n % 3 {
+            0 => {
+                // a stride coprime with the list's length walks every care line, mixed kinds
+                let (kind, line) = care::MESSAGES[(n / 3 * 7) % care::MESSAGES.len()];
+                (care_face(kind), Some(line.to_owned()))
+            }
+            1 => {
+                let (expr, line) = self.context_line(ctx, n);
+                (expr, Some(line))
+            }
+            _ => {
+                self.ambient_micro_idx = (self.ambient_micro_idx + 1) % AMBIENT.len();
+                let (expr, line) = AMBIENT[self.ambient_micro_idx];
+                (expr, line.map(str::to_owned))
+            }
         };
-        self.set_reaction(
-            PriorityTier::IdleAmbient,
-            expr,
-            line,
-            ctx.now,
-            Duration::from_millis(1600),
-        );
+        // a line needs time to be read; a face alone is a quick flicker
+        let hold = if line.is_some() {
+            AMBIENT_LINE_HOLD
+        } else {
+            Duration::from_millis(1600)
+        };
+        self.set_reaction(PriorityTier::IdleAmbient, expr, line.as_deref(), ctx.now, hold);
+    }
+
+    /// Idle chatter about the day: the time of day, or (every other turn) the task list.
+    fn context_line(&mut self, ctx: &BuddyTickContext, n: usize) -> (BuddyExpression, String) {
+        if (n / 3).is_multiple_of(2) {
+            match ctx.open_tasks {
+                Some(open) if open <= 0 => {
+                    return (BuddyExpression::Smug, self.line(ALL_CLEAR).to_owned());
+                }
+                Some(open) => {
+                    if let Some(hit) = tasks_line(open) {
+                        return hit;
+                    }
+                }
+                None => {}
+            }
+        }
+        let (pool, expr) = day_pool(ctx.local_now.hour());
+        (expr, self.line(pool).to_owned())
     }
 
     fn wake_from_sleep(&mut self, now: Instant, allow_stretch: bool) {
@@ -1032,7 +1445,7 @@ impl BuddyEngine {
         self.bored_notified = false;
         self.last_activity = now;
         if was_asleep {
-            self.next_ambient_micro = now + Duration::from_secs(65);
+            self.next_ambient_micro = now + AMBIENT_EVERY;
             if allow_stretch && !self.reduced_motion {
                 self.wake_stretch_until = Some(now + WAKE_STRETCH_DURATION);
             }
@@ -1938,6 +2351,30 @@ fn paint_overlays(
     }
 }
 
+/// Buddy's line as a small bubble at `at` (its top-left), over the content: for the
+/// compact sidebar, which has no room for the dialogue slot.
+pub fn render_speech_bubble(ctx: &egui::Context, at: egui::Pos2, palette: &Palette, line: &str) {
+    egui::Area::new(egui::Id::new("buddy-speech-bubble"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(at)
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(palette.elevated)
+                .stroke(egui::Stroke::new(1.0_f32, palette.border))
+                .rounding(6.0)
+                .inner_margin(egui::Margin::symmetric(9.0, 5.0))
+                .show(ui, |ui| {
+                    ui.set_max_width(220.0);
+                    ui.label(
+                        egui::RichText::new(line)
+                            .font(fonts::sans(500, 12.0))
+                            .color(palette.fg),
+                    );
+                });
+        });
+}
+
 /// Renders Buddy's dry borderless typographic dialogue subline.
 pub fn render_dialogue_slot(ui: &mut egui::Ui, palette: &Palette, speech: Option<&str>) {
     let text = speech.unwrap_or("");
@@ -2029,7 +2466,140 @@ mod tests {
             hovered: false,
             wordmark_hovered: false,
             reduced_motion: false,
+            open_tasks: None,
         }
+    }
+
+    #[test]
+    fn every_line_fits_the_one_line_speech_slot() {
+        // the expanded sidebar is 208 px with 10 px padding a side
+        const SLOT_W: f32 = 188.0;
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        drop(ctx.run(egui::RawInput::default(), |_| {}));
+        let pools = ALL_POOLS.iter().flat_map(|p| p.iter().copied());
+        let ambient = AMBIENT.iter().filter_map(|(_, line)| *line);
+        let care_lines = care::MESSAGES.iter().map(|(_, line)| *line);
+        for line in pools.chain(ambient).chain(care_lines) {
+            let w = ctx.fonts(|f| {
+                f.layout_no_wrap(line.to_owned(), fonts::sans(400, 12.0), egui::Color32::WHITE)
+                    .size()
+                    .x
+            });
+            assert!(w <= SLOT_W, "{line:?} is {w:.0} px, wider than the {SLOT_W} px slot");
+        }
+    }
+
+    #[test]
+    fn everyday_moments_show_the_rare_faces_and_care_lines() {
+        let t0 = Instant::now();
+        let mut b = BuddyEngine::new(t0);
+        b.on_app_event(BuddyAppEvent::TaskDeleted, t0);
+        let f = b.frame(t0, false, false, false);
+        assert_eq!(f.expression, BuddyExpression::Sad);
+        assert_eq!(f.speech.as_deref(), Some(TASK_GONE[0]));
+
+        let t1 = t0 + Duration::from_secs(10);
+        b.on_app_event(BuddyAppEvent::CareNudge((CareKind::Water, "Drink some water.")), t1);
+        let f = b.frame(t1, false, false, false);
+        assert_eq!(f.expression, BuddyExpression::Happy);
+        assert_eq!(f.speech.as_deref(), Some("Drink some water."));
+
+        let t2 = t1 + Duration::from_secs(10);
+        b.apply_system_event(BuddySystemEvent::BatteryLow(4), t2);
+        assert_eq!(b.frame(t2, false, false, false).expression, BuddyExpression::Screaming);
+
+        // every fourth focus of a session is a marathon: dizzy, not happy
+        let mut faces = Vec::new();
+        for i in 1..=4 {
+            let t = t2 + Duration::from_secs(10 * i);
+            b.on_app_event(BuddyAppEvent::FocusCompleted { all_tasks_done: false }, t);
+            faces.push(b.frame(t, false, false, false).expression);
+        }
+        use BuddyExpression::{Dizzy, Happy};
+        assert_eq!(faces, [Happy, Happy, Happy, Dizzy]);
+    }
+
+    #[test]
+    fn lines_rotate_through_the_pool_starting_with_the_classic() {
+        let mut b = BuddyEngine::new(Instant::now());
+        let said: Vec<_> = (0..LOCKED_IN.len() + 1).map(|_| b.line(LOCKED_IN)).collect();
+        assert_eq!(said[..LOCKED_IN.len()], *LOCKED_IN, "each line once, in order");
+        assert_eq!(said[LOCKED_IN.len()], LOCKED_IN[0], "then around again");
+    }
+
+    #[test]
+    fn idle_moments_take_turns_between_care_context_and_rare_faces() {
+        let t0 = Instant::now();
+        let mut b = BuddyEngine::new(t0);
+        let (mut faces, mut lines) = (Vec::new(), Vec::new());
+        for i in 0..60_u32 {
+            let now = t0 + (AMBIENT_EVERY + Duration::from_secs(1)) * (i + 1);
+            let mut ctx = tick_ctx(now); // 14:00
+            ctx.desktop_idle = Some(Duration::ZERO); // the user is around: no sleep
+            ctx.open_tasks = Some(3);
+            b.last_activity = now;
+            b.tick(&ctx);
+            let f = b.frame(now, false, false, false);
+            faces.push(f.expression);
+            lines.extend(f.speech);
+        }
+        for rare in [BuddyExpression::Glitched, BuddyExpression::Sad, BuddyExpression::Exhausted] {
+            assert!(faces.contains(&rare), "{rare:?} gets idle airtime");
+        }
+        let care_said = lines
+            .iter()
+            .filter(|l| care::MESSAGES.iter().any(|(_, m)| m == l))
+            .count();
+        assert_eq!(care_said, 20, "every third idle moment is care");
+        assert!(lines.iter().any(|l| l == "3 left. Very doable."), "the task list");
+        assert!(lines.iter().any(|l| AFTERNOON.contains(&l.as_str())), "the time of day");
+        assert_eq!(lines.len(), 60, "every idle moment speaks");
+    }
+
+    #[test]
+    fn breaks_get_get_up_care_lines_over_the_resting_face() {
+        let t0 = Instant::now();
+        let mut b = BuddyEngine::new(t0);
+        let now = t0 + AMBIENT_EVERY + Duration::from_secs(1);
+        let mut ctx = tick_ctx(now);
+        ctx.break_running = true;
+        b.tick(&ctx);
+        let f = b.frame(now, false, true, false);
+        let line = f.speech.expect("Buddy talks during the break");
+        let kind = care::MESSAGES.iter().find(|(_, m)| *m == line).map(|(k, _)| *k);
+        assert!(
+            matches!(kind, Some(CareKind::Water | CareKind::Eyes | CareKind::Move | CareKind::Breath)),
+            "{line:?} is a get-up line"
+        );
+    }
+
+    #[test]
+    fn task_lines_fit_the_slot_for_any_realistic_count() {
+        for open in [1, 3, 99] {
+            let (_, line) = tasks_line(open).unwrap();
+            assert!(line.len() <= 26, "{line:?}");
+        }
+        assert!(tasks_line(0).is_none());
+    }
+
+    #[test]
+    fn secrets_are_reported_once_and_stored_by_key() {
+        let t0 = Instant::now();
+        let mut b = BuddyEngine::new(t0);
+        for i in 0..3 {
+            b.on_buddy_click(t0 + Duration::from_millis(100 * i));
+        }
+        assert_eq!(b.take_discoveries(), [Secret::Poke]);
+        assert!(b.take_discoveries().is_empty(), "drained");
+        b.on_key_sequence(egui::Key::B, egui::Modifiers::CTRL | egui::Modifiers::ALT, t0);
+        assert_eq!(b.take_discoveries(), [Secret::UnderTheHood]);
+
+        assert!(Secret::Poke.is_in("spin,poke"));
+        assert!(!Secret::Poke.is_in("pokey"));
+        assert!(!Secret::Poke.is_in(""));
+        let keys: std::collections::HashSet<_> = Secret::ALL.iter().map(|s| s.key()).collect();
+        assert_eq!(keys.len(), Secret::ALL.len(), "keys are unique");
     }
 
     #[test]

@@ -153,6 +153,8 @@ struct App {
     cached_active: Option<tasks::Task>,
     /// The `dnd` setting, re-read only after a DB write.
     dnd_enabled: bool,
+    /// The user's interface size in percent, re-read only after a DB write.
+    ui_scale_pct: i64,
 }
 
 impl App {
@@ -235,6 +237,7 @@ impl App {
             db_seen: None,
             cached_active: None,
             dnd_enabled: true,
+            ui_scale_pct: 100,
         })
     }
 
@@ -268,6 +271,9 @@ impl App {
                             BuddyAppEvent::FocusCompleted { all_tasks_done },
                             Instant::now(),
                         );
+                    } else if pomodoro::loggable(completed, seconds) {
+                        self.buddy
+                            .on_app_event(BuddyAppEvent::FocusAbandoned, Instant::now());
                     }
                 }
                 // a break starting: the focus that just ended is what this announces,
@@ -441,6 +447,29 @@ impl App {
         tasks::active(&self.db).ok().flatten()
     }
 
+    /// Stores secrets Buddy reports as found, announcing each one the first time.
+    fn record_secrets(&mut self) {
+        for secret in self.buddy.take_discoveries() {
+            let mut found =
+                tasks::get_setting(&self.db, ui::buddy::SECRETS_KEY).unwrap_or_default();
+            if secret.is_in(&found) {
+                continue;
+            }
+            if !found.is_empty() {
+                found.push(',');
+            }
+            found.push_str(secret.key());
+            match tasks::set_setting(&self.db, ui::buddy::SECRETS_KEY, &found) {
+                Ok(()) => self.toasts.push(
+                    format!("Secret found: {} (see Settings)", secret.name()),
+                    ui::toast::ToastKind::Info,
+                    None,
+                ),
+                Err(e) => self.db_error = Some(format!("secret not saved: {e}")),
+            }
+        }
+    }
+
     /// Re-reads what frames render from the DB, only when a write happened since the
     /// last read: a key compare per frame instead of queries per frame.
     fn refresh_db_cache(&mut self) {
@@ -455,6 +484,45 @@ impl App {
         self.db_seen = Some(rev);
         self.cached_active = self.active_task();
         self.dnd_enabled = tasks::get_setting(&self.db, "dnd").as_deref() != Some("off");
+        self.ui_scale_pct = ui::settings::ui_scale_pct(&self.db);
+    }
+
+    /// Zooms the UI to fit the window (see [`fit_zoom`]) times the user's interface size.
+    fn apply_zoom(&self, ctx: &egui::Context) {
+        let native = ctx.native_pixels_per_point().unwrap_or(1.0).max(0.1);
+        // the window in native points: independent of the zoom being set, so no feedback
+        let size = ctx.screen_rect().size() * ctx.pixels_per_point() / native;
+        let zoom = fit_zoom(size.x, size.y, self.ui_scale_pct as f32 / 100.0);
+        if (ctx.zoom_factor() - zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(zoom);
+        }
+    }
+
+    /// Ctrl + / Ctrl - / Ctrl 0: the interface size, stored like the Settings stepper.
+    fn handle_zoom_keys(&mut self, ctx: &egui::Context) {
+        let pressed = |keys: &[egui::Key]| {
+            ctx.input_mut(|i| {
+                keys.iter()
+                    .any(|&k| i.consume_key(egui::Modifiers::COMMAND, k))
+            })
+        };
+        let pct = self.ui_scale_pct;
+        let next = if pressed(&[egui::Key::Plus, egui::Key::Equals]) {
+            ui::settings::step_ui_scale(pct, true)
+        } else if pressed(&[egui::Key::Minus]) {
+            ui::settings::step_ui_scale(pct, false)
+        } else if pressed(&[egui::Key::Num0]) {
+            100
+        } else {
+            return;
+        };
+        if next == pct {
+            return;
+        }
+        match tasks::set_setting(&self.db, ui::settings::UI_SCALE_KEY, &next.to_string()) {
+            Ok(()) => self.ui_scale_pct = next,
+            Err(e) => self.db_error = Some(format!("interface size not saved: {e}")),
+        }
     }
 
     fn log_session(&mut self, task: Option<i64>, started: &str, seconds: i64, completed: bool) {
@@ -524,7 +592,10 @@ impl App {
             self.nudger.suppress();
             return;
         }
-        if let Some(message) = self.nudger.tick(elapsed, self.idle(), care::random()) {
+        if let Some(nudge) = self.nudger.tick(elapsed, self.idle(), care::random()) {
+            let message = nudge.1;
+            self.buddy
+                .on_app_event(BuddyAppEvent::CareNudge(nudge), Instant::now());
             if !spawn_reaped(
                 "notify-send",
                 &[
@@ -747,8 +818,14 @@ impl App {
             if response.clicked() {
                 self.buddy.on_buddy_click(now);
             }
-            if let Some(ref line) = frame.speech {
-                response.on_hover_text(line);
+            if let Some(line) = frame.speech.as_deref() {
+                // no dialogue slot in the narrow sidebar: Buddy speaks in a bubble beside it
+                ui::buddy::render_speech_bubble(
+                    ui.ctx(),
+                    egui::pos2(rect.right() + 14.0, rect.top() + 4.0),
+                    palette,
+                    line,
+                );
             }
             frame_out = Some(frame);
         });
@@ -936,6 +1013,7 @@ impl App {
             hovered: buddy_hovered,
             wordmark_hovered: self.wordmark_hovered,
             reduced_motion: self.reduced_motion,
+            open_tasks: self.prev_task_counts.map(|(open, _)| open),
         });
         self.buddy.frame(now, focus_running, break_running, paused)
     }
@@ -1059,6 +1137,8 @@ impl App {
             self.unwind_escape(ctx);
             return;
         }
+        // like a browser: works even while typing
+        self.handle_zoom_keys(ctx);
         let wants_kbd = ctx.wants_keyboard_input();
         self.feed_buddy_keys(ctx, wants_kbd);
         if wants_kbd {
@@ -1319,6 +1399,8 @@ fn detect_task_count_event(prev: (i64, i64), curr: tasks::Counts) -> Option<Budd
         })
     } else if curr.open > prev_open && curr.open + curr.done > prev_open + prev_done {
         Some(BuddyAppEvent::TaskCreated)
+    } else if curr.open + curr.done < prev_open + prev_done {
+        Some(BuddyAppEvent::TaskDeleted)
     } else {
         None
     }
@@ -1644,6 +1726,22 @@ fn frame_delay(ring_on_screen: bool, remaining: Duration) -> Duration {
         // a few ms late, so the tick lands past the boundary rather than just before it
         ms => Duration::from_millis(u64::from(ms) + 5),
     }
+}
+
+/// The window size the layouts are designed around (the default floating window).
+const DESIGN_SIZE: (f32, f32) = (960.0, 600.0);
+/// The smallest size the layouts are tested at (the window's minimum).
+const MIN_LAYOUT: (f32, f32) = (640.0, 440.0);
+
+/// The zoom for a `w`x`h` window (in native points) and the user's interface size:
+/// a window bigger than the design scales the design up instead of stretching it, and
+/// no zoom shrinks the layout below the size it is tested at.
+fn fit_zoom(w: f32, h: f32, user: f32) -> f32 {
+    let fit = (w / DESIGN_SIZE.0).min(h / DESIGN_SIZE.1).clamp(1.0, 2.0);
+    let max = (w / MIN_LAYOUT.0).min(h / MIN_LAYOUT.1).max(0.5);
+    let zoom = (fit * user).clamp(0.5, max);
+    // 5 % steps: resizing doesn't re-layout all text on every pixel
+    (zoom * 20.0).floor() / 20.0
 }
 
 /// Whether a sensor poll is due: at most one per [`MIN_POLL_INTERVAL`].
@@ -1989,7 +2087,9 @@ impl eframe::App for App {
         let mut events = self.advance_clock(ctx);
         self.sync_pomo_pause_events(Instant::now());
         self.refresh_db_cache();
+        self.apply_zoom(ctx);
         self.render_shell(ctx, &mut events);
+        self.record_secrets();
         self.handle(events);
         self.reminder_actions();
         self.away_check();
@@ -2150,6 +2250,9 @@ fn main() -> Result<(), String> {
             let app = App::new(shared.clone(), show)
                 .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
             ui::apply_style(&cc.egui_ctx);
+            // the app owns zoom (fit to window x interface size); egui's own keys would
+            // be undone on the next frame
+            cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             if let Some(p) = app.palette {
                 ui::apply_palette(&cc.egui_ctx, &p);
             }
@@ -2446,6 +2549,7 @@ mod tests {
             db_seen: None,
             cached_active: None,
             dnd_enabled: true,
+            ui_scale_pct: 100,
         }
     }
 
@@ -2713,7 +2817,8 @@ mod tests {
         app.sync_pomo_pause_events(after_hold);
         let resumed_frame = app.buddy.frame(after_hold, true, false, false);
         assert_eq!(resumed_frame.expression, BuddyExpression::Focused);
-        assert_eq!(resumed_frame.speech.as_deref(), Some("Locked in."));
+        // the second turn of the locked-in pool: lines rotate instead of repeating
+        assert_eq!(resumed_frame.speech.as_deref(), Some("Go get it."));
 
         let after_resume = after_hold + Duration::from_secs(5);
         app.buddy
@@ -2727,6 +2832,36 @@ mod tests {
         let closing = app.buddy.frame(Instant::now(), false, false, false);
         assert_eq!(closing.expression, BuddyExpression::Sad);
         assert_eq!(closing.speech.as_deref(), Some("See you later."));
+    }
+
+    #[test]
+    fn big_windows_zoom_the_design_up_and_small_ones_never_shrink_below_the_minimum() {
+        assert_eq!(fit_zoom(960.0, 600.0, 1.0), 1.0, "design size: as designed");
+        assert_eq!(fit_zoom(1904.0, 1050.0, 1.0), 1.75, "full 1080p tile: fits the height");
+        assert_eq!(fit_zoom(950.0, 1050.0, 1.0), 1.0, "narrow tile: never below 1");
+        assert_eq!(fit_zoom(960.0, 600.0, 1.3), 1.3, "user size on top");
+        assert_eq!(fit_zoom(960.0, 600.0, 1.5), 1.35, "capped: 600 / 440 = 1.36");
+        assert_eq!(fit_zoom(960.0, 600.0, 0.8), 0.8);
+        let z = fit_zoom(700.0, 460.0, 1.5);
+        assert!(700.0 / z >= 640.0 && 460.0 / z >= 440.0, "layout stays >= 640x440");
+    }
+
+    #[test]
+    fn a_found_secret_is_stored_and_announced_only_the_first_time() {
+        let mut app = test_app();
+        let t0 = Instant::now();
+        for round in 0..2_u64 {
+            for i in 0..3 {
+                let t = t0 + Duration::from_secs(10 * round) + Duration::from_millis(100 * i);
+                app.buddy.on_buddy_click(t);
+            }
+            app.record_secrets();
+        }
+        assert_eq!(
+            tasks::get_setting(&app.db, ui::buddy::SECRETS_KEY).as_deref(),
+            Some("poke")
+        );
+        assert_eq!(app.toasts.len(), 1, "one toast: the second find is old news");
     }
 
     #[test]
@@ -2791,7 +2926,8 @@ mod tests {
                     done: 1,
                 },
             ),
-            None
+            Some(BuddyAppEvent::TaskDeleted),
+            "one fewer task in total: deleted"
         );
 
         let mut app = test_app();
@@ -2807,18 +2943,13 @@ mod tests {
         assert_eq!(completed.speech.as_deref(), Some("WE ARE UNSTOPPABLE."));
     }
 
-    #[test]
-    fn keyboard_feeds_debug_toggle_and_konami_without_breaking_typing() {
-        let ctx = egui::Context::default();
-        ui::apply_style(&ctx);
-        let mut app = test_app();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
-        // frames tick Buddy on the real clock: run 00:00-04:00, its one-off "Still awake?"
-        // would outrank the Konami line. Spend it up front, already expired.
+    /// Frames tick Buddy on the real clock: run 00:00-04:00, its one-off "Still awake?"
+    /// would outrank a line a test waits for. Spend it up front, already expired.
+    fn spend_midnight_line(buddy: &mut ui::buddy::BuddyEngine) {
         let late = chrono::NaiveDate::from_ymd_opt(2026, 12, 8)
             .and_then(|d| d.and_hms_opt(1, 0, 0))
             .unwrap();
-        app.buddy.tick(&BuddyTickContext {
+        buddy.tick(&BuddyTickContext {
             now: Instant::now() - Duration::from_secs(3600),
             local_now: late,
             focus_running: false,
@@ -2829,7 +2960,19 @@ mod tests {
             hovered: false,
             wordmark_hovered: false,
             reduced_motion: false,
+            open_tasks: None,
         });
+        // the night-owl secret that tick found is the test's setup, not a discovery
+        drop(buddy.take_discoveries());
+    }
+
+    #[test]
+    fn keyboard_feeds_debug_toggle_and_konami_without_breaking_typing() {
+        let ctx = egui::Context::default();
+        ui::apply_style(&ctx);
+        let mut app = test_app();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        spend_midnight_line(&mut app.buddy);
 
         let step = |app: &mut App, events: Vec<egui::Event>| {
             let input = egui::RawInput {

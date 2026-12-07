@@ -8,6 +8,7 @@ use rusqlite::Connection;
 
 use crate::pomodoro::{Pomodoro, Settings};
 use crate::tasks;
+use crate::ui::buddy::{Secret, SECRETS_KEY};
 use crate::ui::pomodoro::step;
 use crate::ui::stats::recap_time;
 use crate::ui::tasks::{time_input, TimeInput};
@@ -76,6 +77,8 @@ impl SettingsModal {
                                 render_timing_section(ui, db, pomo, p);
                                 ui.add_space(14.0);
                                 render_behaviour_section(ui, db, p, recap, reduced_motion);
+                                ui.add_space(14.0);
+                                render_secrets_section(ui, db, p);
                             });
                     });
             });
@@ -231,6 +234,9 @@ pub(crate) fn render_stepper(
     can_up: bool,
 ) -> Option<bool> {
     let mut clicked = None;
+    // in a right-to-left row the first widget lands rightmost: add `+` first there,
+    // so the stepper always reads `− value +`
+    let rtl = ui.layout().prefer_right_to_left();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let btn_size = egui::vec2(24.0, 24.0);
@@ -245,9 +251,13 @@ pub(crate) fn render_stepper(
             .rounding(5.0)
             .min_size(btn_size)
         };
-        if ui.add_enabled(can_down, btn("−")).clicked() {
-            clicked = Some(false);
-        }
+        let mut button = |ui: &mut egui::Ui, up: bool| {
+            let (sym, enabled) = if up { ("+", can_up) } else { ("−", can_down) };
+            if ui.add_enabled(enabled, btn(sym)).clicked() {
+                clicked = Some(up);
+            }
+        };
+        button(ui, rtl);
         ui.add_sized(
             [62.0, 24.0],
             egui::Label::new(
@@ -256,9 +266,7 @@ pub(crate) fn render_stepper(
                     .color(p.fg),
             ),
         );
-        if ui.add_enabled(can_up, btn("+")).clicked() {
-            clicked = Some(true);
-        }
+        button(ui, !rtl);
     });
     clicked
 }
@@ -303,7 +311,7 @@ fn render_behaviour_section(
             ui,
             p,
             "Care nudges",
-            "Include hydration, blink, and stretch reminders on breaks.",
+            "Buddy reminds you to drink water, blink, and stretch.",
             &mut care,
         ) {
             save_bool(db, "care", care);
@@ -331,7 +339,52 @@ fn render_behaviour_section(
         ) {
             save_bool(db, "ui_reduced_motion", *reduced_motion);
         }
+        ui.add_space(6.0);
+        render_ui_scale_row(ui, db, p);
     });
+}
+
+/// The user's interface size on top of the fit-to-window zoom, in 10 % steps.
+fn render_ui_scale_row(ui: &mut egui::Ui, db: &Connection, p: &Palette) {
+    let pct = ui_scale_pct(db);
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(
+                egui::RichText::new("Interface size")
+                    .font(fonts::sans(500, 13.5))
+                    .color(p.fg),
+            );
+            ui.label(
+                egui::RichText::new("Also Ctrl + / Ctrl − / Ctrl 0.")
+                    .font(fonts::sans(400, 11.5))
+                    .color(p.text_secondary),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = format!("{pct}%");
+            let (min, max) = UI_SCALE_PCT;
+            if let Some(up) = render_stepper(ui, p, &label, pct > min, pct < max) {
+                save_setting(db, UI_SCALE_KEY, &step_ui_scale(pct, up).to_string());
+            }
+        });
+    });
+}
+
+/// Settings key and bounds of the interface size, in percent.
+pub const UI_SCALE_KEY: &str = "ui_scale";
+pub const UI_SCALE_PCT: (i64, i64) = (80, 150);
+
+/// The stored interface size in percent, 100 when unset.
+#[must_use]
+pub fn ui_scale_pct(db: &Connection) -> i64 {
+    tasks::get_int(db, UI_SCALE_KEY, 100).clamp(UI_SCALE_PCT.0, UI_SCALE_PCT.1)
+}
+
+/// One 10 % step up or down, within [`UI_SCALE_PCT`].
+#[must_use]
+pub fn step_ui_scale(pct: i64, up: bool) -> i64 {
+    (pct + if up { 10 } else { -10 }).clamp(UI_SCALE_PCT.0, UI_SCALE_PCT.1)
 }
 
 fn render_recap_time_row(
@@ -357,6 +410,40 @@ fn render_recap_time_row(
             *saved = parsed;
         }
     }
+}
+
+/// Buddy's easter eggs: found ones by name, the rest as `???` with a hint.
+fn render_secrets_section(ui: &mut egui::Ui, db: &Connection, p: &Palette) {
+    let found = tasks::get_setting(db, SECRETS_KEY).unwrap_or_default();
+    let count = Secret::ALL.iter().filter(|s| s.is_in(&found)).count();
+    ui.label(fonts::kicker_job(
+        &format!("BUDDY'S SECRETS · {count}/{}", Secret::ALL.len()),
+        p.muted,
+    ));
+    ui.add_space(6.0);
+    render_setting_box(ui, p, |ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        for (i, secret) in Secret::ALL.into_iter().enumerate() {
+            if i > 0 {
+                ui.add_space(5.0);
+            }
+            let (title, title_color) = if secret.is_in(&found) {
+                (secret.name(), p.fg)
+            } else {
+                ("???", p.muted)
+            };
+            ui.label(
+                egui::RichText::new(title)
+                    .font(fonts::sans(500, 13.0))
+                    .color(title_color),
+            );
+            ui.label(
+                egui::RichText::new(secret.hint())
+                    .font(fonts::sans(400, 11.5))
+                    .color(p.text_secondary),
+            );
+        }
+    });
 }
 
 fn render_setting_box(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
