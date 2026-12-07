@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use pomodoro::{Event, Phase, Pomodoro, Settings, State};
-use ui::{surface, Palette};
+use ui::buddy::{BuddyAppEvent, BuddyEngine, BuddyFrame, BuddyTickContext};
+use ui::Palette;
 
 /// Shared between the UI thread and the tray thread.
 struct Shared {
@@ -39,8 +40,10 @@ struct Shared {
 
 impl Shared {
     fn repaint(&self) {
-        if let Some(ctx) = self.ctx.lock().unwrap().as_ref() {
-            ctx.request_repaint();
+        if let Ok(guard) = self.ctx.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
         }
     }
 }
@@ -57,29 +60,10 @@ impl Tab {
     /// What the sidebar shows.
     fn label(self) -> &'static str {
         match self {
-            Tab::Stats => "Stats",
+            Tab::Stats => "Overview",
             Tab::Theme => "Theme",
-            Tab::Pomodoro => "Timer",
+            Tab::Pomodoro => "Focus",
             Tab::Tasks => "Tasks",
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Tab::Stats => "stats",
-            Tab::Theme => "theme",
-            Tab::Pomodoro => "pomodoro",
-            Tab::Tasks => "tasks",
-        }
-    }
-
-    /// Anything unknown opens on Stats, the home screen.
-    fn from_name(name: &str) -> Self {
-        match name {
-            "theme" => Tab::Theme,
-            "pomodoro" => Tab::Pomodoro,
-            "tasks" => Tab::Tasks,
-            _ => Tab::Stats,
         }
     }
 
@@ -91,7 +75,16 @@ impl Tab {
             Tab::Tasks => ui::Icon::Check,
         }
     }
+}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeLevel {
+    Calendar,
+    CaptureBlur,
+    SettingsModal,
+    TaskEditor,
+    Toast,
+    HideWindow,
 }
 
 struct App {
@@ -99,13 +92,21 @@ struct App {
     visible: bool,
     tab: Tab,
     db: rusqlite::Connection,
-    /// Shown in a red banner on the Tasks tab.
+    /// Shown in a full-width semantic red banner across all tabs.
     db_error: Option<String>,
     pomo: Pomodoro,
     /// The focus-target task and the start time of the focus phase in progress.
     focus: Option<(Option<i64>, String)>,
     /// Whether the focus phase that just ended completed; the next notification says so.
     focus_completed: bool,
+    theme_id: ui::themes::ThemeId,
+    backdrop: ui::themes::BackdropMode,
+    sidebar_collapsed: bool,
+    reduced_motion: bool,
+    settings_open: bool,
+    settings_modal: ui::settings::SettingsModal,
+    toasts: ui::toast::ToastQueue,
+    active_phase_started_at: Option<(Phase, chrono::NaiveDateTime)>,
     palette: Option<Palette>,
     last_tick: Instant,
     theme: ui::theme::ThemeTab,
@@ -128,10 +129,17 @@ struct App {
     /// The running focus was auto-paused because the user was away; cleared on resume,
     /// skip, reset, or once the welcome-back notice has been shown.
     away_paused: bool,
-    /// The sidebar brand's clicks and sleep.
-    face: FaceState,
+    /// Living mascot personality engine and expression arbitrator.
+    buddy: BuddyEngine,
+    /// Previous frame's wordmark hover state for dwell detection.
+    wordmark_hovered: bool,
+    /// Previous Pomodoro state for detecting pause/resume transitions from any source.
+    prev_pomo_state: State,
+    /// Previous `(open, done)` task counts for detecting task creation/completion.
+    prev_task_counts: Option<(i64, i64)>,
     nudger: care::Nudger,
     nudge_check: Instant,
+    data_epoch: u64,
 }
 
 impl App {
@@ -139,35 +147,52 @@ impl App {
         let (db, db_error) = match tasks::open(&tasks::db_path()) {
             Ok(db) => (db, None),
             Err(e) => {
-                let db = tasks::open_in_memory().map_err(|fallback| format!("{e}; and no in-memory fallback: {fallback}"))?;
+                let db = tasks::open_in_memory()
+                    .map_err(|fallback| format!("{e}; and no in-memory fallback: {fallback}"))?;
                 (db, Some(format!("database unavailable: {e}")))
             }
         };
-        let secs = |key: &str, default: i64| Duration::from_secs(tasks::get_int(&db, key, default).max(1) as u64);
-        let settings = Settings {
-            focus: secs("pomo_focus_sec", 1500),
-            short: secs("pomo_short_sec", 300),
-            long: secs("pomo_long_sec", 900),
-            rounds: tasks::get_int(&db, "pomo_rounds", 4).max(1) as u32,
-        };
+        let settings = load_pomo_settings(&db);
         let theme = ui::theme::ThemeTab::new(&db);
+        let theme_id =
+            ui::themes::ThemeId::from_key(&tasks::get_setting(&db, "ui_theme").unwrap_or_default());
+        let backdrop = ui::themes::BackdropMode::from_key(
+            &tasks::get_setting(&db, "ui_backdrop").unwrap_or_default(),
+        );
+        let sidebar_collapsed =
+            tasks::get_setting(&db, "ui_sidebar_collapsed").as_deref() == Some("on");
+        let reduced_motion = tasks::get_setting(&db, "ui_reduced_motion").as_deref() == Some("on");
+        let palette = ui::themes::preset(theme_id, engine::current_colors().as_ref());
         // dunst still at our level means DeskBuddy died mid-focus: don't keep holding
         // the user's notifications
         if dunst_level() == Some(DND_LEVEL) {
             set_dunst_level(0);
         }
+        let now = Instant::now();
+        let mut buddy = BuddyEngine::new(now);
+        buddy.on_app_event(BuddyAppEvent::AppStarted, now);
+        let prev_task_counts = tasks::counts(&db, tasks::today())
+            .ok()
+            .map(|c| (c.open, c.done));
         Ok(App {
             shared,
             visible,
-            // the last tab is remembered; a fresh database opens on Stats
-            tab: Tab::from_name(&tasks::get_setting(&db, "ui_tab").unwrap_or_default()),
+            tab: Tab::Stats,
             db,
             db_error,
             pomo: Pomodoro::new(settings),
             focus: None,
             focus_completed: true,
-            palette: engine::current_colors().as_ref().and_then(Palette::from_colors),
-            last_tick: Instant::now(),
+            theme_id,
+            backdrop,
+            sidebar_collapsed,
+            reduced_motion,
+            settings_open: false,
+            settings_modal: ui::settings::SettingsModal::new(),
+            toasts: ui::toast::ToastQueue::new(),
+            active_phase_started_at: None,
+            palette: Some(palette),
+            last_tick: now,
             theme,
             tasks_tab: ui::tasks::TasksTab::new(),
             stats_tab: ui::stats::StatsTab::new(),
@@ -175,7 +200,7 @@ impl App {
             stats: None,
             started: chrono::Local::now().naive_local(),
             // in the past, so the first frame checks at once: missed reminders fire on start
-            reminder_check: Instant::now() - Duration::from_secs(2),
+            reminder_check: now - Duration::from_secs(2),
             next_reminder: None,
             menu: None,
             dnd: Dnd::Off,
@@ -183,12 +208,21 @@ impl App {
                 let root = x11rb::connection::Connection::setup(&conn).roots[screen].root;
                 (conn, root)
             }),
-            idle_check: Instant::now(),
+            idle_check: now,
             away_paused: false,
-            face: FaceState::new(Instant::now()),
+            buddy,
+            wordmark_hovered: false,
+            prev_pomo_state: State::Idle,
+            prev_task_counts,
             nudger: care::Nudger::new(care::random()),
-            nudge_check: Instant::now(),
+            nudge_check: now,
+            data_epoch: 0,
         })
+    }
+
+    fn current_palette(&self) -> Palette {
+        self.palette
+            .unwrap_or_else(|| ui::themes::preset(self.theme_id, None))
     }
 
     /// Turn the machine's events into side effects: session rows, notifications, tray colour.
@@ -197,6 +231,10 @@ impl App {
             match event {
                 Event::PhaseStarted(Phase::Focus) => {
                     self.focus = Some((self.active_task().map(|t| t.id), tasks::now()));
+                    self.active_phase_started_at =
+                        Some((Phase::Focus, chrono::Local::now().naive_local()));
+                    self.buddy
+                        .on_app_event(BuddyAppEvent::FocusStarted, Instant::now());
                 }
                 Event::FocusEnded { completed, seconds } => {
                     self.focus_completed = completed;
@@ -205,24 +243,55 @@ impl App {
                             self.log_session(task, &started, i64::from(seconds), completed);
                         }
                     }
+                    if completed {
+                        let all_tasks_done =
+                            tasks::counts(&self.db, tasks::today()).is_ok_and(|c| c.open == 0);
+                        self.buddy.on_app_event(
+                            BuddyAppEvent::FocusCompleted { all_tasks_done },
+                            Instant::now(),
+                        );
+                    }
                 }
                 // a break starting: the focus that just ended is what this announces,
                 // with the break's care action as a second line
                 Event::PhaseStarted(next) => {
+                    self.active_phase_started_at = Some((next, chrono::Local::now().naive_local()));
                     let (head, body) = focus_ended_text(
                         !self.focus_completed,
                         next,
                         self.pomo.total().as_secs() / 60,
                         self.pomo.rounds(),
                     );
-                    let body = match self.active_task() {
+                    let notify_body = match self.active_task() {
                         Some(t) => format!("{body} · {}\n{}", t.title, care::break_line()),
                         None => format!("{body}\n{}", care::break_line()),
                     };
-                    Self::notify(&head, &body);
+                    Self::notify(&head, &notify_body);
+                    if self.focus_completed {
+                        self.toasts.push(
+                            format!("{head} — {body}"),
+                            ui::toast::ToastKind::Info,
+                            None,
+                        );
+                    }
+                    self.buddy
+                        .on_app_event(BuddyAppEvent::BreakStarted, Instant::now());
                 }
-                Event::BreakEnded(_) => Self::notify("Break over", &break_over_text(self.pomo.round(), self.pomo.rounds())),
+                Event::BreakEnded(_) => {
+                    let body = break_over_text(self.pomo.round(), self.pomo.rounds());
+                    Self::notify("Break over", &body);
+                    self.toasts.push(
+                        format!("Break over · {body}"),
+                        ui::toast::ToastKind::Info,
+                        None,
+                    );
+                    self.buddy
+                        .on_app_event(BuddyAppEvent::BreakEnded, Instant::now());
+                }
             }
+        }
+        if self.pomo.state() == State::Idle {
+            self.active_phase_started_at = None;
         }
         self.tray_phase();
     }
@@ -240,8 +309,14 @@ impl App {
                 Vec::new()
             });
             for t in due {
-                let body = if t.notes.trim().is_empty() { t.title.clone() } else { format!("{} — {}", t.title, t.notes.trim()) };
+                let body = if t.notes.trim().is_empty() {
+                    t.title.clone()
+                } else {
+                    format!("{} — {}", t.title, t.notes.trim())
+                };
                 self.notify_reminder(t.id, reminder_head(t.remind_at(), self.started), &body);
+                self.buddy
+                    .on_app_event(BuddyAppEvent::ReminderTriggered, Instant::now());
                 self.chime();
                 // unmarked, it would fire again every second
                 if let Err(e) = tasks::mark_reminded(&self.db, t.id) {
@@ -264,13 +339,15 @@ impl App {
     /// whether the main window is visible or not. Closes on a choice, on Esc, on a second
     /// right-click, and when it loses focus (a click anywhere else).
     fn tray_menu(&mut self, ctx: &egui::Context) {
-        if let Some(click) = self.shared.menu_at.lock().unwrap().take() {
+        if let Some(click) = self.shared.menu_at.lock().ok().and_then(|mut g| g.take()) {
             self.menu = match self.menu {
                 Some(_) => None,
                 None => Some((menu_pos(click, ctx.pixels_per_point()), false)),
             };
         }
-        let Some((pos, had_focus)) = self.menu else { return };
+        let Some((pos, had_focus)) = self.menu else {
+            return;
+        };
         let size = egui::vec2(MENU_WIDTH, 112.0);
         let builder = egui::ViewportBuilder::default()
             .with_title("DeskBuddy menu")
@@ -287,22 +364,29 @@ impl App {
         let fill = ctx.style().visuals.window_fill;
         let (mut choice, mut focused) = (None, None);
         let mut escape = false;
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("tray-menu"), builder, |ctx, _| {
-            let frame = egui::Frame::none().fill(fill).inner_margin(6.0);
-            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                for (i, label) in labels.iter().enumerate() {
-                    if i == 2 {
-                        ui.separator();
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("tray-menu"),
+            builder,
+            |ctx, _| {
+                let frame = egui::Frame::none().fill(fill).inner_margin(6.0);
+                egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+                    for (i, label) in labels.iter().enumerate() {
+                        if i == 2 {
+                            ui.separator();
+                        }
+                        let item = egui::Button::new(*label)
+                            .frame(false)
+                            .min_size(egui::vec2(ui.available_width(), 26.0));
+                        if ui.add(item).clicked() {
+                            choice = Some(i);
+                        }
                     }
-                    let item = egui::Button::new(*label).frame(false).min_size(egui::vec2(ui.available_width(), 26.0));
-                    if ui.add(item).clicked() {
-                        choice = Some(i);
-                    }
-                }
-            });
-            focused = ctx.input(|i| i.viewport().focused);
-            escape = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested());
-        });
+                });
+                focused = ctx.input(|i| i.viewport().focused);
+                escape = ctx
+                    .input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested());
+            },
+        );
         let flag = match choice {
             Some(0) => Some(&self.shared.toggle),
             Some(1) => Some(&self.shared.start_pause),
@@ -314,7 +398,11 @@ impl App {
             ctx.request_repaint();
         }
         let lost_focus = had_focus && focused == Some(false);
-        self.menu = if flag.is_some() || escape || lost_focus { None } else { Some((pos, had_focus || focused == Some(true))) };
+        self.menu = if flag.is_some() || escape || lost_focus {
+            None
+        } else {
+            Some((pos, had_focus || focused == Some(true)))
+        };
     }
 
     fn hide(&mut self, ctx: &egui::Context) {
@@ -337,7 +425,10 @@ impl App {
 
     fn log_session(&mut self, task: Option<i64>, started: &str, seconds: i64, completed: bool) {
         self.stats = None;
-        if let Err(e) = tasks::add_session(&self.db, task, started, &tasks::now(), seconds, completed) {
+        self.data_epoch = self.data_epoch.wrapping_add(1);
+        if let Err(e) =
+            tasks::add_session(&self.db, task, started, &tasks::now(), seconds, completed)
+        {
             self.db_error = Some(format!("session not saved: {e}"));
         }
     }
@@ -347,7 +438,18 @@ impl App {
     /// long after.
     fn notify_reminder(&self, id: i64, head: &str, body: &str) {
         let child = Command::new("notify-send")
-            .args(["-a", "DeskBuddy", "-u", "critical", "-A", "snooze=Snooze 10 min", "-A", "done=Done", head, body])
+            .args([
+                "-a",
+                "DeskBuddy",
+                "-u",
+                "critical",
+                "-A",
+                "snooze=Snooze 10 min",
+                "-A",
+                "done=Done",
+                head,
+                body,
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -358,13 +460,17 @@ impl App {
         };
         let shared = self.shared.clone();
         std::thread::spawn(move || {
-            let Ok(out) = child.wait_with_output() else { return };
+            let Ok(out) = child.wait_with_output() else {
+                return;
+            };
             let snoozed = match String::from_utf8_lossy(&out.stdout).trim() {
                 "snooze" => true,
                 "done" => false,
                 _ => return, // dismissed or expired
             };
-            shared.reminder_actions.lock().unwrap().push((id, snoozed));
+            if let Ok(mut actions) = shared.reminder_actions.lock() {
+                actions.push((id, snoozed));
+            }
             shared.repaint();
         });
     }
@@ -385,7 +491,21 @@ impl App {
             return;
         }
         if let Some(message) = self.nudger.tick(elapsed, self.idle(), care::random()) {
-            if !spawn_reaped("notify-send", &["-a", "DeskBuddy", "-u", "critical", "-t", "8000", "-i", "face-smile", "Take care", message]) {
+            if !spawn_reaped(
+                "notify-send",
+                &[
+                    "-a",
+                    "DeskBuddy",
+                    "-u",
+                    "critical",
+                    "-t",
+                    "8000",
+                    "-i",
+                    "face-smile",
+                    "Take care",
+                    message,
+                ],
+            ) {
                 eprintln!("desk-buddy: notify-send not found, skipped");
             }
         }
@@ -402,7 +522,9 @@ impl App {
         }
         let today = now.date();
         // marked first: a failing query must not retry every second
-        let _ = tasks::set_setting(&self.db, "recap_last", &today.to_string());
+        if let Err(e) = tasks::set_setting(&self.db, "recap_last", &today.to_string()) {
+            eprintln!("desk-buddy: failed to save recap_last: {e}");
+        }
         match ui::stats::recap(&self.db, today) {
             Ok(body) => Self::notify("Today", &body),
             Err(e) => self.db_error = Some(format!("recap not made: {e}")),
@@ -411,15 +533,33 @@ impl App {
 
     /// Apply what was picked on reminder notifications.
     fn reminder_actions(&mut self) {
-        let actions = std::mem::take(&mut *self.shared.reminder_actions.lock().unwrap());
+        let actions = self
+            .shared
+            .reminder_actions
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
         for (id, snoozed) in actions {
             let result = if snoozed {
                 tasks::snooze(&self.db, id, snooze_at(chrono::Local::now().naive_local()))
             } else {
                 tasks::set_done(&self.db, id, true)
             };
-            if let Err(e) = result {
-                self.db_error = Some(format!("reminder not updated: {e}"));
+            match result {
+                Err(e) => self.db_error = Some(format!("reminder not updated: {e}")),
+                Ok(()) => {
+                    self.data_epoch = self.data_epoch.wrapping_add(1);
+                    let now = Instant::now();
+                    let ev = if snoozed {
+                        BuddyAppEvent::ReminderDismissed
+                    } else {
+                        let all_done =
+                            tasks::counts(&self.db, tasks::today()).is_ok_and(|c| c.open == 0);
+                        self.refresh_task_counts();
+                        BuddyAppEvent::TaskCompleted { all_done }
+                    };
+                    self.buddy.on_app_event(ev, now);
+                }
             }
             // look for the next reminder now: a snooze may be the soonest
             self.reminder_check = Instant::now() - Duration::from_secs(2);
@@ -503,7 +643,10 @@ impl App {
     /// A critical notification: dunst shows it over Do Not Disturb and keeps it until
     /// dismissed — the record of an automatic action waits for the user to come back.
     fn notify_urgent(head: &str, body: &str) {
-        if !spawn_reaped("notify-send", &["-a", "DeskBuddy", "-u", "critical", head, body]) {
+        if !spawn_reaped(
+            "notify-send",
+            &["-a", "DeskBuddy", "-u", "critical", head, body],
+        ) {
             eprintln!("desk-buddy: notify-send not found, skipped");
         }
     }
@@ -515,307 +658,811 @@ impl App {
         }
         static WARNED: AtomicBool = AtomicBool::new(false);
         let played = std::path::Path::new(CHIME).exists()
-            && [("canberra-gtk-play", &["-f", CHIME][..]), ("pw-play", &[CHIME][..]), ("paplay", &[CHIME][..])]
-                .iter()
-                .any(|(player, args)| spawn_reaped(player, args));
+            && [
+                ("canberra-gtk-play", &["-f", CHIME][..]),
+                ("pw-play", &[CHIME][..]),
+                ("paplay", &[CHIME][..]),
+            ]
+            .iter()
+            .any(|(player, args)| spawn_reaped(player, args));
         if !played && !WARNED.swap(true, Ordering::Relaxed) {
             eprintln!("desk-buddy: no sound player or {CHIME}, chime skipped");
         }
     }
 
-    /// (warning, error) text colours: the palette's yellow and red, which the engine
-    /// has already contrast-checked against the background.
-    fn status_colors(&self) -> (egui::Color32, egui::Color32) {
-        let p = match &self.palette {
-            Some(p) => p,
-            None => return (egui::Color32::from_rgb(0xc9, 0x8a, 0x00), egui::Color32::from_rgb(0xd0, 0x40, 0x40)),
-        };
-        (p.yellow, p.red)
+    /// Collapsible quiet sidebar: Buddy header + collapse button, dialogue slot, nav rows,
+    /// and Settings/Quit footer.
+    fn sidebar(&mut self, ui: &mut egui::Ui, palette: &Palette, compact: bool) {
+        let now = Instant::now();
+        let frame = self.sidebar_header(ui, palette, compact, now);
+        if compact {
+            ui.add_space(10.0);
+        } else {
+            ui::buddy::render_dialogue_slot(ui, palette, frame.speech.as_deref());
+            ui.add_space(6.0);
+        }
+        self.sidebar_nav(ui, palette, compact);
+        self.sidebar_footer(ui, palette, compact);
     }
 
-    /// The sidebar: the DeskBuddy mark, icon + label per tab with the selected one
-    /// accent-tinted, and Quit as a full row at the foot. Switching persists the tab.
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        let v = ui.visuals().clone();
-        let (accent, on_accent) = (v.selection.bg_fill, v.selection.stroke.color);
-        let width = ui.available_width();
-        let now = Instant::now();
+    fn sidebar_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        compact: bool,
+        now: Instant,
+    ) -> BuddyFrame {
+        if compact {
+            self.wordmark_hovered = false;
+            return self.sidebar_header_compact(ui, palette, now);
+        }
+        self.sidebar_header_expanded(ui, palette, now)
+    }
 
-        // the brand: a pixellated buddy — glasses through a focus, a yawn and a doze
-        // when left alone, cute faces when poked, and every so often it eats the
-        // wordmark and spits it back out
-        ui.add_space(8.0);
-        let (home_poked, stretch_target, stretched) = ui.horizontal(|ui| {
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::click());
-            let focus = self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus;
-            let brk = self.pomo.state() == State::Running && self.pomo.phase() != Phase::Focus;
-            let paused = self.pomo.state() == State::Paused;
-            // the face watches the desk: mutters when it is left alone, teases on return
-            if self.face.eating.is_none() {
-                self.face.chat_tick(self.idle(), self.pomo.state() == State::Running, now);
+    fn sidebar_header_compact(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        now: Instant,
+    ) -> BuddyFrame {
+        let mut frame_out = None;
+        ui.vertical_centered(|ui| {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::click());
+            let frame = self.tick_and_frame_buddy(ui.ctx(), rect.center(), response.hovered(), now);
+            ui::buddy::paint_buddy(ui.painter(), rect, palette, &frame);
+            if response.clicked() {
+                self.buddy.on_buddy_click(now);
             }
-            let frame = self.face.frame(focus, brk, paused, now);
-            // while the stunt runs the buddy stretches right from its home spot over
-            // the text — it just ate it — and the face gets fat with it. At full
-            // stretch it covers everything to the sidebar's right edge.
-            let paint_rect = match frame.stretch {
-                None => rect,
-                Some(p) => {
-                    // consume everything to the right, divider included: the full row
-                    // plus the sidebar's own margin
-                    let full = ui.max_rect().right() + 10.0 - rect.left();
-                    let t = p.clamp(-0.3, 1.3);
-                    egui::Rect::from_min_size(rect.min, egui::vec2(full * t, rect.height()))
-                }
-            };
-            // the wordmark paints BEFORE the body: as the buddy stretches over it,
-            // the text visibly disappears into its mouth, and reappears on the way
-            // back. One unbreakable galley at an exact rect — ui.label would wrap at
-            // the stretched row width and leave stray glyphs behind.
-            let mark_rect = egui::Rect::from_min_max(
-                egui::pos2(rect.right() + 8.0, rect.top()),
-                egui::pos2(ui.max_rect().right() + 10.0, rect.bottom()),
-            );
-            let mark = ui.painter().layout_no_wrap(
-                "DeskBuddy".to_owned(),
-                egui::FontId::proportional(16.0),
-                ui.visuals().text_color(),
-            );
-            ui.painter()
-                .galley(egui::pos2(mark_rect.left(), rect.center().y - mark.size().y / 2.0), mark, ui.visuals().text_color());
-            ui.painter().rect_filled(paint_rect, 8.0, accent);
-            let grid = paint_rect.shrink(3.0);
-            let cell_w = grid.width() / 10.0;
-            let cell_h = grid.height() / 10.0;
-            // queasy: the whole face shivers, half a cell side to side
-            let jitter = if frame.queasy.is_some() && (now.duration_since(self.face.born).as_millis() / 90) % 2 == 0 {
-                cell_w / 2.0
-            } else {
-                0.0
-            };
-            // half a pixel of overlap: at stretched sizes the cells are fractional and
-            // exact float boundaries leave hairline seams between them
-            let pixel = |painter: &egui::Painter, x: usize, y: usize| {
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(grid.left() + x as f32 * cell_w + jitter, grid.top() + y as f32 * cell_h),
-                        egui::vec2(cell_w + 0.6, cell_h + 0.6),
-                    ),
-                    0.0,
-                    on_accent,
-                );
-            };
-            if frame.stretch.map_or(false, |p| p >= 0.999) {
-                // fully stretched: the sketch face — spread rounded eyes and a
-                // two-segment mouth, drawn as clean shapes instead of stretched cells,
-                // shivering with the rest of the body
-                let (w, h) = (paint_rect.width(), paint_rect.height());
-                let at = |fx: f32, fy: f32, fw: f32, fh: f32| {
-                    egui::Rect::from_min_size(
-                        egui::pos2(paint_rect.left() + fx * w + jitter, paint_rect.top() + fy * h),
-                        egui::vec2(fw * w, fh * h),
-                    )
-                };
-                let painter = ui.painter();
-                painter.rect_filled(at(0.14, 0.20, 0.13, 0.26), 3.0, on_accent);
-                painter.rect_filled(at(0.72, 0.20, 0.13, 0.26), 3.0, on_accent);
-                painter.rect_filled(at(0.10, 0.56, 0.76, 0.24), 6.0, on_accent);
-            } else {
-            for (y, row) in frame.mask.iter().enumerate() {
-                // a blink closes the eyes: row 2 empties, row 3 becomes the closed pair
-                let row = if frame.blink {
-                    match y {
-                        2 => "..........",
-                        3 => ".###..###.",
-                        _ => *row,
-                    }
-                } else {
-                    *row
-                };
-                for (x, c) in row.chars().enumerate() {
-                    if c == '#' {
-                        pixel(ui.painter(), x, y);
-                    }
-                }
+            if let Some(ref line) = frame.speech {
+                response.on_hover_text(line);
             }
-            }
-            // the eyes follow the mouse across the desk — they only move when it does;
-            // the heartbeat publishes both positions from its X11 watcher
-            let (gx, gy) = if frame.glasses {
-                let ppp = ui.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
-                let center = rect.center();
-                let mouse = self.shared.pointer_pos.lock().unwrap();
-                let win = self.shared.xwin_pos.lock().unwrap();
-                match (*mouse, *win) {
-                    (Some((mx, my)), Some((wx, wy))) => {
-                        gaze_towards((mx - wx as f32) / ppp - center.x, (my - wy as f32) / ppp - center.y)
-                    }
-                    _ => (0.0, 0.0),
-                }
-            } else {
-                (0.0, 0.0)
-            };
-            let eye_blinking = frame.glasses && eye_blink(now.duration_since(self.face.born).as_millis());
-            if frame.glasses {
-                // nerd glasses at half-cell resolution: two thick-rimmed rectangular
-                // lenses with open interiors, a shared bridge wall, small eyes behind
-                // the glass, and temple arms running to the edges
-                let u = cell_w / 2.0;
-                let at_units = |gx0: f32, gy0: f32, gx1: f32, gy1: f32| {
-                    egui::Rect::from_min_max(
-                        egui::pos2(grid.left() + gx0 * u, grid.top() + gy0 * u),
-                        egui::pos2(grid.left() + gx1 * u, grid.top() + gy1 * u),
-                    )
-                };
-                let painter = ui.painter();
-                for ox0 in [0.0_f32, 10.0] {
-                    let ox1 = ox0 + 10.0;
-                    let ix0 = ox0 + 2.0;
-                    let ix1 = ox1 - 2.0;
-                    // the frames ride a little high: the mouth keeps a clear row below
-                    let (oy0, oy1) = (4.0, 14.0);
-                    let (iy0, iy1) = (6.0, 12.0);
-                    painter.rect_filled(at_units(ox0, oy0, ox1, iy0), 0.0, on_accent);
-                    painter.rect_filled(at_units(ox0, iy1, ox1, oy1), 0.0, on_accent);
-                    painter.rect_filled(at_units(ox0, oy0, ix0, oy1), 0.0, on_accent);
-                    painter.rect_filled(at_units(ix1, oy0, ox1, oy1), 0.0, on_accent);
-                }
-                // the eyes, behind the glass: glancing around like someone reading,
-                // blinking behind the lenses
-                let (ey0, ey1) = if eye_blinking { (9.5, 10.0) } else { (7.0 + gy, 10.0 + gy) };
-                painter.rect_filled(at_units(4.0 + gx, ey0, 6.0 + gx, ey1), 0.0, on_accent);
-                painter.rect_filled(at_units(14.0 + gx, ey0, 16.0 + gx, ey1), 0.0, on_accent);
-            }
-            if frame.asleep {
-                paint_z(ui.painter(), grid, cell_w / 2.0, now.duration_since(self.face.born).as_millis(), on_accent);
-            }
-            let poked = response.clicked() && frame.stretch.is_none();
-            let _ = response.on_hover_text("Poke it. It likes that.");
-            (poked, paint_rect, frame.stretch.is_some())
-        })
-        .inner;
-        // the speech slot: always reserved between the brand and the tabs, so nothing
-        // jumps when it talks. One line, shrinking to fit the sidebar's width — never
-        // wraps into the rows below.
-        let now = Instant::now();
-        let mut line = None;
-        if let Some((text, until)) = self.face.speech.clone() {
-            if now < until {
-                let color = ui.visuals().text_color();
-                // the bubble starts 24 px into the slot and pads 7 px before the text
-                let max_w = ui.available_width() - 24.0 - 7.0 - 2.0;
-                for size in [12.0_f32, 11.0, 10.0, 9.0, 8.0] {
-                    let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(size), color);
-                    if galley.size().x <= max_w {
-                        line = Some(galley);
-                        break;
-                    }
-                }
-                if line.is_none() {
-                    // even the smallest size overflows: elide at 8 pt instead of clipping
-                    let mut t = text.clone();
-                    while t.chars().count() > 4 {
-                        t.pop();
-                        let galley = ui.painter().layout_no_wrap(format!("{t}…"), egui::FontId::proportional(8.0), color);
-                        if galley.size().x <= max_w {
-                            line = Some(galley);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let slot_h = line.as_ref().map_or(24.0, |g| (g.size().y + 10.0).max(24.0));
-        let (slot, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), slot_h), egui::Sense::hover());
-        if let Some(galley) = line {
-            let v = ui.visuals().clone();
-            let (fill, edge) = surface(&v);
-            let pad = egui::vec2(7.0, 4.0);
-            let bubble = egui::Rect::from_min_size(
-                egui::pos2(slot.left() + 24.0, slot.center().y - (galley.size().y + 2.0 * pad.y) / 2.0),
-                galley.size() + 2.0 * pad,
-            );
-            let painter = ui.painter_at(slot.expand(2.0));
-            painter.rect_filled(bubble, 6.0, fill);
-            painter.rect_stroke(bubble, 6.0, egui::Stroke::new(1.0_f32, edge));
-            // the tail: from the bubble's top up toward the face
-            let tip = egui::pos2(slot.left() + 22.0, slot.top());
-            painter.add(egui::Shape::convex_polygon(
-                vec![egui::pos2(bubble.left() + 4.0, bubble.top() + 0.5), egui::pos2(bubble.left() + 16.0, bubble.top() + 0.5), tip],
-                fill,
-                egui::Stroke::NONE,
-            ));
-            painter.galley(egui::pos2(bubble.left() + pad.x, bubble.center().y - galley.size().y / 2.0), galley, v.text_color());
-        }
+            frame_out = Some(frame);
+        });
         ui.add_space(6.0);
+        self.render_collapse_button(ui, palette, true, now);
+        frame_out.unwrap_or_else(|| {
+            let (focus, brk, paused) = self.pomo_buddy_flags();
+            self.buddy.frame(now, focus, brk, paused)
+        })
+    }
 
-        let rows: Vec<(Tab, egui::Response)> = [Tab::Stats, Tab::Pomodoro, Tab::Tasks, Tab::Theme]
-            .into_iter()
-            .map(|tab| (tab, ui.allocate_response(egui::vec2(width, 38.0), egui::Sense::click())))
-            .collect();
-        let painter = ui.painter();
-        for (tab, response) in &rows {
-            let r = response.rect;
-            let selected = *tab == self.tab;
-            if selected {
-                painter.rect_filled(r, 10.0, accent.gamma_multiply(0.16));
-            } else if response.hovered() {
-                painter.rect_filled(r, 10.0, v.text_color().gamma_multiply(0.05));
+    fn sidebar_header_expanded(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        now: Instant,
+    ) -> BuddyFrame {
+        ui.horizontal(|ui| {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+            let frame = self.tick_and_frame_buddy(ui.ctx(), rect.center(), response.hovered(), now);
+            self.render_header_wordmark(ui, palette, rect, &frame, now);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.render_collapse_button(ui, palette, false, now);
+            });
+            ui::buddy::paint_buddy(ui.painter(), rect, palette, &frame);
+            let mut clicked = response.clicked();
+            if frame.eat_progress.is_some() {
+                let stretch_target = buddy_body_rect(rect, &frame);
+                let stretch_resp = ui.interact(
+                    stretch_target,
+                    ui.id().with("buddy-stretch"),
+                    egui::Sense::click(),
+                );
+                clicked |= stretch_resp.clicked();
+                if frame.eat_stuck {
+                    stretch_resp.on_hover_text("Click to help!");
+                }
             }
-            let chip = egui::Rect::from_center_size(egui::pos2(r.left() + 24.0, r.center().y), egui::vec2(22.0, 22.0));
-            if selected {
-                painter.rect_filled(chip, 8.0, accent);
+            if clicked {
+                self.buddy.on_buddy_click(now);
             }
-            let ink = if selected { v.text_color() } else { v.text_color().gamma_multiply(0.72) };
-            ui::icon(painter, chip.center(), tab.icon(), if selected { on_accent } else { ink }, 0.72);
-            painter.text(
-                egui::pos2(r.left() + 46.0, r.center().y),
-                egui::Align2::LEFT_CENTER,
-                tab.label(),
-                egui::FontId::proportional(15.0),
-                ink,
-            );
-        }
-        for (tab, response) in rows {
-            if response.clicked() && self.tab != tab {
-                self.tab = tab;
-                let _ = tasks::set_setting(&self.db, "ui_tab", tab.name());
-            }
-        }
-        // the stretched buddy is clickable across its whole stretched body; allocating
-        // late wins it the overlap over the tabs it now covers
-        let mut poked = home_poked;
-        if stretched {
-            let sit_click = ui.allocate_rect(stretch_target, egui::Sense::click());
-            poked |= sit_click.clicked();
-            let _ = sit_click.on_hover_text("Click to help!");
-        }
-        if poked {
-            self.face.on_click(now);
-        }
+            frame
+        })
+        .inner
+    }
 
-        // Quit: a full row like the tabs above, not a stray glyph
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.add_space(10.0);
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 38.0), egui::Sense::click());
-            if response.hovered() {
-                ui.painter().rect_filled(rect, 10.0, v.text_color().gamma_multiply(0.05));
+    fn render_header_wordmark(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        buddy_rect: egui::Rect,
+        frame: &BuddyFrame,
+        now: Instant,
+    ) {
+        let (focus_running, _, _) = self.pomo_buddy_flags();
+        let subline = if self.pomo.state() == State::Running {
+            "FOCUS MODE"
+        } else {
+            "STANDBY"
+        };
+        let wordmark_text = ui::buddy::wordmark_visible_slice(frame.eat_progress, frame.eat_stuck);
+        let wordmark_color = if frame.eat_stuck {
+            palette.red
+        } else {
+            palette.fg
+        };
+        let full_w = ui
+            .painter()
+            .layout_no_wrap(
+                "deskbuddy.".to_owned(),
+                ui::fonts::sans(700, 16.0),
+                wordmark_color,
+            )
+            .size()
+            .x;
+        let wordmark = ui.painter().layout_no_wrap(
+            wordmark_text.to_owned(),
+            ui::fonts::sans(700, 16.0),
+            wordmark_color,
+        );
+        let sub = ui.painter().layout_no_wrap(
+            subline.to_owned(),
+            ui::fonts::mono(500, 10.0),
+            palette.muted,
+        );
+        let text_h = wordmark.size().y + 2.0 + sub.size().y;
+        let text_top = buddy_rect.center().y - text_h / 2.0;
+        let text_x = buddy_rect.right() + 8.0;
+        let wordmark_x = text_x + (full_w - wordmark.size().x).max(0.0);
+        let wordmark_rect =
+            egui::Rect::from_min_size(egui::pos2(wordmark_x, text_top), wordmark.size());
+        let wordmark_resp = ui.interact(
+            wordmark_rect,
+            ui.id().with("wordmark"),
+            egui::Sense::click(),
+        );
+        self.wordmark_hovered = wordmark_resp.hovered();
+        if wordmark_resp.clicked() {
+            self.buddy
+                .on_wordmark_click(focus_running, self.reduced_motion, now);
+        }
+        ui.painter()
+            .galley(wordmark_rect.min, wordmark, wordmark_color);
+        ui.painter().galley(
+            egui::pos2(text_x, text_top + wordmark_rect.height() + 2.0),
+            sub,
+            palette.muted,
+        );
+        wordmark_resp.on_hover_text("DeskBuddy");
+    }
+
+    fn render_collapse_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        compact: bool,
+        now: Instant,
+    ) {
+        let icon = if compact {
+            ui::Icon::CollapseRight
+        } else {
+            ui::Icon::CollapseLeft
+        };
+        let tip = if compact {
+            "Expand sidebar"
+        } else {
+            "Collapse sidebar"
+        };
+        let size = if compact {
+            egui::vec2(ui.available_width(), 26.0)
+        } else {
+            egui::vec2(24.0, 24.0)
+        };
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        if response.hovered() {
+            ui.painter().rect_filled(rect, 5.0, palette.elevated);
+        }
+        if response.has_focus() {
+            ui::focus_ring(ui.painter(), rect, 5.0, palette.accent);
+        }
+        let color = if response.hovered() {
+            palette.fg
+        } else {
+            palette.text_secondary
+        };
+        ui::icon(ui.painter(), rect.center(), icon, color, 0.85);
+        if response.clicked() {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+            self.buddy.on_sidebar_toggled(self.reduced_motion, now);
+            let val = if self.sidebar_collapsed { "on" } else { "off" };
+            if let Err(e) = tasks::set_setting(&self.db, "ui_sidebar_collapsed", val) {
+                eprintln!("desk-buddy: failed to save ui_sidebar_collapsed: {e}");
             }
-            let ink = v.text_color().gamma_multiply(0.72);
-            ui::icon(ui.painter(), egui::pos2(rect.left() + 24.0, rect.center().y), ui::Icon::Power, ink, 0.72);
-            ui.painter().text(
-                egui::pos2(rect.left() + 46.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                "Quit",
-                egui::FontId::proportional(15.0),
-                ink,
+        }
+        response.on_hover_text(tip);
+    }
+
+    fn pomo_buddy_flags(&self) -> (bool, bool, bool) {
+        let focus_running =
+            self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus;
+        let break_running =
+            self.pomo.state() == State::Running && self.pomo.phase() != Phase::Focus;
+        let paused = self.pomo.state() == State::Paused;
+        (focus_running, break_running, paused)
+    }
+
+    fn tick_and_frame_buddy(
+        &mut self,
+        ctx: &egui::Context,
+        center: egui::Pos2,
+        buddy_hovered: bool,
+        now: Instant,
+    ) -> BuddyFrame {
+        let (focus_running, break_running, paused) = self.pomo_buddy_flags();
+        let pointer_offset = self.buddy_pointer_offset(ctx, center);
+        self.buddy.tick(&BuddyTickContext {
+            now,
+            local_now: chrono::Local::now().naive_local(),
+            focus_running,
+            break_running,
+            paused,
+            desktop_idle: self.idle(),
+            pointer_offset,
+            hovered: buddy_hovered,
+            wordmark_hovered: self.wordmark_hovered,
+            reduced_motion: self.reduced_motion,
+        });
+        self.buddy.frame(now, focus_running, break_running, paused)
+    }
+
+    fn buddy_pointer_offset(&self, ctx: &egui::Context, center: egui::Pos2) -> Option<egui::Vec2> {
+        let (mx, my) = self.shared.pointer_pos.lock().ok().and_then(|g| *g)?;
+        let (wx, wy) = self.shared.xwin_pos.lock().ok().and_then(|g| *g)?;
+        let ppp = ctx.pixels_per_point().max(0.1);
+        let local = egui::pos2((mx - wx as f32) / ppp, (my - wy as f32) / ppp);
+        if !ctx.screen_rect().contains(local) {
+            return None;
+        }
+        Some(local - center)
+    }
+
+    fn sidebar_nav(&mut self, ui: &mut egui::Ui, palette: &Palette, compact: bool) {
+        let width = ui.available_width();
+        let open_count = tasks::counts(&self.db, tasks::today())
+            .map(|c| c.open)
+            .unwrap_or(0);
+        let tabs = [Tab::Stats, Tab::Pomodoro, Tab::Tasks, Tab::Theme];
+        let mut clicked_tab = None;
+        for tab in tabs {
+            let response = ui.allocate_response(egui::vec2(width, 34.0), egui::Sense::click());
+            let selected = tab == self.tab;
+            let badge = if tab == Tab::Tasks && open_count > 0 {
+                Some(open_count)
+            } else {
+                None
+            };
+            paint_nav_row(
+                ui.painter(),
+                &response,
+                palette,
+                tab,
+                selected,
+                compact,
+                badge,
             );
             if response.clicked() {
+                clicked_tab = Some(tab);
+            }
+            if compact {
+                response.on_hover_text(tab.label());
+            }
+        }
+        if let Some(tab) = clicked_tab {
+            self.tab = tab;
+        }
+    }
+
+    fn sidebar_footer(&mut self, ui: &mut egui::Ui, palette: &Palette, compact: bool) {
+        let width = ui.available_width();
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            let quit = ui.allocate_response(egui::vec2(width, 34.0), egui::Sense::click());
+            paint_footer_row(
+                ui.painter(),
+                &quit,
+                palette,
+                FooterRow {
+                    icon: ui::Icon::Power,
+                    label: "Quit",
+                    hotkey: None,
+                    active: false,
+                },
+                compact,
+            );
+            if quit.clicked() {
                 self.shared.quit.store(true, Ordering::Relaxed);
             }
-            let _ = response.on_hover_text("Quit DeskBuddy");
+            quit.on_hover_text("Quit DeskBuddy");
+
+            ui.add_space(2.0);
+            let settings = ui.allocate_response(egui::vec2(width, 34.0), egui::Sense::click());
+            paint_footer_row(
+                ui.painter(),
+                &settings,
+                palette,
+                FooterRow {
+                    icon: ui::Icon::Settings,
+                    label: "Settings",
+                    hotkey: Some(","),
+                    active: self.settings_open,
+                },
+                compact,
+            );
+            if settings.clicked() {
+                self.toggle_settings();
+            }
+            settings.on_hover_text("Settings (,)");
         });
     }
+
+    /// Unwinds one open overlay/focus level on `Esc` in strict priority order.
+    fn unwind_escape(&mut self, ctx: &egui::Context) -> EscapeLevel {
+        if self.tasks_tab.escape_calendar() {
+            return EscapeLevel::Calendar;
+        }
+        if self.tasks_tab.blur_capture(ctx) {
+            return EscapeLevel::CaptureBlur;
+        }
+        if self.settings_open {
+            self.settings_open = false;
+            self.settings_modal = ui::settings::SettingsModal::new();
+            self.data_epoch = self.data_epoch.wrapping_add(1);
+            return EscapeLevel::SettingsModal;
+        }
+        if self.tasks_tab.escape_editor() {
+            return EscapeLevel::TaskEditor;
+        }
+        if self.toasts.dismiss_newest() {
+            return EscapeLevel::Toast;
+        }
+        self.hide(ctx);
+        EscapeLevel::HideWindow
+    }
+
+    /// Processes `Esc`, Buddy shortcut/cheat keys, and global shortcuts before panels render.
+    fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.unwind_escape(ctx);
+            return;
+        }
+        let wants_kbd = ctx.wants_keyboard_input();
+        self.feed_buddy_keys(ctx, wants_kbd);
+        if wants_kbd {
+            return;
+        }
+        self.handle_global_shortcuts(ctx);
+    }
+
+    fn feed_buddy_keys(&mut self, ctx: &egui::Context, wants_kbd: bool) {
+        let buddy_keys: Vec<(egui::Key, egui::Modifiers)> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|ev| match ev {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if (*key == egui::Key::B && modifiers.ctrl && modifiers.alt)
+                        || (!wants_kbd
+                            && matches!(
+                                key,
+                                egui::Key::ArrowUp
+                                    | egui::Key::ArrowDown
+                                    | egui::Key::ArrowLeft
+                                    | egui::Key::ArrowRight
+                                    | egui::Key::B
+                                    | egui::Key::A
+                            )) =>
+                    {
+                        Some((*key, *modifiers))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        let now = Instant::now();
+        for (key, modifiers) in buddy_keys {
+            self.buddy.on_key_sequence(key, modifiers, now);
+        }
+    }
+
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        let key = |k: egui::Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        if key(egui::Key::Num1) {
+            self.tab = Tab::Stats;
+        } else if key(egui::Key::Num2) {
+            self.tab = Tab::Pomodoro;
+        } else if key(egui::Key::Num3) {
+            self.tab = Tab::Tasks;
+        } else if key(egui::Key::Num4) {
+            self.tab = Tab::Theme;
+        } else if key(egui::Key::N) {
+            self.tab = Tab::Tasks;
+            self.tasks_tab.request_capture_focus();
+        } else if key(egui::Key::Comma) {
+            self.toggle_settings();
+        } else if !self.settings_open && !self.tasks_tab.is_editor_open() && key(egui::Key::Space) {
+            self.shared.start_pause.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.buddy
+                .on_app_event(BuddyAppEvent::SettingsOpened, Instant::now());
+        } else {
+            self.settings_modal = ui::settings::SettingsModal::new();
+            self.data_epoch = self.data_epoch.wrapping_add(1);
+        }
+    }
+
+    fn handle_toast_action(&mut self, action: ui::toast::ToastAction) {
+        match action {
+            ui::toast::ToastAction::UndoDone { task_id, was_done } => {
+                if let Err(e) = tasks::set_done_on(&self.db, task_id, was_done, tasks::today()) {
+                    self.toasts.push(
+                        format!("Could not undo task: {e}"),
+                        ui::toast::ToastKind::Error,
+                        None,
+                    );
+                } else {
+                    self.refresh_task_counts();
+                    self.data_epoch = self.data_epoch.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    fn sync_pomo_pause_events(&mut self, now: Instant) {
+        let state = self.pomo.state();
+        match (self.prev_pomo_state, state) {
+            (State::Running, State::Paused) => {
+                self.buddy.on_app_event(BuddyAppEvent::TimerPaused, now);
+            }
+            (State::Paused, State::Running) => {
+                self.buddy.on_app_event(BuddyAppEvent::TimerResumed, now);
+            }
+            _ => {}
+        }
+        self.prev_pomo_state = state;
+    }
+
+    fn sync_task_count_events(&mut self, now: Instant) {
+        let Ok(curr) = tasks::counts(&self.db, tasks::today()) else {
+            return;
+        };
+        if let Some(prev) = self.prev_task_counts {
+            if prev != (curr.open, curr.done) {
+                self.data_epoch = self.data_epoch.wrapping_add(1);
+            }
+            if let Some(ev) = detect_task_count_event(prev, curr) {
+                self.buddy.on_app_event(ev, now);
+            }
+        }
+        self.prev_task_counts = Some((curr.open, curr.done));
+    }
+
+    fn refresh_task_counts(&mut self) {
+        if let Ok(curr) = tasks::counts(&self.db, tasks::today()) {
+            self.prev_task_counts = Some((curr.open, curr.done));
+        }
+    }
+
+    fn handle_tasks_action(&mut self, action: ui::tasks::TasksAction) {
+        match action {
+            ui::tasks::TasksAction::ToggleFocus(id) => {
+                let active_id = self.active_task().map(|t| t.id);
+                if active_id == Some(id) && self.pomo.state() == State::Running {
+                    self.pomo.pause();
+                } else {
+                    if let Err(e) = tasks::set_active(&self.db, Some(id)) {
+                        self.db_error = Some(format!("cannot set active task: {e}"));
+                        return;
+                    }
+                    self.data_epoch = self.data_epoch.wrapping_add(1);
+                    if self.pomo.state() == State::Idle {
+                        let events = self.pomo.start();
+                        self.handle(events);
+                    } else if self.pomo.state() == State::Paused && active_id == Some(id) {
+                        self.pomo.resume();
+                    }
+                }
+                self.sync_pomo_pause_events(Instant::now());
+            }
+            ui::tasks::TasksAction::TaskToggledDone {
+                task_id,
+                was_done,
+                title,
+            } => {
+                self.refresh_task_counts();
+                self.data_epoch = self.data_epoch.wrapping_add(1);
+                if !was_done {
+                    let all_done =
+                        tasks::counts(&self.db, tasks::today()).is_ok_and(|c| c.open == 0);
+                    self.buddy
+                        .on_app_event(BuddyAppEvent::TaskCompleted { all_done }, Instant::now());
+                }
+                let (msg, kind) = if was_done {
+                    (format!("{title} reopened"), ui::toast::ToastKind::Info)
+                } else {
+                    (format!("{title} completed"), ui::toast::ToastKind::Success)
+                };
+                self.toasts.push(
+                    msg,
+                    kind,
+                    Some((
+                        "Undo".into(),
+                        ui::toast::ToastAction::UndoDone { task_id, was_done },
+                    )),
+                );
+            }
+        }
+    }
+
+    fn handle_theme_action(&mut self, ctx: &egui::Context, action: ui::theme::ThemeAction) {
+        match action {
+            ui::theme::ThemeAction::SelectTheme(id) => {
+                self.theme_id = id;
+                if let Err(err) = tasks::set_setting(&self.db, "ui_theme", id.key()) {
+                    self.toasts.push(
+                        format!("Could not save theme: {err}"),
+                        ui::toast::ToastKind::Error,
+                        None,
+                    );
+                }
+                let colors = engine::current_colors();
+                let p = ui::themes::preset(id, colors.as_ref());
+                self.palette = Some(p);
+                ui::apply_palette(ctx, &p);
+                self.buddy
+                    .on_app_event(BuddyAppEvent::ThemeChanged, Instant::now());
+                self.toasts.push(
+                    format!("Theme: {}", id.label()),
+                    ui::toast::ToastKind::Info,
+                    None,
+                );
+            }
+            ui::theme::ThemeAction::SelectBackdrop(mode) => {
+                self.backdrop = mode;
+                if let Err(err) = tasks::set_setting(&self.db, "ui_backdrop", mode.key()) {
+                    self.toasts.push(
+                        format!("Could not save backdrop: {err}"),
+                        ui::toast::ToastKind::Error,
+                        None,
+                    );
+                }
+                if mode == ui::themes::BackdropMode::WallpaperBlur {
+                    self.theme.ensure_blur_loaded(ctx);
+                }
+            }
+            ui::theme::ThemeAction::WallpaperApplied(c) => {
+                let p = ui::themes::preset(self.theme_id, Some(&c));
+                self.palette = Some(p);
+                if self.theme_id == ui::themes::ThemeId::WallpaperAuto {
+                    ui::apply_palette(ctx, &p);
+                    self.buddy
+                        .on_app_event(BuddyAppEvent::ThemeChanged, Instant::now());
+                }
+                if self.backdrop == ui::themes::BackdropMode::WallpaperBlur {
+                    self.theme.ensure_blur_loaded(ctx);
+                }
+            }
+        }
+    }
+}
+
+fn load_pomo_settings(db: &rusqlite::Connection) -> Settings {
+    let secs = |key: &str, default: i64| {
+        Duration::from_secs(tasks::get_int(db, key, default).max(1) as u64)
+    };
+    Settings {
+        focus: secs("pomo_focus_sec", 1500),
+        short: secs("pomo_short_sec", 300),
+        long: secs("pomo_long_sec", 900),
+        rounds: tasks::get_int(db, "pomo_rounds", 4).max(1) as u32,
+    }
+}
+
+fn buddy_body_rect(slot: egui::Rect, frame: &BuddyFrame) -> egui::Rect {
+    let base_size = slot.width().min(slot.height()).max(1.0);
+    let body_size = egui::vec2(slot.width() * frame.scale.x, slot.height() * frame.scale.y);
+    let body_center = slot.center() + frame.offset * base_size;
+    egui::Rect::from_center_size(body_center, body_size)
+}
+
+fn detect_task_count_event(prev: (i64, i64), curr: tasks::Counts) -> Option<BuddyAppEvent> {
+    let (prev_open, prev_done) = prev;
+    if curr.done > prev_done {
+        Some(BuddyAppEvent::TaskCompleted {
+            all_done: curr.open == 0,
+        })
+    } else if curr.open > prev_open && curr.open + curr.done > prev_open + prev_done {
+        Some(BuddyAppEvent::TaskCreated)
+    } else {
+        None
+    }
+}
+
+struct FooterRow<'a> {
+    icon: ui::Icon,
+    label: &'a str,
+    hotkey: Option<&'a str>,
+    active: bool,
+}
+
+fn paint_nav_row(
+    painter: &egui::Painter,
+    response: &egui::Response,
+    palette: &Palette,
+    tab: Tab,
+    selected: bool,
+    compact: bool,
+    badge: Option<i64>,
+) {
+    let r = response.rect;
+    if selected {
+        painter.rect_filled(r, 5.0, palette.elevated);
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(r.left(), r.top() + 5.0),
+            egui::vec2(3.0, (r.height() - 10.0).max(8.0)),
+        );
+        painter.rect_filled(bar, 1.5, palette.accent);
+    } else if response.hovered() {
+        painter.rect_filled(r, 5.0, palette.elevated.gamma_multiply(0.55));
+    }
+    if response.has_focus() {
+        ui::focus_ring(painter, r, 5.0, palette.accent);
+    }
+    let icon_color = if selected {
+        palette.accent
+    } else {
+        palette.text_secondary
+    };
+    let text_color = if selected {
+        palette.fg
+    } else {
+        palette.text_secondary
+    };
+    if compact {
+        ui::icon(painter, r.center(), tab.icon(), icon_color, 0.78);
+        if badge.is_some() {
+            painter.circle_filled(
+                egui::pos2(r.right() - 8.0, r.top() + 8.0),
+                3.0,
+                palette.accent,
+            );
+        }
+        return;
+    }
+    ui::icon(
+        painter,
+        egui::pos2(r.left() + 20.0, r.center().y),
+        tab.icon(),
+        icon_color,
+        0.78,
+    );
+    painter.text(
+        egui::pos2(r.left() + 38.0, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        tab.label(),
+        ui::fonts::sans(if selected { 600 } else { 500 }, 13.5),
+        text_color,
+    );
+    if let Some(count) = badge {
+        let galley = painter.layout_no_wrap(
+            count.to_string(),
+            ui::fonts::mono(600, 10.5),
+            palette.text_secondary,
+        );
+        let badge_w = (galley.size().x + 10.0).max(20.0);
+        let badge_h = 18.0;
+        let badge_rect = egui::Rect::from_min_size(
+            egui::pos2(r.right() - 8.0 - badge_w, r.center().y - badge_h / 2.0),
+            egui::vec2(badge_w, badge_h),
+        );
+        let badge_fill = if selected {
+            palette.bg
+        } else {
+            palette.elevated
+        };
+        painter.rect_filled(badge_rect, 4.0, badge_fill);
+        painter.rect_stroke(badge_rect, 4.0, egui::Stroke::new(1.0_f32, palette.border));
+        painter.galley(
+            egui::pos2(
+                badge_rect.center().x - galley.size().x / 2.0,
+                badge_rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            palette.text_secondary,
+        );
+    }
+}
+
+fn paint_footer_row(
+    painter: &egui::Painter,
+    response: &egui::Response,
+    palette: &Palette,
+    row: FooterRow<'_>,
+    compact: bool,
+) {
+    let r = response.rect;
+    if row.active {
+        painter.rect_filled(r, 5.0, palette.elevated);
+    } else if response.hovered() {
+        painter.rect_filled(r, 5.0, palette.elevated.gamma_multiply(0.55));
+    }
+    if response.has_focus() {
+        ui::focus_ring(painter, r, 5.0, palette.accent);
+    }
+    let ink = if row.active || response.hovered() {
+        palette.fg
+    } else {
+        palette.text_secondary
+    };
+    if compact {
+        ui::icon(painter, r.center(), row.icon, ink, 0.78);
+        return;
+    }
+    ui::icon(
+        painter,
+        egui::pos2(r.left() + 20.0, r.center().y),
+        row.icon,
+        ink,
+        0.78,
+    );
+    painter.text(
+        egui::pos2(r.left() + 38.0, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        row.label,
+        ui::fonts::sans(500, 13.0),
+        ink,
+    );
+    if let Some(hotkey) = row.hotkey {
+        painter.text(
+            egui::pos2(r.right() - 10.0, r.center().y),
+            egui::Align2::RIGHT_CENTER,
+            hotkey,
+            ui::fonts::mono(500, 10.5),
+            palette.muted,
+        );
+    }
+}
+
+fn render_db_error_banner(ctx: &egui::Context, palette: &Palette, err: &str) {
+    let fill = palette.surface.lerp_to_gamma(palette.red, 0.18);
+    let frame = egui::Frame::none()
+        .fill(fill)
+        .inner_margin(egui::Margin::symmetric(14.0, 8.0));
+    let resp = egui::TopBottomPanel::top("db-error-banner")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Database error:")
+                        .font(ui::fonts::sans(700, 12.5))
+                        .color(palette.red),
+                );
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(ui::fonts::sans(500, 12.5))
+                        .color(palette.fg),
+                );
+            });
+        });
+    let r = resp.response.rect;
+    ctx.layer_painter(resp.response.layer_id).line_segment(
+        [
+            egui::pos2(r.left(), r.bottom() - 0.5),
+            egui::pos2(r.right(), r.bottom() - 0.5),
+        ],
+        egui::Stroke::new(1.0_f32, palette.red),
+    );
 }
 
 const CHIME: &str = "/usr/share/sounds/freedesktop/stereo/complete.oga";
@@ -843,7 +1490,11 @@ enum Away {
 /// paused this way: greet once. Still away, or no idle reading (no X): keep waiting
 /// quietly. The caller clears the flag itself when the focus resumed, was skipped or
 /// was reset.
-fn away_action(paused_by_away: bool, running_focus: bool, idle: Option<Duration>) -> (bool, Option<Away>) {
+fn away_action(
+    paused_by_away: bool,
+    running_focus: bool,
+    idle: Option<Duration>,
+) -> (bool, Option<Away>) {
     if running_focus {
         return match idle {
             Some(idle) if idle >= AWAY => (true, Some(Away::Pause)),
@@ -875,7 +1526,12 @@ const DND_LEVEL: u32 = 50;
 
 /// The next DND state and, when dunst's level should change, the level to set.
 /// `level` reads dunst's current one; it's only asked when a focus starts.
-fn dnd(state: Dnd, focusing: bool, enabled: bool, level: impl FnOnce() -> Option<u32>) -> (Dnd, Option<u32>) {
+fn dnd(
+    state: Dnd,
+    focusing: bool,
+    enabled: bool,
+    level: impl FnOnce() -> Option<u32>,
+) -> (Dnd, Option<u32>) {
     match (state, focusing) {
         (Dnd::Off, true) if !enabled => (Dnd::Skip, None),
         (Dnd::Off, true) => match level() {
@@ -889,7 +1545,11 @@ fn dnd(state: Dnd, focusing: bool, enabled: bool, level: impl FnOnce() -> Option
 }
 
 fn dunst_level() -> Option<u32> {
-    let out = Command::new("dunstctl").arg("get-pause-level").stderr(Stdio::null()).output().ok()?;
+    let out = Command::new("dunstctl")
+        .arg("get-pause-level")
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
@@ -899,439 +1559,32 @@ fn set_dunst_level(level: u32) {
     }
 }
 
-/// The brand face: 10×10 pixel frames, `#` lit, on the accent chip.
-const FACE_HAPPY: [&str; 10] = [
-    "..........", "..........", "..##..##..", "..##..##..", "..........", "..........", ".##....##.", "..######..", "..........", "..........",
-];
-/// The photo face: arched eyes and a smile — on a break.
-const FACE_BREAK: [&str; 10] = [
-    "..........", "..........", ".###..###.", ".#.#..#.#.", "..........", "..........", "..#....#..", "..######..", "..........", "..........",
-];
-/// The focus face: no eyes (they are drawn behind the half-cell glasses) and a flat,
-/// working mouth a row below the frames, so the two never touch.
-const FACE_FOCUS: [&str; 10] = [
-    "..........", "..........", "..........", "..........", "..........", "..........", "..........", "..........", "..######..", "..........",
-];
-const FACE_PAUSED: [&str; 10] = [
-    "..........", "..........", "..##..##..", "..##..##..", "..........", "...####...", "..######..", "..######..", "...####...", "..........",
-];
-const FACE_SLEEP: [&str; 10] = [
-    "..........", "..........", "..........", ".###..###.", "..........", "..........", "..........", "...####...", "..........", "..........",
-];
-const FACE_YAWN1: [&str; 10] = [
-    "..........", "..........", "..........", ".###..###.", "..........", "..........", "..######..", "..######..", "..........", "..........",
-];
-const FACE_YAWN2: [&str; 10] = [
-    "..........", "..........", "..........", ".##....##.", "..........", "..######..", ".########.", ".########.", "..######..", "..........",
-];
-/// The reactions rapid clicking cycles through.
-const FACE_TONGUE: [&str; 10] = [
-    "..........", "..........", "..##..##..", "..##..##..", "..........", "..........", "..######..", "...####...", "....##....", "..........",
-];
-const FACE_WINK: [&str; 10] = [
-    "..........", "..........", "......##..", "..##..##..", "..........", "..........", "..######..", "...####...", "..........", "..........",
-];
-const FACE_DIZZY: [&str; 10] = [
-    "..........", "..........", ".#.#..#.#.", "..#....#..", ".#.#..#.#.", "..........", "...####...", "...####...", "..........", "..........",
-];
-/// Queasy: X eyes and a wavy mouth, while the face shivers.
-const FACE_QUEASY: [&str; 10] = [
-    "..........", "..........", ".#.#..#.#.", "..#....#..", ".#.#..#.#.", "..........", ".##.##.##.", "..........", "..........", "..........",
-];
-/// Fully stretched over the wordmark: the features spread to the corners and the mouth
-/// opens into one wide bar across the whole body.
-const FACE_STRETCHED: [&str; 10] = [
-    "..........", "..........", ".##....##.", ".##....##.", "..........", "..........", ".########.", ".########.", "..........", "..........",
-];
-const FACE_GRIN: [&str; 10] = [
-    "..........", "..........", "..##..##..", "..##..##..", "..........", "..........", ".########.", ".########.", "..######..", "..........",
-];
-const FACE_CUTE: [&[&str; 10]; 4] = [&FACE_TONGUE, &FACE_WINK, &FACE_DIZZY, &FACE_GRIN];
-/// Clicks within this window of each other count as rapid.
-const FACE_STREAK: Duration = Duration::from_millis(900);
-/// How long a reaction face holds when the clicking stops.
-const FACE_REACTION: Duration = Duration::from_millis(900);
-/// Untouched for this long: yawn, then sleep.
-const FACE_SLEEP_AFTER: Duration = Duration::from_secs(5);
-/// No input for this long and the face starts talking to itself.
-const CHAT_AWAY: Duration = Duration::from_secs(60);
-/// Input again after having been away: it has something to say about that.
-const CHAT_BACK: Duration = Duration::from_secs(5);
-/// Idle-chatter milestones: how long away, and what it mutters.
-const CHAT_MILESTONES: [(Duration, &str); 3] = [
-    (Duration::from_secs(60), "Hello? Anyone there?"),
-    (Duration::from_secs(180), "Drink some water."),
-    (Duration::from_secs(420), "I napped. Twice."),
-];
-const STARTUP_LINES: [&str; 3] = ["Reporting for duty.", "Ready when you are.", "Let's get things done."];
-const RETURN_LINES: [&str; 3] = ["Getting distracted, hm?", "The tasks missed you.", "Back from the void."];
-const FOCUS_LINES: [&str; 3] = ["Let's do it!", "Glasses on. Focus.", "Locked in. Go."];
-const BREAK_LINES: [&str; 3] = ["Remember to take a walk.", "Drink some water!", "Stretch. Blink. Breathe."];
-const STUCK_LINES: [&str; 3] = ["Mmph!", "It won't budge!", "Pull!"];
-const RESCUED_LINES: [&str; 3] = ["Phew!", "It's out!", "Free at last!"];
-/// A blink every so often, for this long.
-const FACE_BLINK_EVERY: Duration = Duration::from_secs(4);
-const FACE_BLINK_FOR: Duration = Duration::from_millis(150);
-/// The eat-the-wordmark stunt: the buddy stretches right from its home spot, wide and
-/// fat over the text — it just ate it — shouting for help, and only snaps back once it
-/// has been clicked free.
-const EAT_STRETCH: Duration = Duration::from_millis(900);
-const EAT_SHRINK: Duration = Duration::from_millis(900);
-/// Sat ignored for this long, it gives up and hops home by itself.
-const EAT_STUCK_LIMIT: Duration = Duration::from_secs(45);
-/// How many clicks free the wordmark.
-const EAT_RESCUE_CLICKS: u32 = 3;
-
-/// What the frame draws: the pixel mask, whether the glasses overlay is on, whether
-/// this frame blinks, whether it is asleep (a `z` drifts), how far the buddy has
-/// stretched over the text (None = normal size), and — while queasy — the sweat
-/// drop's progress down the temple.
-#[derive(Debug, PartialEq)]
-struct FaceFrame {
-    mask: &'static [&'static str; 10],
-    glasses: bool,
-    blink: bool,
-    asleep: bool,
-    stretch: Option<f32>,
-    queasy: Option<f32>,
-}
-
-/// The brand face's memory: clicks, the sleep choreography, and the eating stunt.
-struct FaceState {
-    /// When it was constructed: blinks are phased against this.
-    born: Instant,
-    /// When it was last touched (constructed, clicked, or the timer kept it busy).
-    last_touched: Instant,
-    /// Clicks kept alive by `FACE_STREAK` between them.
-    streak: u32,
-    /// (index into FACE_CUTE, since) the reaction the clicking started.
-    playing: Option<(usize, Instant)>,
-    /// The yawn in progress.
-    yawning: Option<Instant>,
-    /// Yawned and gone to sleep.
-    asleep: bool,
-    /// The wordmark stunt in progress.
-    eating: Option<Eat>,
-    /// When the next stunt may start (awake idle only; postponed while busy).
-    next_eat: Instant,
-    /// What it is saying, and until when the bubble stays up.
-    speech: Option<(String, Instant)>,
-    /// When the user was last seen going idle, if they are away right now.
-    away_since: Option<Instant>,
-    /// The next chatter milestone to mutter.
-    chat_stage: usize,
-    /// Whether the previous frame was a running focus: the "let's do it" line fires on
-    /// the rising edge only.
-    was_focus: bool,
-    /// Same for a running break: the care reminder fires once.
-    was_brk: bool,
-}
-
-/// The stages of the wordmark stunt.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Eat {
-    /// Stretching right over the text, mouth open.
-    Stretch(Instant),
-    /// Fully stretched, stuck, shouting for help. `clicks` counts the rescue attempts.
-    Stuck { clicks: u32, since: Instant },
-    /// Snapping back to normal with the wordmark free.
-    Shrink(Instant),
-}
-
-impl FaceState {
-    fn new(now: Instant) -> Self {
-        // first stunt a comfortable while after launch; later ones 45–75 s apart
-        let jitter = u64::from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_millis() / 32 % 30);
-        let mut face = FaceState {
-            born: now,
-            last_touched: now,
-            streak: 0,
-            playing: None,
-            yawning: None,
-            asleep: false,
-            eating: None,
-            next_eat: now + Duration::from_secs(45 + jitter),
-            speech: None,
-            away_since: None,
-            chat_stage: 0,
-            was_focus: false,
-            was_brk: false,
-        };
-        face.say(pick(&STARTUP_LINES), now, Duration::from_secs(5));
-        face
-    }
-
-    /// Say something for a while.
-    fn say(&mut self, text: String, now: Instant, hold: Duration) {
-        self.speech = Some((text, now + hold));
-    }
-
-    /// The away/back watcher: mutter at the empty desk, tease on the return. Silence
-    /// while the timer runs — the face is working, and the focus has its own notices.
-    fn chat_tick(&mut self, idle: Option<Duration>, busy: bool, now: Instant) {
-        if self.speech.as_ref().map_or(false, |(_, until)| now >= *until) {
-            self.speech = None;
-        }
-        let Some(idle) = idle else { return };
-        if busy {
-            self.away_since = None;
-            self.chat_stage = 0;
-            return;
-        }
-        if idle >= CHAT_AWAY {
-            if self.away_since.is_none() {
-                self.away_since = Some(now);
-            }
-            let away = now.duration_since(self.away_since.unwrap());
-            // catch up to the newest passed milestone and mutter only that one
-            let mut passed = None;
-            while self.chat_stage < CHAT_MILESTONES.len() && away >= CHAT_MILESTONES[self.chat_stage].0 {
-                passed = Some(CHAT_MILESTONES[self.chat_stage].1);
-                self.chat_stage += 1;
-            }
-            if let Some(text) = passed {
-                self.say(text.into(), now, Duration::from_secs(6));
-            }
-        } else if idle < CHAT_BACK && self.away_since.take().is_some() {
-            self.chat_stage = 0;
-            if now.duration_since(self.away_since.unwrap_or(now)) >= CHAT_AWAY {
-                self.say(pick(&RETURN_LINES), now, Duration::from_secs(5));
-            }
-        }
-    }
-
-    /// A tap on the face: wake, count the streak, start the next reaction face. If the
-    /// face is stuck on the wordmark, clicks are rescue attempts instead —
-    /// `EAT_RESCUE_CLICKS` of them pop the wordmark free.
-    fn on_click(&mut self, now: Instant) {
-        if matches!(self.eating, Some(Eat::Stuck { .. })) {
-            let rescued = match self.eating {
-                Some(Eat::Stuck { clicks, .. }) => clicks + 1 >= EAT_RESCUE_CLICKS,
-                _ => false,
-            };
-            self.streak = self.streak.wrapping_add(1);
-            self.last_touched = now;
-            self.asleep = false;
-            self.yawning = None;
-            self.playing = Some(((self.streak as usize - 1) % FACE_CUTE.len(), now));
-            if rescued {
-                // clear the reaction so the snap-back plays cleanly
-                self.playing = None;
-                self.eating = Some(Eat::Shrink(now));
-                self.say(pick(&RESCUED_LINES), now, Duration::from_secs(5));
-            } else {
-                if let Some(Eat::Stuck { clicks, .. }) = self.eating.as_mut() {
-                    *clicks += 1;
-                }
-                // the next reaction face plays in place, as the rescue attempt
-                self.playing = Some(((self.streak as usize - 1) % FACE_CUTE.len(), now));
-                self.say(pick(&STUCK_LINES), now, Duration::from_millis(1500));
-            }
-            return;
-        }
-        self.streak = match self.last_touched {
-            t if now.duration_since(t) < FACE_STREAK => self.streak + 1,
-            _ => 1,
-        };
-        self.last_touched = now;
-        self.asleep = false;
-        self.yawning = None;
-        self.eating = None;
-        self.playing = Some(((self.streak as usize - 1) % FACE_CUTE.len(), now));
-    }
-
-    /// The frame to draw. While a focus runs it wears glasses and stays awake; on a
-    /// break it grins with closed eyes; paused it gapes; untouched for five seconds it
-    /// yawns and dozes off; rapid clicks cycle the reaction faces; and every minute or
-    /// so of quiet it eats the wordmark and spits it back out.
-    fn frame(&mut self, focus: bool, brk: bool, paused: bool, now: Instant) -> FaceFrame {
-        // expired speech goes away this frame, whatever else is going on — chat_tick
-        // is gated during the stunt and could never clear it there
-        if self.speech.as_ref().map_or(false, |(_, until)| now >= *until) {
-            self.speech = None;
-        }
-        if let Some((i, since)) = self.playing {
-            if now.duration_since(since) < FACE_REACTION {
-                // stuck over the wordmark: reactions play in place, stretched
-                let stretch = if matches!(self.eating, Some(Eat::Stuck { .. })) { Some(1.0) } else { None };
-                return FaceFrame { mask: FACE_CUTE[i], glasses: focus, blink: false, asleep: false, stretch, queasy: None };
-            }
-            self.playing = None;
-        }
-        // the timer keeps it busy: no dozing off during a focus or its break, and the
-        // stunt waits for a quiet moment
-        if focus || brk || paused {
-            if self.eating.is_none() {
-                self.next_eat = self.next_eat.max(now + Duration::from_secs(30));
-            }
-        }
-        if focus || brk {
-            self.last_touched = now;
-            self.asleep = false;
-            self.yawning = None;
-        }
-        let since_born = now.duration_since(self.born);
-        // no blinking behind the glasses: the rims would cut the closed eyes off
-        let blink = !focus
-            && since_born.as_millis() % (FACE_BLINK_EVERY.as_millis() + FACE_BLINK_FOR.as_millis()) < FACE_BLINK_FOR.as_millis();
-        // a focus starting deserves a word of encouragement; a break starting, a
-        // reminder to actually rest
-        if focus && !self.was_focus {
-            self.say(pick(&FOCUS_LINES), now, Duration::from_secs(5));
-        }
-        self.was_focus = focus;
-        if brk && !self.was_brk {
-            self.say(pick(&BREAK_LINES), now, Duration::from_secs(6));
-        }
-        self.was_brk = brk;
-        if focus {
-            return FaceFrame { mask: &FACE_FOCUS, glasses: true, blink, asleep: false, stretch: None, queasy: None };
-        }
-        if brk {
-            return FaceFrame { mask: &FACE_BREAK, glasses: false, blink: false, asleep: false, stretch: None, queasy: None };
-        }
-        if paused {
-            return FaceFrame { mask: &FACE_PAUSED, glasses: false, blink: false, asleep: false, stretch: None, queasy: None };
-        }
-        // the stunt fires on schedule even out of a nap — it wakes the face up — and
-        // counts as activity, so the sleep countdown restarts after it
-        if self.eating.is_none() && now >= self.next_eat {
-            self.eating = Some(Eat::Stretch(now));
-            self.asleep = false;
-            self.yawning = None;
-            self.last_touched = now;
-        }
-        if self.asleep {
-            // no pushing the schedule here: when the stunt comes due it wakes the face
-            return FaceFrame { mask: &FACE_SLEEP, glasses: false, blink: false, asleep: true, stretch: None, queasy: None };
-        }
-        if let Some(y) = self.yawning {
-            // two frames of yawn, then straight into the sleeping face
-            let since = now.duration_since(y);
-            if since >= Duration::from_millis(1200) {
-                self.asleep = true;
-                return FaceFrame { mask: &FACE_SLEEP, glasses: false, blink: false, asleep: true, stretch: None, queasy: None };
-            }
-            let mask = if since < Duration::from_millis(600) { &FACE_YAWN1 } else { &FACE_YAWN2 };
-            return FaceFrame { mask, glasses: false, blink: false, asleep: false, stretch: None, queasy: None };
-        }
-        // the doze countdown restarted at the last touch (a click, the timer, the stunt)
-        // — and it holds off while the stunt is in flight, so its final frame can land
-        if self.eating.is_none() && now.duration_since(self.last_touched) >= FACE_SLEEP_AFTER {
-            self.yawning = Some(now);
-            return FaceFrame { mask: &FACE_YAWN1, glasses: false, blink: false, asleep: false, stretch: None, queasy: None };
-        }
-        if let Some(e) = self.eating {
-            // smoothstep for the stretch; the snap-back overshoots and springs
-            let smooth = |part: f32| {
-                let c = part.clamp(0.0, 1.0);
-                c * c * (3.0 - 2.0 * c)
-            };
-            let bounce = |part: f32| {
-                let t = part.clamp(0.0, 1.0);
-                let (c1, c3) = (1.70158_f32, 2.70158_f32);
-                1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
-            };
-            let (mask, stretch, queasy) = match e {
-                Eat::Stretch(start) => {
-                    let t = now.duration_since(start);
-                    if t < EAT_STRETCH {
-                        // chomping: the mouth opens and closes while the body stretches
-                        let mask = if (t.as_millis() / 110) % 2 == 0 { &FACE_GRIN } else { &FACE_HAPPY };
-                        (mask, Some(smooth(t.as_secs_f32() / EAT_STRETCH.as_secs_f32())), None)
-                    } else {
-                        // fully stretched over the text: stuck, shouting for help
-                        self.eating = Some(Eat::Stuck { clicks: 0, since: now });
-                        self.say("HELP ME!".into(), now, Duration::from_secs(4));
-                        (&FACE_QUEASY, Some(1.0), Some(0.4))
-                    }
-                }
-                Eat::Stuck { clicks: _, since } => {
-                    // stuck: keep shouting, and give up eventually if nobody comes
-                    if self.speech.is_none() {
-                        self.say("HELP ME!".into(), now, Duration::from_secs(4));
-                    }
-                    if now.duration_since(since) >= EAT_STUCK_LIMIT {
-                        self.eating = Some(Eat::Shrink(now));
-                        self.say("Fine, I'll let it go.".into(), now, Duration::from_secs(5));
-                        (&FACE_HAPPY, Some(1.0), None)
-                    } else {
-                        (&FACE_STRETCHED, Some(1.0), Some(0.5))
-                    }
-                }
-                Eat::Shrink(start) => {
-                    let t = now.duration_since(start);
-                    if t >= EAT_SHRINK {
-                        // normal again, the wordmark back where it belongs
-                        self.eating = None;
-                        self.last_touched = now;
-                        self.next_eat = now
-                            + Duration::from_secs(45 + u64::from((now.duration_since(self.born).as_millis() / 700 % 30) as u32));
-                        (&FACE_HAPPY, None, None)
-                    } else {
-                        // snapping back, squashing a little past normal and springing up
-                        (&FACE_HAPPY, Some(1.0 - bounce(t.as_secs_f32() / EAT_SHRINK.as_secs_f32())), None)
-                    }
-                }
-            };
-            return FaceFrame { mask, glasses: false, blink: false, asleep: false, stretch, queasy };
-        }
-        FaceFrame { mask: &FACE_HAPPY, glasses: false, blink, asleep: false, stretch: None, queasy: None }
-    }
-}
-
-/// Eye offsets (half-cells) for a pointer `dx`/`dy` away from the face, in logical
-/// points: the eyes lead toward the mouse and clamp at the lens edges — they only move
-/// when the mouse does.
-fn gaze_towards(dx: f32, dy: f32) -> (f32, f32) {
-    ((dx / 150.0).clamp(-2.0, 2.0), (dy / 100.0).clamp(-1.5, 1.5))
-}
-
-/// Whether the eyes are mid-blink at `ms` since the face was born.
-fn eye_blink(ms: u128) -> bool {
-    let t = ms % 5200;
-    t >= 500 && t < 1000
-}
-
-/// A random line, by the clock's low bits.
-fn pick(lines: &[&str]) -> String {
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_millis();
-    lines[(ms as usize) % lines.len()].to_string()
-}
-
-/// The `z` over a sleeping face: a proper five-unit Z at the chip's top-right corner,
-/// clear of the eyes, drifting two spots with the milliseconds given.
-fn paint_z(painter: &egui::Painter, grid: egui::Rect, u: f32, ms: u128, ink: egui::Color32) {
-    let ox = if (ms / 700) % 2 == 0 { 14.0 } else { 15.0 };
-    let at = |x0: f32, y0: f32, x1: f32, y1: f32| {
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(grid.left() + (ox + x0) * u, grid.top() + y0 * u),
-                egui::pos2(grid.left() + (ox + x1) * u, grid.top() + y1 * u),
-            ),
-            0.0,
-            ink,
-        );
-    };
-    at(0.0, 0.0, 4.0, 1.0); // top bar
-    at(2.0, 1.0, 3.0, 2.0); // diagonal, upper
-    at(1.0, 2.0, 2.0, 3.0); // diagonal, lower
-    at(0.0, 3.0, 4.0, 4.0); // bottom bar
-}
-
 /// Ten minutes on, rounded up to a whole minute (reminder times are HH:MM).
 fn snooze_at(now: chrono::NaiveDateTime) -> chrono::NaiveDateTime {
     use chrono::Timelike;
     let at = now + chrono::Duration::minutes(10);
-    let whole = at.with_second(0).unwrap().with_nanosecond(0).unwrap();
-    if whole < at { whole + chrono::Duration::minutes(1) } else { whole }
+    let whole = at
+        .with_second(0)
+        .and_then(|t| t.with_nanosecond(0))
+        .unwrap_or(at);
+    if whole < at {
+        whole + chrono::Duration::minutes(1)
+    } else {
+        whole
+    }
 }
 
 fn spawn_reaped(program: &str, args: &[&str]) -> bool {
-    match Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+    match Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
         Ok(mut child) => {
             std::thread::spawn(move || {
-                let _ = child.wait();
+                drop(child.wait());
             });
             true
         }
@@ -1360,13 +1613,20 @@ const MENU_WIDTH: f32 = 180.0;
 /// shortcut: assumes a bar at the top of the screen; a bottom bar would push the menu off
 /// screen — flip it above the click if that setup ever matters.
 fn menu_pos((x, y): (i16, i16), pixels_per_point: f32) -> egui::Pos2 {
-    let (x, y) = (f32::from(x) / pixels_per_point, f32::from(y) / pixels_per_point);
+    let (x, y) = (
+        f32::from(x) / pixels_per_point,
+        f32::from(y) / pixels_per_point,
+    );
     egui::pos2((x - MENU_WIDTH).max(0.0), y + 12.0)
 }
 
 /// The tray menu's items, worded for what clicking them will do now.
 fn menu_labels(visible: bool, state: State) -> [&'static str; 3] {
-    let window = if visible { "Hide window" } else { "Show window" };
+    let window = if visible {
+        "Hide window"
+    } else {
+        "Show window"
+    };
     let timer = match state {
         State::Idle => "Start timer",
         State::Running => "Pause timer",
@@ -1377,13 +1637,21 @@ fn menu_labels(visible: bool, state: State) -> [&'static str; 3] {
 
 /// The recap is due once its time has come today, if it wasn't sent today — and only if
 /// DeskBuddy was running by then: started later, that day's recap is skipped.
-fn recap_due(now: chrono::NaiveDateTime, at: chrono::NaiveTime, last: Option<chrono::NaiveDate>, started: chrono::NaiveDateTime) -> bool {
+fn recap_due(
+    now: chrono::NaiveDateTime,
+    at: chrono::NaiveTime,
+    last: Option<chrono::NaiveDate>,
+    started: chrono::NaiveDateTime,
+) -> bool {
     let today = now.date();
     last != Some(today) && now.time() >= at && (started.date() < today || started.time() <= at)
 }
 
 /// A reminder due more than a minute before the app started fired while it wasn't running.
-fn reminder_head(at: Option<chrono::NaiveDateTime>, started: chrono::NaiveDateTime) -> &'static str {
+fn reminder_head(
+    at: Option<chrono::NaiveDateTime>,
+    started: chrono::NaiveDateTime,
+) -> &'static str {
     match at {
         Some(at) if at < started - chrono::Duration::minutes(1) => "Missed reminder",
         _ => "Reminder",
@@ -1393,12 +1661,24 @@ fn reminder_head(at: Option<chrono::NaiveDateTime>, started: chrono::NaiveDateTi
 /// Chime for events from `tick` only: there a phase ran out on its own. Skip, Reset and
 /// Quit end phases through other calls, and the user who pressed them needs no sound.
 fn chime_due(ticked: &[Event]) -> bool {
-    ticked.iter().any(|e| matches!(e, Event::FocusEnded { .. } | Event::BreakEnded(_)))
+    ticked
+        .iter()
+        .any(|e| matches!(e, Event::FocusEnded { .. } | Event::BreakEnded(_)))
 }
 
 /// (title, body) for the notification that a focus phase ended into the break `next`.
-fn focus_ended_text(skipped: bool, next: Phase, break_minutes: u64, rounds: u32) -> (String, String) {
-    let title = if skipped { "Focus skipped" } else { "Focus complete" }.to_string();
+fn focus_ended_text(
+    skipped: bool,
+    next: Phase,
+    break_minutes: u64,
+    rounds: u32,
+) -> (String, String) {
+    let title = if skipped {
+        "Focus skipped"
+    } else {
+        "Focus complete"
+    }
+    .to_string();
     let body = match next {
         Phase::LongBreak => format!("{rounds} rounds done · long break · {break_minutes} min"),
         _ => format!("short break · {break_minutes} min"),
@@ -1410,22 +1690,13 @@ fn break_over_text(round: u32, rounds: u32) -> String {
     format!("round {round} of {rounds} · press Start")
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        static FRAMES: AtomicU64 = AtomicU64::new(0);
-        if std::env::var_os("DBG_FRAMES").is_some() {
-            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() % 100000;
-            if FRAMES.fetch_add(1, Ordering::Relaxed) % 30 == 0 {
-                eprintln!("frame {} t={} visible={}", FRAMES.load(Ordering::Relaxed), t, self.visible);
+impl App {
+    fn sync_shared_and_window(&mut self, ctx: &egui::Context) {
+        if let Ok(mut guard) = self.shared.ctx.lock() {
+            if guard.is_none() {
+                *guard = Some(ctx.clone());
             }
         }
-        // first frame: publish the context so the tray thread can wake us
-        if self.shared.ctx.lock().unwrap().is_none() {
-            *self.shared.ctx.lock().unwrap() = Some(ctx.clone());
-        }
-        // the heartbeat's X11 ground truth wins over bookkeeping: the window can be
-        // mapped by anyone, and the tray menu's Show/Hide label and the face
-        // animation have to follow what is actually on screen
         self.visible = self.shared.mapped.load(Ordering::Relaxed);
         self.tray_menu(ctx);
         if self.shared.quit.load(Ordering::Relaxed) {
@@ -1435,23 +1706,15 @@ impl eframe::App for App {
             self.visible = !self.visible;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.visible));
         }
-        // window X button hides instead of quitting (the sidebar's Quit actually quits)
-        if !self.shared.quit.load(Ordering::Relaxed) && ctx.input(|i| i.viewport().close_requested()) {
+        if !self.shared.quit.load(Ordering::Relaxed)
+            && ctx.input(|i| i.viewport().close_requested())
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide(ctx);
         }
-        // Space acts like the tray's right-click, except while typing. Consumed, so a
-        // focused button (Start, after a click) doesn't take it too and undo the toggle.
-        let typing = ctx.wants_keyboard_input();
-        if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
-            self.shared.start_pause.store(true, Ordering::Relaxed);
-        }
-        // Esc closes the innermost open popup, else hides
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) && !self.tasks_tab.escape() {
-            self.hide(ctx);
-        }
+    }
 
-        // the clock: whatever passed since the last frame
+    fn advance_clock(&mut self, ctx: &egui::Context) -> Vec<Event> {
         let now = Instant::now();
         let mut events = self.pomo.tick(now - self.last_tick);
         self.last_tick = now;
@@ -1472,27 +1735,89 @@ impl eframe::App for App {
                 }
             });
         }
+        events
+    }
 
-        let colors = self.status_colors();
-        let v = ctx.style().visuals.clone();
-        let bg = self.palette.map(|p| p.bg).unwrap_or(v.window_fill);
-        ui::backdrop::paint(ctx, bg, ui::backdrop::shade_of(bg, v.dark_mode));
-        // the sidebar: a slightly recessed sheet over the background, a hairline at its edge
-        let side_fill = if ctx.style().visuals.dark_mode { egui::Color32::from_black_alpha(45) } else { ui::white(90) };
+    fn render_shell(&mut self, ctx: &egui::Context, events: &mut Vec<Event>) -> f32 {
+        let anim_time = if self.reduced_motion { 0.0 } else { 1.0 / 12.0 };
+        ctx.all_styles_mut(|s| s.animation_time = anim_time);
+
+        if self.backdrop == ui::themes::BackdropMode::WallpaperBlur {
+            self.theme.ensure_blur_loaded(ctx);
+        }
+        let palette = self.current_palette();
+        ui::backdrop::paint_mode(ctx, &palette, self.backdrop, self.theme.blur_texture());
+        if let Some(err) = self.db_error.as_deref() {
+            render_db_error_banner(ctx, &palette, err);
+        }
+
+        let compact = self.sidebar_collapsed || ctx.screen_rect().width() < 760.0;
+        let sidebar_width = if compact { 62.0 } else { 208.0 };
         let side = egui::Frame::none()
-            .fill(side_fill)
-            .stroke(egui::Stroke::new(1.0_f32, ui::surface(&ctx.style().visuals).1))
-            .inner_margin(egui::Margin::symmetric(10.0, 0.0));
-        egui::SidePanel::left("sidebar").resizable(false).exact_width(170.0).frame(side).show(ctx, |ui| self.sidebar(ui));
+            .fill(palette.sidebar)
+            .inner_margin(egui::Margin::symmetric(10.0, 12.0));
+        let side_resp = egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .exact_width(sidebar_width)
+            .show_separator_line(false)
+            .frame(side)
+            .show(ctx, |ui| self.sidebar(ui, &palette, compact));
+        let sr = side_resp.response.rect;
+        ctx.layer_painter(side_resp.response.layer_id).line_segment(
+            [
+                egui::pos2(sr.right() - 0.5, sr.top()),
+                egui::pos2(sr.right() - 0.5, sr.bottom()),
+            ],
+            egui::Stroke::new(1.0_f32, palette.border),
+        );
+
         let central = egui::Frame::none().inner_margin(16.0);
-        egui::CentralPanel::default().frame(central).show(ctx, |ui| match self.tab {
-            Tab::Stats => self.stats_tab.show(ui, &self.db, tasks::today()),
+        egui::CentralPanel::default()
+            .frame(central)
+            .show(ctx, |ui| self.render_central_panel(ctx, ui, events));
+
+        if self.settings_open
+            && !self.settings_modal.show(
+                ctx,
+                &self.db,
+                &mut self.pomo,
+                &palette,
+                &mut self.reduced_motion,
+            )
+        {
+            self.settings_open = false;
+            self.settings_modal = ui::settings::SettingsModal::new();
+            self.data_epoch = self.data_epoch.wrapping_add(1);
+        }
+        if let Some(action) = self.toasts.show(ctx, &palette) {
+            self.handle_toast_action(action);
+        }
+        if self.buddy.debug_open() {
+            let anchor = egui::pos2(sr.right() + 12.0, sr.top() + 12.0);
+            ui::buddy::render_debug_panel(ctx, anchor, &palette, &self.buddy, Instant::now());
+        }
+        sr.width()
+    }
+
+    fn render_central_panel(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        events: &mut Vec<Event>,
+    ) {
+        match self.tab {
+            Tab::Stats => self.render_overview_tab(ui),
             Tab::Theme => {
-                if let Some(c) = self.theme.show(ui, &self.db, colors) {
-                    self.palette = Palette::from_colors(&c);
-                    if let Some(p) = self.palette {
-                        ui::apply_palette(ctx, &p);
-                    }
+                let palette = self.current_palette();
+                if let Some(action) = self.theme.show(
+                    ui,
+                    &self.db,
+                    &palette,
+                    self.theme_id,
+                    self.backdrop,
+                    self.reduced_motion,
+                ) {
+                    self.handle_theme_action(ctx, action);
                 }
             }
             Tab::Pomodoro => {
@@ -1505,32 +1830,114 @@ impl eframe::App for App {
                         stats
                     }
                 };
-                self.pomodoro_tab.show(ui, &mut self.pomo, &self.db, &self.palette, stats, &mut events)
+                let palette = self.current_palette();
+                self.pomodoro_tab
+                    .show(ui, &mut self.pomo, &self.db, &palette, stats, events);
             }
-            Tab::Tasks => self.tasks_tab.show(ctx, ui, &self.db, tasks::today(), colors, self.db_error.as_deref()),
-        });
+            Tab::Tasks => {
+                let palette = self.current_palette();
+                let active_focus = (
+                    self.active_task().map(|t| t.id),
+                    self.pomo.state() == State::Running,
+                );
+                if let Some(action) = self.tasks_tab.show(
+                    ctx,
+                    ui,
+                    &self.db,
+                    tasks::today(),
+                    &palette,
+                    Some(active_focus),
+                ) {
+                    self.handle_tasks_action(action);
+                }
+                self.sync_task_count_events(Instant::now());
+            }
+        }
+    }
+
+    fn render_overview_tab(&mut self, ui: &mut egui::Ui) {
+        let palette = self.current_palette();
+        let active_title = self.active_task().map(|t| t.title);
+        let now = chrono::Local::now().naive_local();
+        let overview_ctx = ui::stats::OverviewContext {
+            db: &self.db,
+            today: now.date(),
+            now,
+            pomo_state: self.pomo.state(),
+            pomo_phase: self.pomo.phase(),
+            pomo_remaining: self.pomo.remaining(),
+            pomo_total: self.pomo.total(),
+            pomo_round: self.pomo.round(),
+            pomo_rounds: self.pomo.rounds(),
+            active_task_title: active_title.as_deref(),
+            active_phase_started_at: self.active_phase_started_at,
+            buddy_mood_line: None,
+            data_epoch: self.data_epoch,
+            palette: &palette,
+        };
+        if let Some(action) = self.stats_tab.show(ui, &overview_ctx) {
+            match action {
+                ui::stats::OverviewAction::OpenFocus => self.tab = Tab::Pomodoro,
+                ui::stats::OverviewAction::OpenTasks => self.tab = Tab::Tasks,
+            }
+        }
+    }
+
+    fn schedule_repaint(&self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let delay = if self.pomo.state() == State::Running {
+            if self.visible {
+                Duration::from_millis(33)
+            } else {
+                frame_delay(false, self.pomo.remaining())
+            }
+        } else if self.visible && self.buddy.needs_animation_frame(now) {
+            Duration::from_millis(33)
+        } else if self.away_paused {
+            Duration::from_secs(1)
+        } else {
+            self.buddy.next_wakeup(now).min(Duration::from_secs(60))
+        };
+        ctx.request_repaint_after(delay);
+    }
+}
+
+fn log_debug_frame(visible: bool) {
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    if std::env::var_os("DBG_FRAMES").is_some() {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            % 100_000;
+        if FRAMES.fetch_add(1, Ordering::Relaxed).is_multiple_of(30) {
+            eprintln!(
+                "frame {} t={} visible={}",
+                FRAMES.load(Ordering::Relaxed),
+                t,
+                visible
+            );
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        log_debug_frame(self.visible);
+        self.sync_shared_and_window(ctx);
+        self.handle_keyboard(ctx);
+        let mut events = self.advance_clock(ctx);
+        self.sync_pomo_pause_events(Instant::now());
+        self.render_shell(ctx, &mut events);
         self.handle(events);
         self.reminder_actions();
         self.away_check();
+        self.sync_pomo_pause_events(Instant::now());
         self.do_not_disturb();
-
-        // keep frames coming: a running phase ticks the clock (hidden or not), an
-        // away-paused one keeps watch for the user's return, and otherwise the brand
-        // face blinks and yawns on its own schedule. Frames also drive sync_visible,
-        // so they can never stop entirely.
-        if self.pomo.state() == State::Running {
-            // a visible window animates the ring AND the face's mouse-following eyes
-            if self.visible {
-                ctx.request_repaint_after(Duration::from_millis(33));
-            } else {
-                ctx.request_repaint_after(frame_delay(false, self.pomo.remaining()));
-            }
-        } else if self.away_paused {
-            ctx.request_repaint_after(Duration::from_secs(1));
-        } else if self.face.eating.is_some() || self.visible {
-            // the stunt and the face animations need ~30 fps to read as smooth
-            ctx.request_repaint_after(Duration::from_millis(33));
+        if self.pomo.state() == State::Idle {
+            self.active_phase_started_at = None;
         }
+        self.schedule_repaint(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1538,21 +1945,99 @@ impl eframe::App for App {
         let events = self.pomo.reset();
         self.handle(events);
         self.do_not_disturb();
+        self.buddy
+            .on_app_event(BuddyAppEvent::AppClosing, Instant::now());
     }
 }
 
-/// Fixed size, so tiling window managers float it: xmonad, i3, dwm and sway float a
-/// window whose min and max size are equal; the dialog type covers i3, KDE, GNOME, Hyprland.
+/// Resizable dialog viewport (640x440 minimum, 960x600 initial) so tiling WMs float it.
 fn viewport(show: bool) -> egui::ViewportBuilder {
-    let size = [960.0, 600.0];
     egui::ViewportBuilder::default()
-        .with_inner_size(size)
-        .with_min_inner_size(size)
-        .with_max_inner_size(size)
-        .with_resizable(false)
+        .with_inner_size([960.0, 600.0])
+        .with_min_inner_size([640.0, 440.0])
+        .with_resizable(true)
         .with_window_type(egui::X11WindowType::Dialog)
         .with_title("DeskBuddy")
         .with_visible(show)
+}
+
+fn is_deskbuddy_window(conn: &x11rb::rust_connection::RustConnection, w: u32) -> bool {
+    use x11rb::protocol::xproto::{self, ConnectionExt};
+    let title = |prop: xproto::Atom, kind: xproto::Atom| -> Option<Vec<u8>> {
+        let cookie = conn.get_property(false, w, prop, kind, 0, 64).ok()?;
+        cookie.reply().ok().map(|p| p.value)
+    };
+    let atom = |name: &[u8]| -> Option<u32> {
+        let cookie = conn.intern_atom(false, name).ok()?;
+        cookie.reply().ok().map(|a| a.atom)
+    };
+    let (Some(utf8), Some(net_wm_name)) = (atom(b"UTF8_STRING"), atom(b"_NET_WM_NAME")) else {
+        return false;
+    };
+    title(net_wm_name, utf8)
+        .or_else(|| {
+            title(
+                xproto::AtomEnum::WM_NAME.into(),
+                xproto::AtomEnum::STRING.into(),
+            )
+        })
+        .as_deref()
+        == Some(b"DeskBuddy".as_slice())
+}
+
+fn spawn_heartbeat(heartbeat: Arc<Shared>) {
+    std::thread::spawn(move || {
+        use x11rb::protocol::xproto::{self, ConnectionExt};
+        let Ok((conn, screen)) = x11rb::connect(None) else {
+            return;
+        };
+        let root = x11rb::connection::Connection::setup(&conn).roots[screen].root;
+        let mut xwin: Option<xproto::Window> = None;
+        let mut checked = Instant::now() - Duration::from_secs(10);
+        loop {
+            std::thread::sleep(Duration::from_millis(33));
+            let do_check = match xwin {
+                Some(_) => checked.elapsed() >= Duration::from_millis(250),
+                None => checked.elapsed() >= Duration::from_secs(2),
+            };
+            if do_check {
+                checked = Instant::now();
+                if xwin.is_none() {
+                    if let Some(tree) = conn.query_tree(root).ok().and_then(|c| c.reply().ok()) {
+                        xwin = tree
+                            .children
+                            .into_iter()
+                            .find(|w| is_deskbuddy_window(&conn, *w));
+                    }
+                }
+            }
+            let Some(w) = xwin else { continue };
+            let mapped = conn
+                .get_window_attributes(w)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|a| a.map_state == xproto::MapState::VIEWABLE);
+            heartbeat.mapped.store(mapped, Ordering::Relaxed);
+            if !mapped {
+                continue;
+            }
+            if let Some(pos) = conn
+                .translate_coordinates(w, root, 0, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            {
+                if let Ok(mut g) = heartbeat.xwin_pos.lock() {
+                    *g = Some((i32::from(pos.dst_x), i32::from(pos.dst_y)));
+                }
+            }
+            if let Some(p) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) {
+                if let Ok(mut g) = heartbeat.pointer_pos.lock() {
+                    *g = Some((f32::from(p.root_x), f32::from(p.root_y)));
+                }
+            }
+            heartbeat.repaint();
+        }
+    });
 }
 
 fn main() -> Result<(), String> {
@@ -1569,81 +2054,19 @@ fn main() -> Result<(), String> {
         xwin_pos: Mutex::new(None),
         pointer_pos: Mutex::new(None),
     });
-    // heartbeat: a self-contained X11 watcher that wakes the UI at ~30 fps while the
-    // window is mapped. Repaint timers (request_repaint_after) don't reliably fire for
-    // this window — mouse input inside it was the only thing animating the face — so
-    // the wake-ups must come from a thread. It also publishes the map state, the
-    // window's root position and the pointer position for the mouse-following eyes.
-    {
-        let heartbeat = Arc::clone(&shared);
-        std::thread::spawn(move || {
-            let Ok((conn, screen)) = x11rb::connect(None) else { return };
-            let root = x11rb::connection::Connection::setup(&conn).roots[screen].root;
-            use x11rb::protocol::xproto::{self, ConnectionExt};
-            let named = |w: &u32| -> bool {
-                let title = |prop: xproto::Atom, kind: xproto::Atom| -> Option<Vec<u8>> {
-                    let cookie = conn.get_property(false, *w, prop, kind, 0, 64).ok()?;
-                    cookie.reply().ok().map(|p| p.value)
-                };
-                let atom = |name: &[u8]| -> Option<u32> {
-                    let cookie = conn.intern_atom(false, name).ok()?;
-                    cookie.reply().ok().map(|a| a.atom)
-                };
-                // both title properties: modern toolkits only set _NET_WM_NAME (UTF8_STRING)
-                let (Some(utf8), Some(net_wm_name)) = (atom(b"UTF8_STRING"), atom(b"_NET_WM_NAME")) else {
-                    return false;
-                };
-                title(net_wm_name, utf8)
-                    .or_else(|| title(xproto::AtomEnum::WM_NAME.into(), xproto::AtomEnum::STRING.into()))
-                    .as_deref()
-                    == Some(b"DeskBuddy".as_slice())
-            };
-            let mut xwin: Option<xproto::Window> = None;
-            let mut checked = Instant::now() - Duration::from_secs(10);
-            loop {
-                std::thread::sleep(Duration::from_millis(33));
-                let do_check = match xwin {
-                    Some(_) => checked.elapsed() >= Duration::from_millis(250),
-                    None => checked.elapsed() >= Duration::from_secs(2),
-                };
-                if do_check {
-                    checked = Instant::now();
-                    if xwin.is_none() {
-                        if let Some(tree) = conn.query_tree(root).ok().and_then(|c| c.reply().ok()) {
-                            xwin = tree.children.into_iter().find(|w| named(w));
-                        }
-                    }
-                }
-                let Some(w) = xwin else { continue };
-                let mapped = conn
-                    .get_window_attributes(w)
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                    .map(|a| a.map_state == xproto::MapState::VIEWABLE)
-                    .unwrap_or(false);
-                heartbeat.mapped.store(mapped, Ordering::Relaxed);
-                if !mapped {
-                    continue;
-                }
-                if let Some(pos) = conn.translate_coordinates(w, root, 0, 0).ok().and_then(|c| c.reply().ok()) {
-                    *heartbeat.xwin_pos.lock().unwrap() = Some((i32::from(pos.dst_x), i32::from(pos.dst_y)));
-                }
-                if let Some(p) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) {
-                    *heartbeat.pointer_pos.lock().unwrap() = Some((f32::from(p.root_x), f32::from(p.root_y)));
-                }
-                if let Some(ctx) = heartbeat.ctx.lock().unwrap().as_ref() {
-                    ctx.request_repaint();
-                }
-            }
-        });
-    }
+    spawn_heartbeat(Arc::clone(&shared));
     tray::start(shared.clone());
-    let native = eframe::NativeOptions { viewport: viewport(show), centered: true, ..Default::default() };
+    let native = eframe::NativeOptions {
+        viewport: viewport(show),
+        centered: true,
+        ..Default::default()
+    };
     eframe::run_native(
         "desk-buddy",
         native,
         Box::new(move |cc| {
-            let app = App::new(shared.clone(), show).map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e))?;
+            let app = App::new(shared.clone(), show)
+                .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
             ui::apply_style(&cc.egui_ctx);
             if let Some(p) = app.palette {
                 ui::apply_palette(&cc.egui_ctx, &p);
@@ -1662,11 +2085,17 @@ mod tests {
     fn a_finished_focus_announces_the_break_that_follows() {
         assert_eq!(
             focus_ended_text(false, Phase::ShortBreak, 5, 4),
-            ("Focus complete".to_string(), "short break · 5 min".to_string())
+            (
+                "Focus complete".to_string(),
+                "short break · 5 min".to_string()
+            )
         );
         assert_eq!(
             focus_ended_text(true, Phase::LongBreak, 15, 4),
-            ("Focus skipped".to_string(), "4 rounds done · long break · 15 min".to_string())
+            (
+                "Focus skipped".to_string(),
+                "4 rounds done · long break · 15 min".to_string()
+            )
         );
     }
 
@@ -1685,194 +2114,41 @@ mod tests {
 
     #[test]
     fn the_tray_menu_names_what_each_item_will_do() {
-        assert_eq!(menu_labels(true, State::Idle), ["Hide window", "Start timer", "Quit DeskBuddy"]);
-        assert_eq!(menu_labels(false, State::Running), ["Show window", "Pause timer", "Quit DeskBuddy"]);
+        assert_eq!(
+            menu_labels(true, State::Idle),
+            ["Hide window", "Start timer", "Quit DeskBuddy"]
+        );
+        assert_eq!(
+            menu_labels(false, State::Running),
+            ["Show window", "Pause timer", "Quit DeskBuddy"]
+        );
         assert_eq!(menu_labels(false, State::Paused)[1], "Resume timer");
-    }
-
-    #[test]
-    fn the_face_reacts_to_clicks_yawns_and_sleeps() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut f = FaceState::new(at(0));
-        // awake and happy by default, with the occasional blink
-        let frame = f.frame(false, false, false, at(100));
-        assert_eq!(frame.mask, &FACE_HAPPY);
-        // each rapid click starts the next reaction face
-        f.on_click(at(200));
-        assert_eq!(f.frame(false, false, false, at(300)).mask, FACE_CUTE[0]);
-        f.on_click(at(500));
-        assert_eq!(f.frame(false, false, false, at(600)).mask, FACE_CUTE[1]);
-        // clicking stops: the reaction holds, then the face is itself again
-        assert_eq!(f.frame(false, false, false, at(1200)).mask, FACE_CUTE[1]);
-        assert_eq!(f.frame(false, false, false, at(1500)).mask, &FACE_HAPPY);
-        // five untouched seconds: a yawn, then out like a light
-        let frame = f.frame(false, false, false, at(6500));
-        assert_eq!(frame.mask, &FACE_YAWN1);
-        let _ = f.frame(false, false, false, at(7200));
-        let frame = f.frame(false, false, false, at(7800));
-        assert_eq!(frame.mask, &FACE_SLEEP);
-        assert!(frame.asleep);
-        // a click wakes it, and the streak starts over
-        f.on_click(at(7900));
-        let frame = f.frame(false, false, false, at(7950));
-        assert_eq!(frame.mask, FACE_CUTE[0]);
-        // a running focus: glasses on and awake, even mid-doze; a break is the photo face
-        f.playing = None;
-        f.yawning = Some(at(8000));
-        f.asleep = true;
-        let frame = f.frame(true, false, false, at(8100));
-        assert_eq!((frame.mask, frame.glasses, frame.asleep), (&FACE_FOCUS, true, false));
-        assert_eq!(f.frame(false, true, false, at(8200)).mask, &FACE_BREAK);
-        // paused gapes; the focus glasses pair with the blink transform's closed eyes
-        assert_eq!(f.frame(false, false, true, at(8300)).mask, &FACE_PAUSED);
-        // four rapid clicks land on the last reaction; the fifth wraps around
-        let mut f = FaceState::new(at(0));
-        f.on_click(at(0));
-        f.on_click(at(100));
-        f.on_click(at(200));
-        f.on_click(at(300));
-        assert_eq!(f.frame(false, false, false, at(400)).mask, FACE_CUTE[3], "the fourth click");
-        f.on_click(at(500));
-        assert_eq!(f.frame(false, false, false, at(600)).mask, FACE_CUTE[0], "the reactions cycle");
-        // the z drifts between two spots
-        assert_eq!(f.frame(false, false, false, at(6500)).asleep, false, "still yawning here");
-    }
-
-    #[test]
-    fn the_buddy_stretches_over_the_wordmark_and_needs_rescuing() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut f = FaceState::new(at(0));
-        f.next_eat = at(5000);
-        // the schedule hits while it is dozing: the yawn yields to the lunge
-        let frame = f.frame(false, false, false, at(5100));
-        assert_eq!(frame.mask, &FACE_GRIN);
-        assert_eq!(frame.stretch, Some(0.0), "the stretch starts");
-        let frame = f.frame(false, false, false, at(5400));
-        let early = frame.stretch.expect("stretching");
-        assert!(0.0 < early && early < 0.5, "mid-stretch at {early}");
-        // landed: fully stretched over the wordmark, shouting for help
-        let frame = f.frame(false, false, false, at(6100));
-        assert_eq!(frame.stretch, Some(1.0));
-        assert_eq!(frame.mask, &FACE_QUEASY);
-        assert!(f.speech.as_ref().is_some_and(|(s, _)| s == "HELP ME!"), "shouting");
-        // left alone it keeps shouting
-        let _ = f.frame(false, false, false, at(10000));
-        assert!(f.speech.as_ref().is_some_and(|(s, _)| s == "HELP ME!"), "still shouting");
-        // three clicks pop the wordmark free; the first two only get stuck lines
-        f.on_click(at(10100));
-        assert!(f.speech.as_ref().is_some_and(|(s, _)| s != "HELP ME!"), "a stuck line");
-        f.on_click(at(10200));
-        let frame = f.frame(false, false, false, at(10250));
-        assert_eq!(frame.stretch, Some(1.0), "still stuck after two clicks");
-        f.on_click(at(10300));
-        let frame = f.frame(false, false, false, at(10400));
-        let shrink = frame.stretch.expect("snapping back");
-        assert!(shrink < 1.0, "snapping back at {shrink}");
-        // landed back: wordmark restored, home spot, relieved
-        let frame = f.frame(false, false, false, at(11200));
-        assert_eq!(frame.stretch, None);
-        assert_eq!(frame.mask, &FACE_HAPPY);
-        assert!(f.speech.as_ref().is_some_and(|(s, _)| s != "HELP ME!"), "relieved");
-        // a click mid-lunge cancels the whole stunt outright
-        f.next_eat = at(20000);
-        let _ = f.frame(false, false, false, at(20100));
-        f.on_click(at(20200));
-        assert_eq!(f.frame(false, false, false, at(20250)).stretch, None);
-        // and it never fires while the timer is busy
-        f.next_eat = at(30000);
-        let _ = f.frame(true, false, false, at(30500));
-        assert!(f.eating.is_none(), "no stunt during a focus");
-        // it even wakes the sleeper up to do it
-        let mut f = FaceState::new(at(0));
-        f.next_eat = at(3000);
-        f.asleep = true;
-        let frame = f.frame(false, false, false, at(3200));
-        assert!(!frame.asleep, "the stunt wakes it");
-        assert_eq!(frame.stretch, Some(0.0));
-        // a focus starting gets a word of encouragement — said once, not on every frame
-        let mut f = FaceState::new(at(0));
-        f.speech = None;
-        let _ = f.frame(true, false, false, at(100));
-        assert!(f.speech.is_some(), "glasses on, a line is said");
-        f.speech = None;
-        let _ = f.frame(true, false, false, at(300));
-        assert!(f.speech.is_none(), "no re-saying while the focus runs");
-        // a break starting gets a care reminder — also once
-        let mut f = FaceState::new(at(0));
-        f.speech = None;
-        let _ = f.frame(false, true, false, at(100));
-        assert!(f.speech.is_some(), "break start, a care line is said");
-        f.speech = None;
-        let _ = f.frame(false, true, false, at(300));
-        assert!(f.speech.is_none(), "no re-saying while the break runs");
-        // ignored for 45 s: it gives up and hops home by itself
-        let mut f = FaceState::new(at(0));
-        f.next_eat = at(5000);
-        f.frame(false, false, false, at(5100));
-        f.frame(false, false, false, at(6100));
-        let frame = f.frame(false, false, false, at(6100 + 46_500));
-        assert_eq!(frame.stretch, Some(1.0), "the snap-back starts");
-        let frame = f.frame(false, false, false, at(6100 + 46_900));
-        let given_up = frame.stretch.expect("snapping back");
-        assert!(given_up < 1.0, "gave up and is snapping back at {given_up}");
-    }
-
-    #[test]
-    fn the_gaze_follows_the_pointer_and_the_eyes_blink() {
-        // the eyes lead toward the mouse, clamped at the lens edges
-        assert_eq!(gaze_towards(0.0, 0.0), (0.0, 0.0));
-        assert_eq!(gaze_towards(300.0, 0.0), (2.0, 0.0), "far right");
-        assert_eq!(gaze_towards(-300.0, 0.0), (-2.0, 0.0), "far left");
-        assert_eq!(gaze_towards(75.0, 50.0), (0.5, 0.5), "partway");
-        assert_eq!(gaze_towards(0.0, -200.0), (0.0, -1.5), "far up");
-        // blinks: a 500 ms window every 5.2 s
-        assert!(eye_blink(700));
-        assert!(!eye_blink(300));
-        assert!(!eye_blink(1200));
-    }
-
-    #[test]
-    fn the_face_chatters_when_left_alone_and_teases_on_return() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut f = FaceState::new(at(0));
-        assert!(f.speech.is_some(), "a greeting on startup");
-        // at the desk: nothing to say
-        f.chat_tick(Some(Duration::from_secs(10)), false, at(11_000));
-        // away: the watcher arms, no line has passed yet
-        f.chat_tick(Some(Duration::from_secs(61)), false, at(62_000));
-        assert!(f.away_since.is_some());
-        assert_eq!(f.chat_stage, 0);
-        // past the first milestone: it mutters
-        f.chat_tick(Some(Duration::from_secs(125)), false, at(126_000));
-        assert_eq!(f.chat_stage, 1);
-        assert!(f.speech.is_some());
-        // two milestones passed in one gap: only the newest is said
-        f.chat_tick(Some(Duration::from_secs(500)), false, at(501_000));
-        assert_eq!(f.chat_stage, 3);
-        // back at the desk after real absence: a tease, and the watcher resets
-        f.chat_tick(Some(Duration::from_secs(2)), false, at(502_000));
-        assert!(f.away_since.is_none() && f.chat_stage == 0);
-        assert!(f.speech.is_some(), "it said something about the return");
-        // a running focus silences the chit-chat
-        f.chat_tick(Some(Duration::from_secs(70)), true, at(510_000));
-        assert!(f.away_since.is_none());
     }
 
     #[test]
     fn away_pauses_a_focus_and_greets_the_return() {
         let away = Duration::from_secs(400);
         // idle past AWAY during a focus: pause
-        assert_eq!(away_action(false, true, Some(away)), (true, Some(Away::Pause)));
+        assert_eq!(
+            away_action(false, true, Some(away)),
+            (true, Some(Away::Pause))
+        );
         // still away at the paused focus: keep waiting quietly
         assert_eq!(away_action(true, false, Some(away)), (true, None));
         // back — input within a minute: one welcome, and the episode ends
-        assert_eq!(away_action(true, false, Some(Duration::from_secs(2))), (false, Some(Away::Greet)));
-        assert_eq!(away_action(false, false, Some(Duration::from_secs(2))), (false, None));
+        assert_eq!(
+            away_action(true, false, Some(Duration::from_secs(2))),
+            (false, Some(Away::Greet))
+        );
+        assert_eq!(
+            away_action(false, false, Some(Duration::from_secs(2))),
+            (false, None)
+        );
         // present at a running focus, or no idle reading at all: nothing
-        assert_eq!(away_action(false, true, Some(Duration::from_secs(2))), (false, None));
+        assert_eq!(
+            away_action(false, true, Some(Duration::from_secs(2))),
+            (false, None)
+        );
         assert_eq!(away_action(false, true, None), (false, None));
         assert_eq!(away_action(true, false, None), (true, None));
     }
@@ -1880,24 +2156,57 @@ mod tests {
     #[test]
     fn do_not_disturb_pauses_dunst_only_if_nobody_else_had() {
         // a focus starts, dunst unpaused: pause it, and own that
-        assert_eq!(dnd(Dnd::Off, true, true, || Some(0)), (Dnd::Ours, Some(DND_LEVEL)));
+        assert_eq!(
+            dnd(Dnd::Off, true, true, || Some(0)),
+            (Dnd::Ours, Some(DND_LEVEL))
+        );
         // the user had paused dunst: leave it, and don't ask again this focus
         assert_eq!(dnd(Dnd::Off, true, true, || Some(100)), (Dnd::Skip, None));
-        assert_eq!(dnd(Dnd::Off, true, true, || None), (Dnd::Skip, None), "no dunstctl");
-        assert_eq!(dnd(Dnd::Off, true, false, || unreachable!()), (Dnd::Skip, None), "setting off");
-        assert_eq!(dnd(Dnd::Ours, true, true, || unreachable!()), (Dnd::Ours, None), "already paused");
+        assert_eq!(
+            dnd(Dnd::Off, true, true, || None),
+            (Dnd::Skip, None),
+            "no dunstctl"
+        );
+        assert_eq!(
+            dnd(Dnd::Off, true, false, || unreachable!()),
+            (Dnd::Skip, None),
+            "setting off"
+        );
+        assert_eq!(
+            dnd(Dnd::Ours, true, true, || unreachable!()),
+            (Dnd::Ours, None),
+            "already paused"
+        );
         // the focus ends: restore only what we changed
-        assert_eq!(dnd(Dnd::Ours, false, true, || unreachable!()), (Dnd::Off, Some(0)));
-        assert_eq!(dnd(Dnd::Skip, false, true, || unreachable!()), (Dnd::Off, None));
-        assert_eq!(dnd(Dnd::Off, false, true, || unreachable!()), (Dnd::Off, None));
+        assert_eq!(
+            dnd(Dnd::Ours, false, true, || unreachable!()),
+            (Dnd::Off, Some(0))
+        );
+        assert_eq!(
+            dnd(Dnd::Skip, false, true, || unreachable!()),
+            (Dnd::Off, None)
+        );
+        assert_eq!(
+            dnd(Dnd::Off, false, true, || unreachable!()),
+            (Dnd::Off, None)
+        );
     }
 
     #[test]
     fn a_snooze_lands_ten_minutes_on_rounded_up_to_the_minute() {
         let at = |s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").unwrap();
-        assert_eq!(snooze_at(at("2026-12-05T15:45:00")), at("2026-12-05T15:55:00"));
-        assert_eq!(snooze_at(at("2026-12-05T15:45:20")), at("2026-12-05T15:56:00"));
-        assert_eq!(snooze_at(at("2026-12-05T23:55:30")), at("2026-12-06T00:06:00"));
+        assert_eq!(
+            snooze_at(at("2026-12-05T15:45:00")),
+            at("2026-12-05T15:55:00")
+        );
+        assert_eq!(
+            snooze_at(at("2026-12-05T15:45:20")),
+            at("2026-12-05T15:56:00")
+        );
+        assert_eq!(
+            snooze_at(at("2026-12-05T23:55:30")),
+            at("2026-12-06T00:06:00")
+        );
     }
 
     #[test]
@@ -1905,28 +2214,53 @@ mod tests {
         let at = |s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").unwrap();
         let nine = chrono::NaiveTime::from_hms_opt(21, 0, 0).unwrap();
         let morning = at("2026-12-05T08:00");
-        assert!(!recap_due(at("2026-12-05T20:59"), nine, None, morning), "not yet");
+        assert!(
+            !recap_due(at("2026-12-05T20:59"), nine, None, morning),
+            "not yet"
+        );
         assert!(recap_due(at("2026-12-05T21:00"), nine, None, morning));
         let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 5);
-        assert!(!recap_due(at("2026-12-05T21:30"), nine, today, morning), "already sent today");
-        assert!(!recap_due(at("2026-12-05T22:10"), nine, None, at("2026-12-05T22:00")), "started after it: skipped");
-        assert!(recap_due(at("2026-12-06T21:00"), nine, today, at("2026-12-05T22:00")), "next day it comes");
+        assert!(
+            !recap_due(at("2026-12-05T21:30"), nine, today, morning),
+            "already sent today"
+        );
+        assert!(
+            !recap_due(at("2026-12-05T22:10"), nine, None, at("2026-12-05T22:00")),
+            "started after it: skipped"
+        );
+        assert!(
+            recap_due(at("2026-12-06T21:00"), nine, today, at("2026-12-05T22:00")),
+            "next day it comes"
+        );
     }
 
     #[test]
     fn a_reminder_due_before_startup_is_announced_as_missed() {
         let t = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").unwrap();
         let started = t("2026-12-05T09:00");
-        assert_eq!(reminder_head(Some(t("2026-12-05T08:30")), started), "Missed reminder");
+        assert_eq!(
+            reminder_head(Some(t("2026-12-05T08:30")), started),
+            "Missed reminder"
+        );
         // due in the minute the app started: on time, not missed
-        assert_eq!(reminder_head(Some(t("2026-12-05T09:00")), started), "Reminder");
-        assert_eq!(reminder_head(Some(t("2026-12-05T10:00")), started), "Reminder");
+        assert_eq!(
+            reminder_head(Some(t("2026-12-05T09:00")), started),
+            "Reminder"
+        );
+        assert_eq!(
+            reminder_head(Some(t("2026-12-05T10:00")), started),
+            "Reminder"
+        );
     }
 
     #[test]
     fn the_ring_on_screen_redraws_smoothly_else_on_each_new_second() {
         let ms = Duration::from_millis;
-        assert_eq!(frame_delay(true, ms(12_400)), ms(33), "visible ring: ~30 fps");
+        assert_eq!(
+            frame_delay(true, ms(12_400)),
+            ms(33),
+            "visible ring: ~30 fps"
+        );
         // the clock shows whole seconds: 12.4 s left reads 12 until 0.4 s from now
         assert_eq!(frame_delay(false, ms(12_400)), ms(405));
         assert_eq!(frame_delay(false, ms(12_000)), ms(1_000));
@@ -1935,19 +2269,725 @@ mod tests {
     #[test]
     fn only_a_phase_that_runs_out_chimes() {
         let short = Duration::from_secs(10);
-        let mut pomo = Pomodoro::new(Settings { focus: short, short, long: short, rounds: 4 });
+        let mut pomo = Pomodoro::new(Settings {
+            focus: short,
+            short,
+            long: short,
+            rounds: 4,
+        });
         assert!(!chime_due(&pomo.start()), "a phase starting is silent");
-        assert!(!chime_due(&pomo.tick(Duration::from_secs(5))), "mid-phase is silent");
-        assert!(chime_due(&pomo.tick(Duration::from_secs(5))), "focus ran out");
-        assert!(chime_due(&pomo.tick(Duration::from_secs(10))), "break ran out");
+        assert!(
+            !chime_due(&pomo.tick(Duration::from_secs(5))),
+            "mid-phase is silent"
+        );
+        assert!(
+            chime_due(&pomo.tick(Duration::from_secs(5))),
+            "focus ran out"
+        );
+        assert!(
+            chime_due(&pomo.tick(Duration::from_secs(10))),
+            "break ran out"
+        );
     }
 
     #[test]
-    fn the_window_has_a_fixed_size_and_is_a_dialog() {
+    fn the_window_can_resize_from_640x440_and_is_a_dialog() {
         let v = viewport(false);
-        let size = Some(egui::vec2(960.0, 600.0));
-        assert_eq!((v.inner_size, v.min_inner_size, v.max_inner_size), (size, size, size));
-        assert_eq!(v.resizable, Some(false));
+        assert_eq!(v.inner_size, Some(egui::vec2(960.0, 600.0)));
+        assert_eq!(v.min_inner_size, Some(egui::vec2(640.0, 440.0)));
+        assert_eq!(v.max_inner_size, None);
+        assert_eq!(v.resizable, Some(true));
         assert_eq!(v.window_type, Some(egui::X11WindowType::Dialog));
+    }
+
+    fn test_app() -> App {
+        let db = tasks::open_in_memory().unwrap();
+        let shared = Arc::new(Shared {
+            toggle: AtomicBool::new(false),
+            start_pause: AtomicBool::new(false),
+            quit: AtomicBool::new(false),
+            menu_at: Mutex::new(None),
+            reminder_actions: Mutex::new(Vec::new()),
+            phase: AtomicU8::new(tray::IDLE),
+            ctx: Mutex::new(None),
+            mapped: AtomicBool::new(true),
+            xwin_pos: Mutex::new(None),
+            pointer_pos: Mutex::new(None),
+        });
+        let theme_id = ui::themes::ThemeId::SignalMatte;
+        let palette = ui::themes::preset(theme_id, None);
+        let prev_task_counts = tasks::counts(&db, tasks::today())
+            .ok()
+            .map(|c| (c.open, c.done));
+        App {
+            shared,
+            visible: true,
+            tab: Tab::Stats,
+            theme: ui::theme::ThemeTab::new(&db),
+            db,
+            db_error: None,
+            pomo: Pomodoro::new(Settings::default()),
+            focus: None,
+            focus_completed: true,
+            theme_id,
+            backdrop: ui::themes::BackdropMode::Solid,
+            sidebar_collapsed: false,
+            reduced_motion: false,
+            settings_open: false,
+            settings_modal: ui::settings::SettingsModal::new(),
+            toasts: ui::toast::ToastQueue::new(),
+            active_phase_started_at: None,
+            palette: Some(palette),
+            last_tick: Instant::now(),
+            tasks_tab: ui::tasks::TasksTab::new(),
+            stats_tab: ui::stats::StatsTab::new(),
+            pomodoro_tab: ui::pomodoro::PomodoroTab::new(),
+            stats: None,
+            started: chrono::Local::now().naive_local(),
+            reminder_check: Instant::now(),
+            next_reminder: None,
+            menu: None,
+            dnd: Dnd::Off,
+            x: None,
+            idle_check: Instant::now(),
+            away_paused: false,
+            buddy: BuddyEngine::new(Instant::now()),
+            wordmark_hovered: false,
+            prev_pomo_state: State::Idle,
+            prev_task_counts,
+            nudger: care::Nudger::new(care::random()),
+            nudge_check: Instant::now(),
+            data_epoch: 0,
+        }
+    }
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn tab_labels_match_overview_focus_tasks_theme() {
+        assert_eq!(Tab::Stats.label(), "Overview");
+        assert_eq!(Tab::Pomodoro.label(), "Focus");
+        assert_eq!(Tab::Tasks.label(), "Tasks");
+        assert_eq!(Tab::Theme.label(), "Theme");
+    }
+
+    #[test]
+    fn esc_unwind_follows_strict_six_level_priority() {
+        let ctx = egui::Context::default();
+        ui::apply_style(&ctx);
+        let mut app = test_app();
+        app.tab = Tab::Tasks;
+        app.tasks_tab.open_test_calendar();
+        app.tasks_tab.request_capture_focus();
+        app.settings_open = true;
+        app.tasks_tab.open_test_editor();
+        app.toasts.push("Done", ui::toast::ToastKind::Info, None);
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        // Render two frames so the quick-capture TextEdit actually acquires focus.
+        for _ in 0..2 {
+            let mut events = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            drop(ctx.run(input, |ctx| {
+                app.render_shell(ctx, &mut events);
+            }));
+        }
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new("tasks-quick-capture"))));
+
+        assert_eq!(app.unwind_escape(&ctx), EscapeLevel::Calendar);
+        assert_eq!(app.unwind_escape(&ctx), EscapeLevel::CaptureBlur);
+        assert!(!ctx.memory(|m| m.has_focus(egui::Id::new("tasks-quick-capture"))));
+        assert_eq!(app.unwind_escape(&ctx), EscapeLevel::SettingsModal);
+        assert!(!app.settings_open);
+        assert_eq!(app.unwind_escape(&ctx), EscapeLevel::TaskEditor);
+        assert!(!app.tasks_tab.is_editor_open());
+        assert_eq!(app.unwind_escape(&ctx), EscapeLevel::Toast);
+        assert!(app.toasts.is_empty());
+        assert_eq!(app.unwind_escape(&ctx), EscapeLevel::HideWindow);
+        assert!(!app.visible);
+    }
+
+    #[test]
+    fn global_shortcuts_switch_tabs_focus_capture_toggle_settings_and_gate_space() {
+        let ctx = egui::Context::default();
+        ui::apply_style(&ctx);
+        let mut app = test_app();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+
+        let step = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut pomo_events = Vec::new();
+            drop(ctx.run(input, |ctx| {
+                app.handle_keyboard(ctx);
+                app.render_shell(ctx, &mut pomo_events);
+            }));
+        };
+
+        step(&mut app, vec![key_event(egui::Key::Num2)]);
+        assert_eq!(app.tab, Tab::Pomodoro);
+        step(&mut app, vec![key_event(egui::Key::Num3)]);
+        assert_eq!(app.tab, Tab::Tasks);
+        step(&mut app, vec![key_event(egui::Key::Num4)]);
+        assert_eq!(app.tab, Tab::Theme);
+        step(&mut app, vec![key_event(egui::Key::Num1)]);
+        assert_eq!(app.tab, Tab::Stats);
+
+        // N switches to Tasks and focuses the quick-capture TextEdit.
+        step(&mut app, vec![key_event(egui::Key::N)]);
+        assert_eq!(app.tab, Tab::Tasks);
+        step(&mut app, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new("tasks-quick-capture"))));
+
+        // While typing, global shortcuts are suppressed.
+        step(
+            &mut app,
+            vec![
+                key_event(egui::Key::Num1),
+                key_event(egui::Key::Comma),
+                key_event(egui::Key::Space),
+            ],
+        );
+        assert_eq!(app.tab, Tab::Tasks);
+        assert!(!app.settings_open);
+        assert!(!app.shared.start_pause.load(Ordering::Relaxed));
+
+        // Esc blurs capture; then `,` toggles settings and Space is gated while settings is open.
+        step(&mut app, vec![key_event(egui::Key::Escape)]);
+        step(&mut app, vec![key_event(egui::Key::Comma)]);
+        assert!(app.settings_open);
+        step(&mut app, vec![key_event(egui::Key::Space)]);
+        assert!(!app.shared.start_pause.load(Ordering::Relaxed));
+
+        step(&mut app, vec![key_event(egui::Key::Comma)]);
+        assert!(!app.settings_open);
+
+        // Space is also gated while the task editor dialog is open.
+        app.tasks_tab.open_test_editor();
+        step(&mut app, vec![key_event(egui::Key::Space)]);
+        assert!(!app.shared.start_pause.load(Ordering::Relaxed));
+        step(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(!app.tasks_tab.is_editor_open());
+
+        // With no modal/editor/input focus, Space toggles start_pause.
+        step(&mut app, vec![key_event(egui::Key::Space)]);
+        assert!(app.shared.start_pause.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn sidebar_auto_collapses_below_760_and_db_banner_and_undo_toast_work() {
+        let ctx = egui::Context::default();
+        ui::apply_style(&ctx);
+        let mut app = test_app();
+        app.db_error = Some("disk full".into());
+
+        let run_at = |app: &mut App, w: f32, h: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let mut events = Vec::new();
+            let mut sidebar_w = 0.0;
+            let out = ctx.run(input, |ctx| {
+                sidebar_w = app.render_shell(ctx, &mut events);
+            });
+            (out, sidebar_w)
+        };
+
+        let (out_wide, wide_w) = run_at(&mut app, 960.0, 600.0);
+        assert!(
+            (wide_w - 208.0).abs() < 1.0,
+            "expected 208px expanded sidebar, got {wide_w}"
+        );
+        assert!(out_wide
+            .shapes
+            .iter()
+            .any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == "disk full")));
+
+        let (_, narrow_w) = run_at(&mut app, 720.0, 500.0);
+        assert!(
+            (narrow_w - 62.0).abs() < 1.0,
+            "expected 62px auto-collapsed sidebar, got {narrow_w}"
+        );
+
+        app.sidebar_collapsed = true;
+        let (_, collapsed_w) = run_at(&mut app, 960.0, 600.0);
+        assert!(
+            (collapsed_w - 62.0).abs() < 1.0,
+            "expected 62px manually collapsed sidebar, got {collapsed_w}"
+        );
+
+        // UndoDone toast action restores task status.
+        let t = tasks::add(&app.db, "Finish report", "pomodoro").unwrap();
+        tasks::set_done_on(&app.db, t.id, true, tasks::today()).unwrap();
+        app.handle_toast_action(ui::toast::ToastAction::UndoDone {
+            task_id: t.id,
+            was_done: false,
+        });
+        assert!(!tasks::done(&app.db)
+            .unwrap()
+            .iter()
+            .any(|row| row.id == t.id));
+
+        // active_phase_started_at tracks active phase and clears on Idle.
+        let started = app.pomo.start();
+        app.handle(started);
+        assert!(matches!(
+            app.active_phase_started_at,
+            Some((Phase::Focus, _))
+        ));
+        let reset = app.pomo.reset();
+        app.handle(reset);
+        assert!(app.active_phase_started_at.is_none());
+    }
+
+    #[test]
+    fn buddy_app_event_transitions_fire_on_focus_pause_theme_and_exit() {
+        use eframe::App as _;
+        use ui::buddy::BuddyExpression;
+
+        let mut app = test_app();
+
+        let started = app.pomo.start();
+        app.handle(started);
+        app.sync_pomo_pause_events(Instant::now());
+        let focus_frame = app.buddy.frame(Instant::now(), true, false, false);
+        assert_eq!(focus_frame.expression, BuddyExpression::Focused);
+        assert_eq!(focus_frame.speech.as_deref(), Some("Locked in."));
+
+        // Advance past FocusStarted's 4 s CriticalTimer reaction before pausing.
+        let after_hold = Instant::now() + Duration::from_secs(5);
+        app.pomo.pause();
+        app.sync_pomo_pause_events(after_hold);
+        let paused_frame = app.buddy.frame(after_hold, false, false, true);
+        assert_eq!(paused_frame.expression, BuddyExpression::Confused);
+        assert_eq!(paused_frame.speech.as_deref(), Some("Intermission?"));
+
+        app.pomo.resume();
+        app.sync_pomo_pause_events(after_hold);
+        let resumed_frame = app.buddy.frame(after_hold, true, false, false);
+        assert_eq!(resumed_frame.expression, BuddyExpression::Focused);
+        assert_eq!(resumed_frame.speech.as_deref(), Some("Locked in."));
+
+        let after_resume = after_hold + Duration::from_secs(5);
+        app.buddy
+            .on_app_event(BuddyAppEvent::ThemeChanged, after_resume);
+        let themed = app.buddy.frame(after_resume, false, false, false);
+        assert_eq!(themed.expression, BuddyExpression::Smug);
+        assert_eq!(themed.speech.as_deref(), Some("New skin acquired."));
+        assert!(themed.reconstruct.is_some());
+
+        app.on_exit(None);
+        let closing = app.buddy.frame(Instant::now(), false, false, false);
+        assert_eq!(closing.expression, BuddyExpression::Sad);
+        assert_eq!(closing.speech.as_deref(), Some("See you later."));
+    }
+
+    #[test]
+    fn task_count_change_detector_distinguishes_created_completed_and_undone() {
+        use ui::buddy::BuddyExpression;
+
+        assert_eq!(
+            detect_task_count_event(
+                (2, 1),
+                tasks::Counts {
+                    open: 3,
+                    overdue: 0,
+                    reminders: 0,
+                    done: 1,
+                },
+            ),
+            Some(BuddyAppEvent::TaskCreated)
+        );
+        assert_eq!(
+            detect_task_count_event(
+                (2, 1),
+                tasks::Counts {
+                    open: 1,
+                    overdue: 0,
+                    reminders: 0,
+                    done: 2,
+                },
+            ),
+            Some(BuddyAppEvent::TaskCompleted { all_done: false })
+        );
+        assert_eq!(
+            detect_task_count_event(
+                (1, 2),
+                tasks::Counts {
+                    open: 0,
+                    overdue: 0,
+                    reminders: 0,
+                    done: 3,
+                },
+            ),
+            Some(BuddyAppEvent::TaskCompleted { all_done: true })
+        );
+        assert_eq!(
+            detect_task_count_event(
+                (1, 2),
+                tasks::Counts {
+                    open: 2,
+                    overdue: 0,
+                    reminders: 0,
+                    done: 1,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            detect_task_count_event(
+                (2, 1),
+                tasks::Counts {
+                    open: 1,
+                    overdue: 0,
+                    reminders: 0,
+                    done: 1,
+                },
+            ),
+            None
+        );
+
+        let mut app = test_app();
+        let task = tasks::add(&app.db, "Ship Buddy", "pomodoro").unwrap();
+        app.sync_task_count_events(Instant::now());
+        let created = app.buddy.frame(Instant::now(), false, false, false);
+        assert_eq!(created.expression, BuddyExpression::Suspicious);
+
+        tasks::set_done_on(&app.db, task.id, true, tasks::today()).unwrap();
+        app.sync_task_count_events(Instant::now());
+        let completed = app.buddy.frame(Instant::now(), false, false, false);
+        assert_eq!(completed.expression, BuddyExpression::Happy);
+        assert_eq!(completed.speech.as_deref(), Some("WE ARE UNSTOPPABLE."));
+    }
+
+    #[test]
+    fn keyboard_feeds_debug_toggle_and_konami_without_breaking_typing() {
+        let ctx = egui::Context::default();
+        ui::apply_style(&ctx);
+        let mut app = test_app();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+
+        let step = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut pomo_events = Vec::new();
+            drop(ctx.run(input, |ctx| {
+                app.handle_keyboard(ctx);
+                app.render_shell(ctx, &mut pomo_events);
+            }));
+        };
+
+        // Ctrl+Alt+B toggles the debug overlay even when a TextEdit has focus.
+        app.tab = Tab::Tasks;
+        app.tasks_tab.request_capture_focus();
+        step(&mut app, vec![]);
+        step(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::B,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL | egui::Modifiers::ALT,
+            }],
+        );
+        step(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::B,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.buddy.debug_open());
+
+        // Esc blurs capture; switch to Stats (no TextEdit) and verify Konami code works.
+        step(&mut app, vec![key_event(egui::Key::Escape)]);
+        step(&mut app, vec![key_event(egui::Key::Num1)]);
+        assert_eq!(app.tab, Tab::Stats);
+        assert!(!ctx.wants_keyboard_input(), "no text input focused");
+        for key in [
+            egui::Key::ArrowUp,
+            egui::Key::ArrowUp,
+            egui::Key::ArrowDown,
+            egui::Key::ArrowDown,
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+            egui::Key::B,
+            egui::Key::A,
+        ] {
+            step(&mut app, vec![key_event(key)]);
+            step(
+                &mut app,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        let glitched = app.buddy.frame(Instant::now(), false, false, false);
+        assert_eq!(glitched.speech.as_deref(), Some("0xDEADBEEF"));
+    }
+
+    #[test]
+    fn tasks_actions_wire_focus_toggle_and_done_undo_toasts() {
+        let mut app = test_app();
+        let t = tasks::add(&app.db, "Write integration tests", "pomodoro").unwrap();
+
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(t.id));
+        assert_eq!(app.pomo.state(), State::Running);
+        assert_eq!(app.active_task().map(|row| row.id), Some(t.id));
+
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(t.id));
+        assert_eq!(app.pomo.state(), State::Paused);
+
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(t.id));
+        assert_eq!(app.pomo.state(), State::Running);
+
+        tasks::set_done_on(&app.db, t.id, true, tasks::today()).unwrap();
+        app.handle_tasks_action(ui::tasks::TasksAction::TaskToggledDone {
+            task_id: t.id,
+            was_done: false,
+            title: t.title.clone(),
+        });
+        assert_eq!(app.toasts.len(), 1);
+    }
+
+    #[test]
+    fn theme_action_select_theme_updates_state_setting_and_emits_buddy_event() {
+        use ui::buddy::BuddyExpression;
+
+        let ctx = egui::Context::default();
+        ui::apply_style(&ctx);
+        let mut app = test_app();
+
+        app.handle_theme_action(
+            &ctx,
+            ui::theme::ThemeAction::SelectTheme(ui::themes::ThemeId::CobaltNight),
+        );
+        assert_eq!(app.theme_id, ui::themes::ThemeId::CobaltNight);
+        assert_eq!(
+            tasks::get_setting(&app.db, "ui_theme").as_deref(),
+            Some("cobalt_night")
+        );
+        assert_eq!(
+            app.current_palette().accent,
+            ui::themes::preset(ui::themes::ThemeId::CobaltNight, None).accent
+        );
+        assert_eq!(app.toasts.len(), 1);
+        let frame = app.buddy.frame(Instant::now(), false, false, false);
+        assert_eq!(frame.expression, BuddyExpression::Smug);
+        assert_eq!(frame.speech.as_deref(), Some("New skin acquired."));
+
+        app.handle_theme_action(
+            &ctx,
+            ui::theme::ThemeAction::SelectBackdrop(ui::themes::BackdropMode::WallpaperBlur),
+        );
+        assert_eq!(app.backdrop, ui::themes::BackdropMode::WallpaperBlur);
+        assert_eq!(
+            tasks::get_setting(&app.db, "ui_backdrop").as_deref(),
+            Some("wallpaper_blur")
+        );
+    }
+
+    fn seed_layout_probe_app() -> App {
+        let mut app = test_app();
+        let today = tasks::today();
+        let yesterday = today - chrono::Duration::days(1);
+        let remind_time = chrono::NaiveTime::from_hms_opt(15, 30, 0).unwrap();
+
+        let active = tasks::add_with(
+            &app.db,
+            "Refactor focus ring layout",
+            "pomodoro",
+            "Keep contrast >= 4.5:1",
+            Some(today),
+            None,
+        )
+        .unwrap();
+        tasks::set_active(&app.db, Some(active.id)).unwrap();
+
+        tasks::add_with(
+            &app.db,
+            "Audit overdue checklist",
+            "pomodoro",
+            "",
+            Some(yesterday),
+            None,
+        )
+        .unwrap();
+
+        tasks::add_with(
+            &app.db,
+            "Stand up & stretch",
+            "reminder",
+            "",
+            Some(today),
+            Some(remind_time),
+        )
+        .unwrap();
+
+        let done = tasks::add_with(
+            &app.db,
+            "Ship matte palette tokens",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+        )
+        .unwrap();
+        tasks::set_done_on(&app.db, done.id, true, today).unwrap();
+
+        let started_at = format!("{today}T09:00:00");
+        let ended_at = format!("{today}T09:25:00");
+        tasks::add_session(&app.db, Some(active.id), &started_at, &ended_at, 1500, true).unwrap();
+        app.refresh_task_counts();
+        app.data_epoch = app.data_epoch.wrapping_add(1);
+        app
+    }
+
+    fn assert_text_within_screen(out: &egui::FullOutput, screen: egui::Rect, context_label: &str) {
+        assert!(
+            !out.shapes.is_empty(),
+            "expected painted shapes for {context_label}"
+        );
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                let r = t.galley.rect.translate(t.pos.to_vec2());
+                assert!(
+                    r.is_finite() && r.width() >= 0.0 && r.height() >= 0.0,
+                    "invalid text rect {r:?} ({:?}) for {context_label}",
+                    t.galley.text()
+                );
+                assert!(
+                    r.left() >= screen.left() - 1.0 && r.right() <= screen.right() + 1.0,
+                    "horizontal text overflow for {:?} at {r:?} in {screen:?} ({context_label})",
+                    t.galley.text()
+                );
+            }
+        }
+    }
+
+    fn probe_settings_modal_layout(app: &mut App, palette: &Palette, size: [f32; 2]) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+        let ctx = egui::Context::default();
+        ui::apply_style(&ctx);
+        ui::apply_palette(&ctx, palette);
+        app.sidebar_collapsed = false;
+        app.tab = Tab::Stats;
+        app.settings_open = true;
+
+        let mut last_out = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut events = Vec::new();
+            let out = ctx.run(input, |ctx| {
+                app.render_shell(ctx, &mut events);
+            });
+            last_out = Some(out);
+        }
+        let out = last_out.expect("two frames should produce output");
+        assert_text_within_screen(&out, screen, &format!("SettingsModal {size:?}"));
+
+        for expected in ["Settings", "Done"] {
+            let found = out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == expected => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                _ => None,
+            });
+            let rect = found.unwrap_or_else(|| {
+                panic!("{expected:?} should appear in SettingsModal at {size:?}")
+            });
+            assert!(
+                screen.contains_rect(rect),
+                "{expected:?} rect {rect:?} should sit inside {screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn app_renders_all_tabs_and_settings_without_overflow_at_640x440_960x600_and_1440x900() {
+        let mut app = seed_layout_probe_app();
+        let palette = app.current_palette();
+
+        for size in [[640.0_f32, 440.0], [960.0, 600.0], [1440.0, 900.0]] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+            for collapsed in [false, true] {
+                let ctx = egui::Context::default();
+                ui::apply_style(&ctx);
+                ui::apply_palette(&ctx, &palette);
+                app.sidebar_collapsed = collapsed;
+                app.settings_open = false;
+
+                for tab in [Tab::Stats, Tab::Pomodoro, Tab::Tasks, Tab::Theme] {
+                    app.tab = tab;
+                    let mut last_out = None;
+                    let mut sidebar_w = 0.0;
+                    for _ in 0..2 {
+                        let input = egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        };
+                        let mut events = Vec::new();
+                        let out = ctx.run(input, |ctx| {
+                            sidebar_w = app.render_shell(ctx, &mut events);
+                        });
+                        last_out = Some(out);
+                    }
+                    let expected_sidebar = if collapsed || size[0] < 760.0 {
+                        62.0
+                    } else {
+                        208.0
+                    };
+                    assert!(
+                        (sidebar_w - expected_sidebar).abs() < 1.0,
+                        "expected {expected_sidebar}px sidebar at {size:?} collapsed={collapsed}, got {sidebar_w}"
+                    );
+                    if let Some(out) = last_out {
+                        assert_text_within_screen(
+                            &out,
+                            screen,
+                            &format!("{tab:?} {size:?} collapsed={collapsed}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        for size in [[640.0_f32, 440.0], [960.0, 600.0]] {
+            probe_settings_modal_layout(&mut app, &palette, size);
+        }
     }
 }

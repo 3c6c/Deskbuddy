@@ -4,3 +4,5 @@ target/
 HANDOFF.md
 HANDOFF-CLAUDE.md
 docs/superpowers/
+.superpowers/
+.worktrees/

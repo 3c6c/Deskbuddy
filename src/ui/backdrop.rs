@@ -6,12 +6,6 @@ use eframe::egui;
 use crate::ui::themes::BackdropMode;
 use crate::ui::Palette;
 
-/// Paint behind every panel with a flat matte fill.
-pub fn paint(ctx: &egui::Context, bg: egui::Color32, _bottom: egui::Color32) {
-    let painter = ctx.layer_painter(egui::LayerId::background());
-    painter.rect_filled(ctx.screen_rect(), 0.0, bg);
-}
-
 /// Paint the selected matte [`BackdropMode`] behind the window panels.
 pub fn paint_mode(
     ctx: &egui::Context,
@@ -55,6 +49,7 @@ pub fn paint_mode(
 }
 
 /// The bottom shade: the background darkened a step, whichever base it is.
+#[cfg(test)]
 pub fn shade_of(bg: egui::Color32, dark_mode: bool) -> egui::Color32 {
     bg.lerp_to_gamma(egui::Color32::BLACK, if dark_mode { 0.22 } else { 0.07 })
 }

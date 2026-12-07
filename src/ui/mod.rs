@@ -2,12 +2,15 @@
 //! style pass, glass cards, buttons, segmented switches and painted icons.
 
 pub mod backdrop;
+pub mod buddy;
 pub mod fonts;
 pub mod pomodoro;
+pub mod settings;
 pub mod stats;
 pub mod tasks;
 pub mod theme;
 pub mod themes;
+pub mod toast;
 
 use eframe::egui;
 
@@ -143,67 +146,6 @@ pub fn apply_style(ctx: &egui::Context) {
     });
 }
 
-/// White at `alpha` of 255, blended as it reads. egui's `from_white_alpha` and
-/// `from_rgba_unmultiplied` premultiply in linear light: white at 14 comes out as 66 grey
-/// over 14 alpha, which turns a faint veil into a grey slab.
-pub fn white(alpha: u8) -> egui::Color32 {
-    egui::Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha)
-}
-
-/// A raised, opaque surface and its hairline edge: the one card treatment every tab
-/// uses. Solid on purpose — nothing here shows through to whatever is behind the window.
-pub fn surface(v: &egui::Visuals) -> (egui::Color32, egui::Color32) {
-    if v.dark_mode {
-        (
-            v.window_fill.lerp_to_gamma(v.text_color(), 0.05),
-            v.text_color().gamma_multiply(0.14),
-        )
-    } else {
-        (
-            v.window_fill.lerp_to_gamma(egui::Color32::BLACK, 0.035),
-            egui::Color32::from_black_alpha(26),
-        )
-    }
-}
-
-/// A card: raised surface, hairline edge, generous rounding and padding.
-pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let (fill, edge) = surface(ui.visuals());
-    egui::Frame::none()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0_f32, edge))
-        .rounding(12.0)
-        .inner_margin(16.0)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            add(ui)
-        })
-        .inner
-}
-
-/// Small caps label above a card's hero element: the eyebrow that gives every card one
-/// clear hierarchy line.
-pub fn eyebrow(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text.to_uppercase()).size(11.0).weak());
-}
-
-/// A label pinned to the right edge of the row. `with_layout(right_to_left)` misplaces
-/// bare labels in egui 0.29 — they paint one galley-width to the right of their slot —
-/// so the tail of a row is painted directly instead.
-pub fn right_label(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), ui.available_height().min(24.0)),
-        egui::Sense::hover(),
-    );
-    ui.painter().text(
-        rect.right_center(),
-        egui::Align2::RIGHT_CENTER,
-        text,
-        egui::FontId::proportional(size),
-        color,
-    );
-}
-
 /// Paints a crisp 1.5 px accent focus ring 2 px outside `rect`.
 pub fn focus_ring(painter: &egui::Painter, rect: egui::Rect, rounding: f32, accent: egui::Color32) {
     let outer_rounding = if rounding > 0.0 { rounding + 2.0 } else { 0.0 };
@@ -212,27 +154,6 @@ pub fn focus_ring(painter: &egui::Painter, rect: egui::Rect, rounding: f32, acce
         outer_rounding,
         egui::Stroke::new(1.5_f32, accent),
     );
-}
-
-/// The accent-filled button for a screen's main action.
-pub fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let v = ui.visuals();
-    let (fill, on) = (v.selection.bg_fill, v.selection.stroke.color);
-    let response = ui.add(
-        egui::Button::new(
-            egui::RichText::new(text)
-                .font(fonts::sans(600, 13.0))
-                .color(on),
-        )
-        .fill(fill)
-        .stroke(egui::Stroke::NONE)
-        .rounding(5.0)
-        .min_size(egui::vec2(78.0, 30.0)),
-    );
-    if response.has_focus() {
-        focus_ring(ui.painter(), response.rect, 5.0, fill);
-    }
-    response
 }
 
 /// An on/off switch: a pill with a sliding knob, for the settings forms.
@@ -297,12 +218,9 @@ pub enum Icon {
     Palette,
     Clock,
     Check,
-    Bell,
     ArrowUpRight,
     Play,
     Pause,
-    ChevronDown,
-    Close,
     CollapseLeft,
     CollapseRight,
     Settings,
@@ -367,20 +285,6 @@ pub fn icon(
                 stroke,
             ));
         }
-        Icon::Bell => {
-            painter.add(egui::Shape::line(
-                vec![
-                    at(-5.0, 3.0),
-                    at(-4.0, -2.0),
-                    at(0.0, -5.0),
-                    at(4.0, -2.0),
-                    at(5.0, 3.0),
-                    at(-5.0, 3.0),
-                ],
-                stroke,
-            ));
-            painter.circle_filled(at(0.0, 5.0), r(1.3), color);
-        }
         _ => paint_control_icon(painter, center, icon, color, scale),
     }
 }
@@ -422,16 +326,6 @@ fn paint_control_icon(
                 color,
             );
         }
-        Icon::ChevronDown => {
-            painter.add(egui::Shape::line(
-                vec![at(-4.5, -2.0), at(0.0, 3.0), at(4.5, -2.0)],
-                stroke,
-            ));
-        }
-        Icon::Close => {
-            painter.line_segment([at(-4.5, -4.5), at(4.5, 4.5)], stroke);
-            painter.line_segment([at(4.5, -4.5), at(-4.5, 4.5)], stroke);
-        }
         Icon::CollapseLeft => {
             painter.line_segment([at(-5.0, -5.0), at(-5.0, 5.0)], stroke);
             painter.add(egui::Shape::line(
@@ -455,7 +349,7 @@ fn paint_control_icon(
                 painter.line_segment([center + dir * r(4.5), center + dir * r(6.8)], stroke);
             }
         }
-        Icon::Power | Icon::Grid | Icon::Palette | Icon::Clock | Icon::Check | Icon::Bell => {}
+        Icon::Power | Icon::Grid | Icon::Palette | Icon::Clock | Icon::Check => {}
     }
 }
 
@@ -549,7 +443,6 @@ mod tests {
         };
         let out = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = primary(ui, "Start");
                 let sw = switch(ui, &mut toggle);
                 sw.request_focus();
                 let _ = switch(ui, &mut toggle);
@@ -566,12 +459,9 @@ mod tests {
                     Icon::Palette,
                     Icon::Clock,
                     Icon::Check,
-                    Icon::Bell,
                     Icon::ArrowUpRight,
                     Icon::Play,
                     Icon::Pause,
-                    Icon::ChevronDown,
-                    Icon::Close,
                     Icon::CollapseLeft,
                     Icon::CollapseRight,
                     Icon::Settings,

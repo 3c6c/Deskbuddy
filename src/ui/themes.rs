@@ -1,5 +1,6 @@
 //! Matte theme presets, backdrop modes, and WCAG contrast verification.
 
+#[cfg(test)]
 use eframe::egui;
 
 use crate::engine;
@@ -183,6 +184,7 @@ pub fn preset(id: ThemeId, wallpaper: Option<&engine::Colors>) -> Palette {
 }
 
 /// Computes the WCAG 2.1 contrast ratio between two `Color32` colors.
+#[cfg(test)]
 #[must_use]
 pub fn wcag_contrast(a: egui::Color32, b: egui::Color32) -> f64 {
     let to_rgb = |c: egui::Color32| {
