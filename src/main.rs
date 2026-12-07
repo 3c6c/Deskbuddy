@@ -2813,6 +2813,23 @@ mod tests {
         ui::apply_style(&ctx);
         let mut app = test_app();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        // frames tick Buddy on the real clock: run 00:00-04:00, its one-off "Still awake?"
+        // would outrank the Konami line. Spend it up front, already expired.
+        let late = chrono::NaiveDate::from_ymd_opt(2026, 12, 8)
+            .and_then(|d| d.and_hms_opt(1, 0, 0))
+            .unwrap();
+        app.buddy.tick(&BuddyTickContext {
+            now: Instant::now() - Duration::from_secs(3600),
+            local_now: late,
+            focus_running: false,
+            break_running: false,
+            paused: false,
+            desktop_idle: None,
+            pointer_offset: None,
+            hovered: false,
+            wordmark_hovered: false,
+            reduced_motion: false,
+        });
 
         let step = |app: &mut App, events: Vec<egui::Event>| {
             let input = egui::RawInput {
