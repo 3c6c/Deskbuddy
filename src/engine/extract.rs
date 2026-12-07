@@ -101,7 +101,7 @@ fn bright(c: Rgb, fg: Rgb, bg: Rgb) -> Rgb {
 /// Build the full scheme from clusters; monochrome input takes the neutral fallback.
 fn build(clusters: &[Cluster], light: bool) -> Colors {
     let base = base_colors(light);
-    let get = |k: &str| base.iter().find(|x| x.0 == k).unwrap().1;
+    let get = |k: &str| base.iter().find(|x| x.0 == k).map_or((0.0, 0.0, 0.0), |x| x.1);
     let (bg, fg) = (get("bg"), get("fg"));
     let mut m = Colors::new();
     for (k, v) in &base {
@@ -140,13 +140,14 @@ fn build(clusters: &[Cluster], light: bool) -> Colors {
     let mut slot: [Option<Rgb>; 6] = [None; 6];
     for c in elig.iter().skip(1) {
         let (h, s, v) = to_hsv(c.c);
-        let (i, _) = SLOTS
+        if let Some((i, _)) = SLOTS
             .iter()
             .enumerate()
             .min_by(|a, b| hue_dist(h, a.1 .1).partial_cmp(&hue_dist(h, b.1 .1)).unwrap_or(std::cmp::Ordering::Equal))
-            .unwrap();
-        if slot[i].is_none() {
-            slot[i] = Some(readable(h, s.max(0.55), v.max(0.55), bg, 3.4));
+        {
+            if slot[i].is_none() {
+                slot[i] = Some(readable(h, s.max(0.55), v.max(0.55), bg, 3.4));
+            }
         }
     }
     // empty slots: rotate the accent's hue onto the slot hue (keeps green green)
@@ -161,7 +162,7 @@ fn build(clusters: &[Cluster], light: bool) -> Colors {
     m.insert("on_accent".into(), to_hex(on_accent));
     m.insert("accent_bright".into(), to_hex(bright(accent, fg, bg)));
     for (i, (name, _)) in SLOTS.iter().enumerate() {
-        let c = slot[i].unwrap();
+        let c = slot[i].unwrap_or_else(|| readable(ah + (SLOTS[i].1 - ah), 0.55, 0.6, bg, 3.4));
         m.insert((*name).to_string(), to_hex(c));
         m.insert(format!("bright_{name}"), to_hex(bright(c, fg, bg)));
     }
@@ -203,7 +204,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("thm-test-red-{}.png", std::process::id()));
         img.save(&path).unwrap();
         let colors = extract(&path, false).unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).ok();
         let (h, s, _) = to_hsv(hex(&colors["accent"]));
         assert!(hue_dist(h, 0.0) < 30.0 && s > 0.5, "accent hue {h} s={s}");
         let bh = to_hsv(hex(&colors["blue"])).0;
@@ -216,7 +217,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("thm-test-gray-{}.png", std::process::id()));
         img.save(&path).unwrap();
         let colors = extract(&path, false).unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).ok();
         let (_, s, _) = to_hsv(hex(&colors["accent"]));
         assert!(s < 0.25, "expected neutral accent, got s={s}");
         for k in ["red", "yellow", "green", "cyan", "blue", "magenta"] {

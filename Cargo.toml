@@ -11,3 +11,15 @@ rfd = "0.15"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1"
 x11rb = { version = "0.14.0", features = ["screensaver"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"
+let_underscore_must_use = "deny"
+too_many_lines = "warn"

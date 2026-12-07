@@ -41,7 +41,9 @@ fn polybar() -> Option<String> {
         // DeskBuddy outlives the script: reap it, or it lingers as a zombie
         Ok(mut child) => {
             std::thread::spawn(move || {
-                let _ = child.wait();
+                if let Err(e) = child.wait() {
+                    eprintln!("desk-buddy: wait child failed: {e}");
+                }
             });
             None
         }
