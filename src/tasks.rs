@@ -722,6 +722,16 @@ pub fn focus_total(conn: &Connection, id: i64) -> i64 {
     .unwrap_or(0)
 }
 
+/// [`focus_total`] for every task at once: task id → completed focus seconds.
+pub fn focus_totals(conn: &Connection) -> rusqlite::Result<std::collections::HashMap<i64, i64>> {
+    conn.prepare(
+        "SELECT task_id, SUM(seconds) FROM sessions
+         WHERE task_id IS NOT NULL AND completed = 1 GROUP BY task_id",
+    )?
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .collect()
+}
+
 /// The pomodoro timing from the settings table, defaults when keys are missing.
 pub fn load_pomo_settings(conn: &Connection) -> Settings {
     let secs = |key: &str, default: i64| {
@@ -939,6 +949,27 @@ mod tests {
         seed(&conn, "other day", Some("2026-12-02T09:00:00"), None);
         let titles: Vec<String> = done_on(&conn, day("2026-12-01")).unwrap().into_iter().map(|t| t.title).collect();
         assert_eq!(titles, ["early", "late"]);
+    }
+
+    #[test]
+    fn focus_totals_match_focus_total_per_task() {
+        let conn = open_in_memory().unwrap();
+        let a = add(&conn, "a", "pomodoro").unwrap().id;
+        let b = add(&conn, "b", "pomodoro").unwrap().id;
+        add_session(&conn, Some(a), "2026-12-01T10:00:00", "", 1500, true).unwrap();
+        add_session(&conn, Some(a), "2026-12-01T11:00:00", "", 300, true).unwrap();
+        add_session(&conn, Some(a), "2026-12-01T12:00:00", "", 999, false).unwrap();
+        add_session(&conn, Some(b), "2026-12-01T13:00:00", "", 700, false).unwrap();
+        add_session(&conn, None, "2026-12-01T14:00:00", "", 1500, true).unwrap();
+        let totals = focus_totals(&conn).unwrap();
+        assert_eq!(totals.get(&a), Some(&1800));
+        assert_eq!(totals.get(&a).copied(), Some(focus_total(&conn, a)));
+        assert_eq!(
+            totals.get(&b),
+            None,
+            "only abandoned sessions: no entry, reads as 0"
+        );
+        assert_eq!(totals.len(), 1);
     }
 
     #[test]

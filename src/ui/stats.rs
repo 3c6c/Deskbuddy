@@ -2774,6 +2774,17 @@ mod tests {
     }
 
     /// Both kinds finished today plus a linked focus session, for per-kind grid tests.
+    /// Completes a task as if on `day`: `set_done_on` stamps the real clock, which would
+    /// put the completion outside the tests' fixed date on any other day.
+    fn done_on_day(db: &Connection, id: i64, day: NaiveDate) {
+        tasks::set_done_on(db, id, true, day).unwrap();
+        db.execute(
+            "UPDATE tasks SET completed_at = ?1 WHERE id = ?2",
+            rusqlite::params![format!("{day}T12:00:00"), id],
+        )
+        .unwrap();
+    }
+
     fn seed_both_kinds_done() -> Connection {
         let db = seed_overview_db(); // one done pomodoro already
         let today = d("2026-12-07");
@@ -2788,7 +2799,7 @@ mod tests {
             None,
         )
         .unwrap();
-        tasks::set_done_on(&db, second.id, true, today).unwrap();
+        done_on_day(&db, second.id, today);
         let ring = tasks::add_with(
             &db,
             "Ring the bell",
@@ -2800,7 +2811,7 @@ mod tests {
             None,
         )
         .unwrap();
-        tasks::set_done_on(&db, ring.id, true, today).unwrap();
+        done_on_day(&db, ring.id, today);
         db
     }
 
@@ -3031,7 +3042,7 @@ mod tests {
             None,
         )
         .unwrap();
-        tasks::set_done_on(&db, done_t.id, true, today).unwrap();
+        done_on_day(&db, done_t.id, today);
         db
     }
 

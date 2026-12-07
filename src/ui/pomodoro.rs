@@ -154,6 +154,9 @@ pub fn step(secs: u64, up: bool) -> u64 {
 #[derive(Debug, Default)]
 pub struct PomodoroTab {
     mode: Option<FocusDisplayMode>,
+    /// Target picker rows: `(Connection::total_changes, open tasks, active task)`,
+    /// re-read only after a DB write.
+    picker: Option<(u64, Vec<tasks::Task>, Option<tasks::Task>)>,
 }
 
 impl PomodoroTab {
@@ -178,6 +181,10 @@ impl PomodoroTab {
             let key = tasks::get_setting(db, FOCUS_MODE_KEY).unwrap_or_default();
             FocusDisplayMode::from_key(&key)
         });
+        let rev = db.total_changes();
+        if self.picker.as_ref().map(|(r, ..)| *r) != Some(rev) {
+            self.picker = Some((rev, load_open_tasks(db), load_active_task(db)));
+        }
         let view_h = ui.available_height();
         let compact = view_h < 430.0;
         let gap = if compact { 4.0 } else { 10.0 };
@@ -201,7 +208,9 @@ impl PomodoroTab {
                 ui.add_space(gap);
                 render_progress_meter(ui, pomo, palette);
                 ui.add_space(gap);
-                render_target_picker(ui, db, palette);
+                if let Some((_, open, active)) = &self.picker {
+                    render_target_picker(ui, db, open, active.as_ref(), palette);
+                }
                 ui.add_space(if compact { 6.0 } else { 12.0 });
                 render_controls(ui, pomo, palette, events);
                 ui.add_space(if compact { 5.0 } else { 8.0 });
@@ -811,22 +820,28 @@ fn render_progress_meter(ui: &mut egui::Ui, pomo: &Pomodoro, p: &Palette) {
     });
 }
 
-fn render_target_picker(ui: &mut egui::Ui, db: &Connection, p: &Palette) {
-    let open = match tasks::open_tasks(db) {
-        Ok(list) => list,
-        Err(err) => {
-            eprintln!("deskbuddy: failed to load open tasks: {err}");
-            Vec::new()
-        }
-    };
-    let active = match tasks::active(db) {
-        Ok(task) => task,
-        Err(err) => {
-            eprintln!("deskbuddy: failed to load active task: {err}");
-            None
-        }
-    };
-    let selected_text = match &active {
+fn load_open_tasks(db: &Connection) -> Vec<tasks::Task> {
+    tasks::open_tasks(db).unwrap_or_else(|err| {
+        eprintln!("deskbuddy: failed to load open tasks: {err}");
+        Vec::new()
+    })
+}
+
+fn load_active_task(db: &Connection) -> Option<tasks::Task> {
+    tasks::active(db).unwrap_or_else(|err| {
+        eprintln!("deskbuddy: failed to load active task: {err}");
+        None
+    })
+}
+
+fn render_target_picker(
+    ui: &mut egui::Ui,
+    db: &Connection,
+    open: &[tasks::Task],
+    active: Option<&tasks::Task>,
+    p: &Palette,
+) {
+    let selected_text = match active {
         Some(t) => format!("Working on: {}", t.title),
         None => "Free focus (no task)".to_owned(),
     };
@@ -850,8 +865,8 @@ fn render_target_picker(ui: &mut egui::Ui, db: &Connection, p: &Palette) {
                 {
                     set_active_task(db, None);
                 }
-                for task in &open {
-                    let selected = active.as_ref().map(|t| t.id) == Some(task.id);
+                for task in open {
+                    let selected = active.map(|t| t.id) == Some(task.id);
                     if ui.selectable_label(selected, &task.title).clicked() {
                         set_active_task(db, Some(task.id));
                     }

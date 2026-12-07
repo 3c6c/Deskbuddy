@@ -6,19 +6,61 @@ use std::time::Duration;
 /// No input for this long is a break: the active stretch starts over.
 pub const BREAK: Duration = Duration::from_secs(300);
 
-pub const MESSAGES: [&str; 12] = [
-    "Drink some water 💧",
-    "Remember to blink",
-    "Look at something 20 feet away for 20 seconds",
-    "Roll your shoulders back",
-    "Unclench your jaw",
-    "Sit up straight",
-    "Take three slow breaths",
-    "Stretch your neck, side to side",
-    "Stand up for a minute",
-    "Relax your hands and wrists",
-    "Check your posture",
-    "Have a sip of water",
+/// What a care line is about: Buddy picks a matching face for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CareKind {
+    Water,
+    Eyes,
+    Posture,
+    Move,
+    Breath,
+    Mind,
+}
+
+/// One care line. Short enough for Buddy's one-line speech slot (a test measures it).
+pub type Care = (CareKind, &'static str);
+
+pub const MESSAGES: [Care; 40] = [
+    (CareKind::Water, "Drink some water."),
+    (CareKind::Water, "Have a sip of water."),
+    (CareKind::Water, "Water. You're mostly it."),
+    (CareKind::Water, "Hydrate. I'll wait."),
+    (CareKind::Water, "Refill that glass."),
+    (CareKind::Water, "Thirsty? You probably are."),
+    (CareKind::Water, "Snack? Brains need fuel."),
+    (CareKind::Eyes, "Remember to blink."),
+    (CareKind::Eyes, "Look far away. 20 seconds."),
+    (CareKind::Eyes, "Blink. Slowly. Good."),
+    (CareKind::Eyes, "Rest your eyes a moment."),
+    (CareKind::Eyes, "Screens aren't scenery."),
+    (CareKind::Posture, "Shoulders down. Lower."),
+    (CareKind::Posture, "Unclench your jaw."),
+    (CareKind::Posture, "Sit up straight-ish."),
+    (CareKind::Posture, "Roll your shoulders back."),
+    (CareKind::Posture, "Check your posture."),
+    (CareKind::Posture, "Wrists. Loosen them."),
+    (CareKind::Posture, "Stretch your neck."),
+    (CareKind::Move, "Stand up for a minute."),
+    (CareKind::Move, "Walk around. Briefly."),
+    (CareKind::Move, "Legs exist. Use them."),
+    (CareKind::Move, "Stretch. Reach up high."),
+    (CareKind::Move, "Your chair needs a break."),
+    (CareKind::Breath, "Take three slow breaths."),
+    (CareKind::Breath, "Breathe in. And out."),
+    (CareKind::Breath, "Exhale. A bit longer."),
+    (CareKind::Breath, "Pause. One deep breath."),
+    (CareKind::Mind, "You're doing fine."),
+    (CareKind::Mind, "Small steps still count."),
+    (CareKind::Mind, "Proud of you. Quietly."),
+    (CareKind::Mind, "One thing at a time."),
+    (CareKind::Mind, "Progress, not perfection."),
+    (CareKind::Mind, "You've got this."),
+    (CareKind::Mind, "Be kind to yourself."),
+    (CareKind::Mind, "Done is better than ideal."),
+    (CareKind::Mind, "Rest is part of the work."),
+    (CareKind::Mind, "Look how far you got."),
+    (CareKind::Mind, "Tiny wins add up."),
+    (CareKind::Mind, "Breaks make you faster."),
 ];
 
 pub struct Nudger {
@@ -48,8 +90,8 @@ impl Nudger {
     }
 
     /// `elapsed` since the last call, `idle` since the last input (None: unknown, counted
-    /// as active). Returns the message when a nudge is due.
-    pub fn tick(&mut self, elapsed: Duration, idle: Option<Duration>, random: u64) -> Option<&'static str> {
+    /// as active). Returns the care line when a nudge is due.
+    pub fn tick(&mut self, elapsed: Duration, idle: Option<Duration>, random: u64) -> Option<Care> {
         if idle.is_some_and(|i| i >= BREAK) {
             self.active = Duration::ZERO;
             return None;
@@ -73,8 +115,12 @@ impl Nudger {
 
 /// A care action for a break, at random.
 pub fn break_line() -> &'static str {
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_millis();
-    MESSAGES[(ms as usize) % MESSAGES.len()]
+    pick(random()).1
+}
+
+/// A care line from a random number.
+pub fn pick(random: u64) -> Care {
+    MESSAGES[(random % MESSAGES.len() as u64) as usize]
 }
 
 /// A random number without a dependency: std's hasher keys are random per instance.
@@ -136,7 +182,8 @@ mod tests {
 
     #[test]
     fn break_lines_are_care_messages() {
-        assert!(MESSAGES.contains(&break_line()));
+        let line = break_line();
+        assert!(MESSAGES.iter().any(|&(_, m)| m == line));
     }
 
     #[test]

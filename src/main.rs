@@ -147,6 +147,14 @@ struct App {
     /// subprocess spawns off the per-frame path.
     last_sense: Instant,
     data_epoch: u64,
+    /// `Connection::total_changes` when the fields below were read; `None` forces a read.
+    db_seen: Option<u64>,
+    /// The active task, re-read only after a DB write (frames render it, not query it).
+    cached_active: Option<tasks::Task>,
+    /// The `dnd` setting, re-read only after a DB write.
+    dnd_enabled: bool,
+    /// The user's interface size in percent, re-read only after a DB write.
+    ui_scale_pct: i64,
 }
 
 impl App {
@@ -223,11 +231,13 @@ impl App {
             prev_task_counts,
             nudger: care::Nudger::new(care::random()),
             nudge_check: now,
-            sense: system_sense::SystemSense::new(Some(
-                engine::state::state_dir().join("current"),
-            )),
+            sense: system_sense::SystemSense::new(Some(engine::state::state_dir().join("current"))),
             last_sense: now,
             data_epoch: 0,
+            db_seen: None,
+            cached_active: None,
+            dnd_enabled: true,
+            ui_scale_pct: 100,
         })
     }
 
@@ -261,6 +271,9 @@ impl App {
                             BuddyAppEvent::FocusCompleted { all_tasks_done },
                             Instant::now(),
                         );
+                    } else if pomodoro::loggable(completed, seconds) {
+                        self.buddy
+                            .on_app_event(BuddyAppEvent::FocusAbandoned, Instant::now());
                     }
                 }
                 // a break starting: the focus that just ended is what this announces,
@@ -434,6 +447,84 @@ impl App {
         tasks::active(&self.db).ok().flatten()
     }
 
+    /// Stores secrets Buddy reports as found, announcing each one the first time.
+    fn record_secrets(&mut self) {
+        for secret in self.buddy.take_discoveries() {
+            let mut found =
+                tasks::get_setting(&self.db, ui::buddy::SECRETS_KEY).unwrap_or_default();
+            if secret.is_in(&found) {
+                continue;
+            }
+            if !found.is_empty() {
+                found.push(',');
+            }
+            found.push_str(secret.key());
+            match tasks::set_setting(&self.db, ui::buddy::SECRETS_KEY, &found) {
+                Ok(()) => self.toasts.push(
+                    format!("Secret found: {} (see Settings)", secret.name()),
+                    ui::toast::ToastKind::Info,
+                    None,
+                ),
+                Err(e) => self.db_error = Some(format!("secret not saved: {e}")),
+            }
+        }
+    }
+
+    /// Re-reads what frames render from the DB, only when a write happened since the
+    /// last read: a key compare per frame instead of queries per frame.
+    fn refresh_db_cache(&mut self) {
+        let rev = self.db.total_changes();
+        if self.db_seen == Some(rev) {
+            return;
+        }
+        // counts first: a change bumps data_epoch and tells Buddy, as the Tasks tab did
+        if self.db_seen.is_some() {
+            self.sync_task_count_events(Instant::now());
+        }
+        self.db_seen = Some(rev);
+        self.cached_active = self.active_task();
+        self.dnd_enabled = tasks::get_setting(&self.db, "dnd").as_deref() != Some("off");
+        self.ui_scale_pct = ui::settings::ui_scale_pct(&self.db);
+    }
+
+    /// Zooms the UI to fit the window (see [`fit_zoom`]) times the user's interface size.
+    fn apply_zoom(&self, ctx: &egui::Context) {
+        let native = ctx.native_pixels_per_point().unwrap_or(1.0).max(0.1);
+        // the window in native points: independent of the zoom being set, so no feedback
+        let size = ctx.screen_rect().size() * ctx.pixels_per_point() / native;
+        let zoom = fit_zoom(size.x, size.y, self.ui_scale_pct as f32 / 100.0);
+        if (ctx.zoom_factor() - zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(zoom);
+        }
+    }
+
+    /// Ctrl + / Ctrl - / Ctrl 0: the interface size, stored like the Settings stepper.
+    fn handle_zoom_keys(&mut self, ctx: &egui::Context) {
+        let pressed = |keys: &[egui::Key]| {
+            ctx.input_mut(|i| {
+                keys.iter()
+                    .any(|&k| i.consume_key(egui::Modifiers::COMMAND, k))
+            })
+        };
+        let pct = self.ui_scale_pct;
+        let next = if pressed(&[egui::Key::Plus, egui::Key::Equals]) {
+            ui::settings::step_ui_scale(pct, true)
+        } else if pressed(&[egui::Key::Minus]) {
+            ui::settings::step_ui_scale(pct, false)
+        } else if pressed(&[egui::Key::Num0]) {
+            100
+        } else {
+            return;
+        };
+        if next == pct {
+            return;
+        }
+        match tasks::set_setting(&self.db, ui::settings::UI_SCALE_KEY, &next.to_string()) {
+            Ok(()) => self.ui_scale_pct = next,
+            Err(e) => self.db_error = Some(format!("interface size not saved: {e}")),
+        }
+    }
+
     fn log_session(&mut self, task: Option<i64>, started: &str, seconds: i64, completed: bool) {
         self.stats = None;
         self.data_epoch = self.data_epoch.wrapping_add(1);
@@ -501,7 +592,10 @@ impl App {
             self.nudger.suppress();
             return;
         }
-        if let Some(message) = self.nudger.tick(elapsed, self.idle(), care::random()) {
+        if let Some(nudge) = self.nudger.tick(elapsed, self.idle(), care::random()) {
+            let message = nudge.1;
+            self.buddy
+                .on_app_event(BuddyAppEvent::CareNudge(nudge), Instant::now());
             if !spawn_reaped(
                 "notify-send",
                 &[
@@ -637,8 +731,7 @@ impl App {
     /// Pause dunst while a focus runs, when the setting allows.
     fn do_not_disturb(&mut self) {
         let focusing = self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus;
-        let enabled = || tasks::get_setting(&self.db, "dnd").as_deref() != Some("off");
-        let (next, level) = dnd(self.dnd, focusing, enabled(), dunst_level);
+        let (next, level) = dnd(self.dnd, focusing, self.dnd_enabled, dunst_level);
         if let Some(level) = level {
             set_dunst_level(level);
         }
@@ -725,8 +818,14 @@ impl App {
             if response.clicked() {
                 self.buddy.on_buddy_click(now);
             }
-            if let Some(ref line) = frame.speech {
-                response.on_hover_text(line);
+            if let Some(line) = frame.speech.as_deref() {
+                // no dialogue slot in the narrow sidebar: Buddy speaks in a bubble beside it
+                ui::buddy::render_speech_bubble(
+                    ui.ctx(),
+                    egui::pos2(rect.right() + 14.0, rect.top() + 4.0),
+                    palette,
+                    line,
+                );
             }
             frame_out = Some(frame);
         });
@@ -914,6 +1013,7 @@ impl App {
             hovered: buddy_hovered,
             wordmark_hovered: self.wordmark_hovered,
             reduced_motion: self.reduced_motion,
+            open_tasks: self.prev_task_counts.map(|(open, _)| open),
         });
         self.buddy.frame(now, focus_running, break_running, paused)
     }
@@ -1037,6 +1137,8 @@ impl App {
             self.unwind_escape(ctx);
             return;
         }
+        // like a browser: works even while typing
+        self.handle_zoom_keys(ctx);
         let wants_kbd = ctx.wants_keyboard_input();
         self.feed_buddy_keys(ctx, wants_kbd);
         if wants_kbd {
@@ -1297,6 +1399,8 @@ fn detect_task_count_event(prev: (i64, i64), curr: tasks::Counts) -> Option<Budd
         })
     } else if curr.open > prev_open && curr.open + curr.done > prev_open + prev_done {
         Some(BuddyAppEvent::TaskCreated)
+    } else if curr.open + curr.done < prev_open + prev_done {
+        Some(BuddyAppEvent::TaskDeleted)
     } else {
         None
     }
@@ -1487,6 +1591,9 @@ const CHIME: &str = "/usr/share/sounds/freedesktop/stereo/complete.oga";
 /// could not start.
 /// No input for this long pauses a running focus.
 const AWAY: Duration = Duration::from_secs(300);
+/// Frame interval for Buddy's idle breathing: ~0.15 px steps on a 44 px Buddy, smooth to
+/// the eye at a quarter of the cost of 30 fps.
+const BREATHE_FRAME: Duration = Duration::from_millis(125);
 
 /// Input within the last minute means the user is back at a focus we paused for them.
 const BACK: Duration = Duration::from_secs(60);
@@ -1619,6 +1726,22 @@ fn frame_delay(ring_on_screen: bool, remaining: Duration) -> Duration {
         // a few ms late, so the tick lands past the boundary rather than just before it
         ms => Duration::from_millis(u64::from(ms) + 5),
     }
+}
+
+/// The window size the layouts are designed around (the default floating window).
+const DESIGN_SIZE: (f32, f32) = (960.0, 600.0);
+/// The smallest size the layouts are tested at (the window's minimum).
+const MIN_LAYOUT: (f32, f32) = (640.0, 440.0);
+
+/// The zoom for a `w`x`h` window (in native points) and the user's interface size:
+/// a window bigger than the design scales the design up instead of stretching it, and
+/// no zoom shrinks the layout below the size it is tested at.
+fn fit_zoom(w: f32, h: f32, user: f32) -> f32 {
+    let fit = (w / DESIGN_SIZE.0).min(h / DESIGN_SIZE.1).clamp(1.0, 2.0);
+    let max = (w / MIN_LAYOUT.0).min(h / MIN_LAYOUT.1).max(0.5);
+    let zoom = (fit * user).clamp(0.5, max);
+    // 5 % steps: resizing doesn't re-layout all text on every pixel
+    (zoom * 20.0).floor() / 20.0
 }
 
 /// Whether a sensor poll is due: at most one per [`MIN_POLL_INTERVAL`].
@@ -1862,7 +1985,7 @@ impl App {
             Tab::Tasks => {
                 let palette = self.current_palette();
                 let active_focus = (
-                    self.active_task().map(|t| t.id),
+                    self.cached_active.as_ref().map(|t| t.id),
                     self.pomo.state() == State::Running,
                 );
                 if let Some(action) = self.tasks_tab.show(
@@ -1875,14 +1998,13 @@ impl App {
                 ) {
                     self.handle_tasks_action(action);
                 }
-                self.sync_task_count_events(Instant::now());
             }
         }
     }
 
     fn render_overview_tab(&mut self, ui: &mut egui::Ui) {
         let palette = self.current_palette();
-        let active_title = self.active_task().map(|t| t.title);
+        let active_title = self.cached_active.as_ref().map(|t| t.title.clone());
         let now = chrono::Local::now().naive_local();
         let overview_ctx = ui::stats::OverviewContext {
             db: &self.db,
@@ -1910,23 +2032,27 @@ impl App {
 
     fn schedule_repaint(&self, ctx: &egui::Context) {
         let now = Instant::now();
-        let mut delay = if self.pomo.state() == State::Running {
-            if self.visible {
-                Duration::from_millis(33)
-            } else {
-                frame_delay(false, self.pomo.remaining())
-            }
-        } else if self.visible && self.buddy.needs_animation_frame(now) {
+        let running = self.pomo.state() == State::Running;
+        let mut delay = if self.visible && self.buddy.needs_animation_frame(now) {
             Duration::from_millis(33)
+        } else if running {
+            // the ring is only drawn on the Focus tab; elsewhere whole seconds suffice
+            let ring_on_screen = self.visible && self.tab == Tab::Pomodoro;
+            frame_delay(ring_on_screen, self.pomo.remaining())
         } else if self.away_paused {
             Duration::from_secs(1)
         } else {
             self.buddy.next_wakeup(now).min(Duration::from_secs(60))
         };
-        // While visible, the sense feed may need a wake its animation scheduling doesn't
-        // already provide (the mapped-window heartbeat's 33 ms usually covers it). While
-        // hidden, frames only run on the wakes already booked, so no extra wake is added.
+        // While visible: Buddy's blinks and idle breathing, and the sense feed, need wakes
+        // of their own. The heartbeat thread only wakes frames for pointer/window moves.
+        // While hidden, frames only run on the wakes already booked.
         if self.visible {
+            delay = delay.min(self.buddy.next_wakeup(now));
+            let focusing = running && self.pomo.phase() == Phase::Focus;
+            if !focusing && self.buddy.breathing() {
+                delay = delay.min(BREATHE_FRAME);
+            }
             delay = delay.min(sense_wait(self.last_sense, now));
         }
         ctx.request_repaint_after(delay);
@@ -1960,11 +2086,15 @@ impl eframe::App for App {
         self.poll_system_sense();
         let mut events = self.advance_clock(ctx);
         self.sync_pomo_pause_events(Instant::now());
+        self.refresh_db_cache();
+        self.apply_zoom(ctx);
         self.render_shell(ctx, &mut events);
+        self.record_secrets();
         self.handle(events);
         self.reminder_actions();
         self.away_check();
         self.sync_pomo_pause_events(Instant::now());
+        self.refresh_db_cache();
         self.do_not_disturb();
         if self.pomo.state() == State::Idle {
             self.active_phase_started_at = None;
@@ -2017,6 +2147,9 @@ fn is_deskbuddy_window(conn: &x11rb::rust_connection::RustConnection, w: u32) ->
         == Some(b"DeskBuddy".as_slice())
 }
 
+/// (mapped, window position, pointer position), as the heartbeat thread last saw them.
+type HeartbeatSeen = (bool, Option<(i16, i16)>, Option<(i16, i16)>);
+
 fn spawn_heartbeat(heartbeat: Arc<Shared>) {
     std::thread::spawn(move || {
         use x11rb::protocol::xproto::{self, ConnectionExt};
@@ -2026,6 +2159,8 @@ fn spawn_heartbeat(heartbeat: Arc<Shared>) {
         let root = x11rb::connection::Connection::setup(&conn).roots[screen].root;
         let mut xwin: Option<xproto::Window> = None;
         let mut checked = Instant::now() - Duration::from_secs(10);
+        // what the UI last saw: a repaint is only worth waking for when one of these moves
+        let mut last: Option<HeartbeatSeen> = None;
         loop {
             std::thread::sleep(Duration::from_millis(33));
             let do_check = match xwin {
@@ -2051,23 +2186,38 @@ fn spawn_heartbeat(heartbeat: Arc<Shared>) {
                 .is_some_and(|a| a.map_state == xproto::MapState::VIEWABLE);
             heartbeat.mapped.store(mapped, Ordering::Relaxed);
             if !mapped {
+                // one wake on the transition so the UI notices it was hidden
+                if last.is_some_and(|(m, ..)| m) {
+                    heartbeat.repaint();
+                }
+                last = Some((false, None, None));
                 continue;
             }
-            if let Some(pos) = conn
+            let win = conn
                 .translate_coordinates(w, root, 0, 0)
                 .ok()
                 .and_then(|c| c.reply().ok())
-            {
+                .map(|pos| (pos.dst_x, pos.dst_y));
+            if let Some((x, y)) = win {
                 if let Ok(mut g) = heartbeat.xwin_pos.lock() {
-                    *g = Some((i32::from(pos.dst_x), i32::from(pos.dst_y)));
+                    *g = Some((i32::from(x), i32::from(y)));
                 }
             }
-            if let Some(p) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) {
+            let ptr = conn
+                .query_pointer(root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|p| (p.root_x, p.root_y));
+            if let Some((x, y)) = ptr {
                 if let Ok(mut g) = heartbeat.pointer_pos.lock() {
-                    *g = Some((f32::from(p.root_x), f32::from(p.root_y)));
+                    *g = Some((f32::from(x), f32::from(y)));
                 }
             }
-            heartbeat.repaint();
+            let now_seen = Some((true, win, ptr));
+            if now_seen != last {
+                last = now_seen;
+                heartbeat.repaint();
+            }
         }
     });
 }
@@ -2100,6 +2250,9 @@ fn main() -> Result<(), String> {
             let app = App::new(shared.clone(), show)
                 .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
             ui::apply_style(&cc.egui_ctx);
+            // the app owns zoom (fit to window x interface size); egui's own keys would
+            // be undone on the next frame
+            cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             if let Some(p) = app.palette {
                 ui::apply_palette(&cc.egui_ctx, &p);
             }
@@ -2393,6 +2546,10 @@ mod tests {
             sense: system_sense::SystemSense::new(None),
             last_sense: Instant::now(),
             data_epoch: 0,
+            db_seen: None,
+            cached_active: None,
+            dnd_enabled: true,
+            ui_scale_pct: 100,
         }
     }
 
@@ -2414,7 +2571,11 @@ mod tests {
             "just inside the window: not due"
         );
         assert!(sense_due(now, now + MIN_POLL_INTERVAL), "past the boundary");
-        assert_eq!(sense_wait(now, now), MIN_POLL_INTERVAL, "fresh poll: full wait");
+        assert_eq!(
+            sense_wait(now, now),
+            MIN_POLL_INTERVAL,
+            "fresh poll: full wait"
+        );
         assert_eq!(
             sense_wait(now, now + Duration::from_secs(5)),
             Duration::ZERO,
@@ -2656,7 +2817,8 @@ mod tests {
         app.sync_pomo_pause_events(after_hold);
         let resumed_frame = app.buddy.frame(after_hold, true, false, false);
         assert_eq!(resumed_frame.expression, BuddyExpression::Focused);
-        assert_eq!(resumed_frame.speech.as_deref(), Some("Locked in."));
+        // the second turn of the locked-in pool: lines rotate instead of repeating
+        assert_eq!(resumed_frame.speech.as_deref(), Some("Go get it."));
 
         let after_resume = after_hold + Duration::from_secs(5);
         app.buddy
@@ -2670,6 +2832,36 @@ mod tests {
         let closing = app.buddy.frame(Instant::now(), false, false, false);
         assert_eq!(closing.expression, BuddyExpression::Sad);
         assert_eq!(closing.speech.as_deref(), Some("See you later."));
+    }
+
+    #[test]
+    fn big_windows_zoom_the_design_up_and_small_ones_never_shrink_below_the_minimum() {
+        assert_eq!(fit_zoom(960.0, 600.0, 1.0), 1.0, "design size: as designed");
+        assert_eq!(fit_zoom(1904.0, 1050.0, 1.0), 1.75, "full 1080p tile: fits the height");
+        assert_eq!(fit_zoom(950.0, 1050.0, 1.0), 1.0, "narrow tile: never below 1");
+        assert_eq!(fit_zoom(960.0, 600.0, 1.3), 1.3, "user size on top");
+        assert_eq!(fit_zoom(960.0, 600.0, 1.5), 1.35, "capped: 600 / 440 = 1.36");
+        assert_eq!(fit_zoom(960.0, 600.0, 0.8), 0.8);
+        let z = fit_zoom(700.0, 460.0, 1.5);
+        assert!(700.0 / z >= 640.0 && 460.0 / z >= 440.0, "layout stays >= 640x440");
+    }
+
+    #[test]
+    fn a_found_secret_is_stored_and_announced_only_the_first_time() {
+        let mut app = test_app();
+        let t0 = Instant::now();
+        for round in 0..2_u64 {
+            for i in 0..3 {
+                let t = t0 + Duration::from_secs(10 * round) + Duration::from_millis(100 * i);
+                app.buddy.on_buddy_click(t);
+            }
+            app.record_secrets();
+        }
+        assert_eq!(
+            tasks::get_setting(&app.db, ui::buddy::SECRETS_KEY).as_deref(),
+            Some("poke")
+        );
+        assert_eq!(app.toasts.len(), 1, "one toast: the second find is old news");
     }
 
     #[test]
@@ -2734,7 +2926,8 @@ mod tests {
                     done: 1,
                 },
             ),
-            None
+            Some(BuddyAppEvent::TaskDeleted),
+            "one fewer task in total: deleted"
         );
 
         let mut app = test_app();
@@ -2750,12 +2943,36 @@ mod tests {
         assert_eq!(completed.speech.as_deref(), Some("WE ARE UNSTOPPABLE."));
     }
 
+    /// Frames tick Buddy on the real clock: run 00:00-04:00, its one-off "Still awake?"
+    /// would outrank a line a test waits for. Spend it up front, already expired.
+    fn spend_midnight_line(buddy: &mut ui::buddy::BuddyEngine) {
+        let late = chrono::NaiveDate::from_ymd_opt(2026, 12, 8)
+            .and_then(|d| d.and_hms_opt(1, 0, 0))
+            .unwrap();
+        buddy.tick(&BuddyTickContext {
+            now: Instant::now() - Duration::from_secs(3600),
+            local_now: late,
+            focus_running: false,
+            break_running: false,
+            paused: false,
+            desktop_idle: None,
+            pointer_offset: None,
+            hovered: false,
+            wordmark_hovered: false,
+            reduced_motion: false,
+            open_tasks: None,
+        });
+        // the night-owl secret that tick found is the test's setup, not a discovery
+        drop(buddy.take_discoveries());
+    }
+
     #[test]
     fn keyboard_feeds_debug_toggle_and_konami_without_breaking_typing() {
         let ctx = egui::Context::default();
         ui::apply_style(&ctx);
         let mut app = test_app();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        spend_midnight_line(&mut app.buddy);
 
         let step = |app: &mut App, events: Vec<egui::Event>| {
             let input = egui::RawInput {
