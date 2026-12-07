@@ -24,6 +24,9 @@ pub struct Task {
     pub remind_time: Option<NaiveTime>,
     /// Reminders only: whether it has fired since its date and time were last set.
     pub reminded: bool,
+    /// Reminders only: a local timestamp for when it actually fired — `None` before
+    /// the first fire and on rows from before the column existed.
+    pub reminded_at: Option<String>,
     /// Finishing it makes the next one.
     pub repeat: Option<Repeat>,
 }
@@ -90,13 +93,6 @@ pub struct Day {
     pub date: NaiveDate,
     /// Newest first.
     pub sessions: Vec<Session>,
-}
-
-impl Day {
-    /// Focus time of the day, partial sessions included.
-    pub fn seconds(&self) -> i64 {
-        self.sessions.iter().map(|s| s.seconds).sum()
-    }
 }
 
 pub const SCHEMA: &str = "
@@ -198,7 +194,7 @@ pub fn today() -> NaiveDate {
     Local::now().date_naive()
 }
 
-const TASK_COLS: &str = "id, title, notes, status, due_date, created_at, completed_at, kind, remind_time, reminded, repeat";
+const TASK_COLS: &str = "id, title, notes, status, due_date, created_at, completed_at, kind, remind_time, reminded, reminded_at, repeat";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
     let due: Option<String> = r.get(4)?;
@@ -215,7 +211,8 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         kind: r.get(7)?,
         remind_time: r.get::<_, Option<String>>(8)?.and_then(|s| NaiveTime::parse_from_str(&s, "%H:%M").ok()),
         reminded: r.get::<_, i64>(9)? != 0,
-        repeat: r.get::<_, Option<String>>(10)?.as_deref().and_then(Repeat::parse),
+        reminded_at: r.get(10)?,
+        repeat: r.get::<_, Option<String>>(11)?.as_deref().and_then(Repeat::parse),
     })
 }
 
@@ -1088,7 +1085,10 @@ mod tests {
             days.iter().map(|d| d.date).collect::<Vec<_>>(),
             vec![date("2026-12-04"), date("2026-12-03")]
         );
-        assert_eq!(days.iter().map(Day::seconds).collect::<Vec<_>>(), vec![2220, 1500]);
+        assert_eq!(
+            days.iter().map(|d| d.sessions.iter().map(|s| s.seconds).sum::<i64>()).collect::<Vec<_>>(),
+            vec![2220, 1500]
+        );
         assert_eq!(
             (days[0].sessions[0].task_title.as_deref(), days[0].sessions[1].task_title.as_deref()),
             (Some("a"), None)
@@ -1369,6 +1369,30 @@ mod tests {
     fn set_kind_of_a_missing_task_is_an_error() {
         let conn = db();
         assert!(matches!(set_kind(&conn, 999, "reminder", None), Err(rusqlite::Error::QueryReturnedNoRows)));
+    }
+
+    #[test]
+    fn task_rows_carry_when_the_reminder_fired_and_legacy_rows_read_null() {
+        let conn = db();
+        let t = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), time("09:00")).unwrap();
+        assert_eq!(get(&conn, t.id).reminded_at, None, "unfired: no stamp yet");
+        mark_reminded(&conn, t.id).unwrap();
+        let fired = get(&conn, t.id);
+        assert!(fired.reminded);
+        let stamp = fired.reminded_at.expect("a fired reminder carries its fired time");
+        NaiveDateTime::parse_from_str(&stamp, "%Y-%m-%dT%H:%M:%S")
+            .expect("the stamp is a local timestamp");
+        // rows from before the column existed read back with no stamp, not an error
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(
+            "CREATE TABLE tasks(id INTEGER PRIMARY KEY, title TEXT NOT NULL, notes TEXT DEFAULT '',
+             status TEXT DEFAULT 'planned', due_date TEXT, created_at TEXT, completed_at TEXT,
+             sort_order INTEGER DEFAULT 0);
+             INSERT INTO tasks (title, created_at) VALUES ('old', '2026-01-01T00:00:00');",
+        )
+        .unwrap();
+        init(&old).unwrap();
+        assert_eq!(get(&old, 1).reminded_at, None, "legacy rows read NULL");
     }
 
 }

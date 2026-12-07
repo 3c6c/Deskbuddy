@@ -230,17 +230,10 @@ pub enum BuddyAppEvent {
 }
 
 /// Local desktop/system sensor events fed into [`BuddyEngine::apply_system_event`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuddySystemEvent {
-    PowerPlugged,
-    BatteryLow(u8),
-    WokeFromSuspend,
-    ExternalWallpaperChanged,
-    DesktopColorSchemeChanged { dark: bool },
-    SystemDndChanged(bool),
-    HighCpuLoad(u8),
-    NetworkStateChanged { online: bool },
-}
+///
+/// The one definition lives in [`crate::system_sense`] next to the poller that
+/// produces the events.
+pub use crate::system_sense::BuddySystemEvent;
 
 /// Per-frame environment snapshot passed to [`BuddyEngine::tick`].
 #[derive(Clone, Debug)]

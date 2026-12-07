@@ -193,7 +193,7 @@ impl PomodoroTab {
                     save_mode(db, next);
                 }
                 ui.add_space(gap);
-                render_phase_pills(ui, pomo.phase(), palette);
+                render_phase_pills(ui, pomo, palette, events);
                 ui.add_space(if compact { 4.0 } else { 6.0 });
                 render_cycle_row(ui, pomo, palette);
                 ui.add_space(gap);
@@ -282,7 +282,44 @@ fn render_mode_pill(
     resp.clicked()
 }
 
-fn render_phase_pills(ui: &mut egui::Ui, current: Phase, p: &Palette) {
+/// A phase pill's look: the selected phase, a clickable choice, or — while a phase
+/// runs and selection is a no-op — a dimmed inert one.
+fn phase_pill_style(
+    p: &Palette,
+    active: bool,
+    dim: bool,
+    active_font: &egui::FontId,
+    font: &egui::FontId,
+) -> (egui::Color32, egui::Stroke, egui::Color32, egui::FontId) {
+    match (active, dim) {
+        (true, _) => (
+            p.surface.lerp_to_gamma(p.accent, 0.16),
+            egui::Stroke::new(1.0_f32, p.accent),
+            p.fg,
+            active_font.clone(),
+        ),
+        (_, dim) => (
+            p.surface,
+            egui::Stroke::new(1.0_f32, p.border_subtle),
+            if dim {
+                p.muted.gamma_multiply(0.6)
+            } else {
+                p.muted
+            },
+            font.clone(),
+        ),
+    }
+}
+
+/// The phase strip. Clicking an unselected pill arms that phase while idle (what
+/// `start` will begin) or switches to it while paused; a running phase is left alone,
+/// so its pills render dimmed and inert rather than inviting a no-op click.
+fn render_phase_pills(
+    ui: &mut egui::Ui,
+    pomo: &mut Pomodoro,
+    p: &Palette,
+    events: &mut Vec<Event>,
+) {
     let phases = [
         (Phase::Focus, "Focus"),
         (Phase::ShortBreak, "Short break"),
@@ -293,6 +330,8 @@ fn render_phase_pills(ui: &mut egui::Ui, current: Phase, p: &Palette) {
     let pad_x = 10.0_f32;
     let pill_h = 22.0_f32;
     let gap = 6.0_f32;
+    let running = pomo.state() == State::Running;
+    let current = pomo.phase();
     let widths: Vec<f32> = phases
         .iter()
         .map(|(ph, label)| {
@@ -312,22 +351,16 @@ fn render_phase_pills(ui: &mut egui::Ui, current: Phase, p: &Palette) {
         ui.add_space(((ui.available_width() - total_w) * 0.5).max(0.0));
         for ((phase, label), w) in phases.into_iter().zip(widths) {
             let active = phase == current;
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, pill_h), egui::Sense::hover());
-            let (fill, stroke, text_col, chosen_font) = if active {
-                (
-                    p.surface.lerp_to_gamma(p.accent, 0.16),
-                    egui::Stroke::new(1.0_f32, p.accent),
-                    p.fg,
-                    active_font.clone(),
-                )
-            } else {
-                (
-                    p.surface,
-                    egui::Stroke::new(1.0_f32, p.border_subtle),
-                    p.muted,
-                    font.clone(),
-                )
-            };
+            let (rect, resp) = ui.allocate_exact_size(
+                egui::vec2(w, pill_h),
+                if running {
+                    egui::Sense::hover()
+                } else {
+                    egui::Sense::click()
+                },
+            );
+            let (fill, stroke, text_col, chosen_font) =
+                phase_pill_style(p, active, running && !active, &active_font, &font);
             ui.painter().rect(rect, 5.0, fill, stroke);
             ui.painter().text(
                 rect.center(),
@@ -336,8 +369,16 @@ fn render_phase_pills(ui: &mut egui::Ui, current: Phase, p: &Palette) {
                 chosen_font,
                 text_col,
             );
-            if !active {
-                resp.on_hover_text("Phase switching queued for backend update");
+            if resp.clicked() {
+                events.extend(pomo.select_phase(phase));
+            }
+            if !active && !running {
+                let tip = if pomo.state() == State::Idle {
+                    format!("Arm {label} for start")
+                } else {
+                    format!("Switch to {label}")
+                };
+                resp.on_hover_text(tip);
             }
         }
     });
@@ -963,16 +1004,30 @@ mod tests {
         db: &Connection,
         palette: &Palette,
     ) -> egui::FullOutput {
+        run_tab_collect(ctx, screen, events, tab, pomo, db, palette).0
+    }
+
+    fn run_tab_collect(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        events: Vec<egui::Event>,
+        tab: &mut PomodoroTab,
+        pomo: &mut Pomodoro,
+        db: &Connection,
+        palette: &Palette,
+    ) -> (egui::FullOutput, Vec<Event>) {
         let input = egui::RawInput {
             screen_rect: Some(screen),
             events,
             ..Default::default()
         };
-        ctx.run(input, |ctx| {
+        let mut pomo_events = Vec::new();
+        let out = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                tab.show(ui, pomo, db, palette, Stats::default(), &mut Vec::new());
+                tab.show(ui, pomo, db, palette, Stats::default(), &mut pomo_events);
             });
-        })
+        });
+        (out, pomo_events)
     }
 
     fn find_text_rect(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
@@ -982,6 +1037,120 @@ mod tests {
             }
             _ => None,
         })
+    }
+
+    /// Headless Focus tab: styled context, in-memory db, and the screen rect.
+    fn pill_harness() -> (egui::Context, Palette, Connection, PomodoroTab, egui::Rect) {
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        crate::ui::apply_style(&ctx);
+        crate::ui::apply_palette(&ctx, &palette);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let db = tasks::open_in_memory().unwrap();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 560.0));
+        (ctx, palette, db, PomodoroTab::new(), screen)
+    }
+
+    fn pill_click(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ]
+    }
+
+    fn pill_at(out: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        find_text_rect(out, label)
+            .unwrap_or_else(|| panic!("{label} pill missing"))
+            .center()
+    }
+
+    #[test]
+    fn a_phase_pill_arms_its_phase_while_idle() {
+        let (ctx, palette, db, mut tab, screen) = pill_harness();
+        let mut pomo = Pomodoro::new(Settings::default());
+        let out = run_tab(&ctx, screen, vec![], &mut tab, &mut pomo, &db, &palette);
+        let (_, events) = run_tab_collect(
+            &ctx,
+            screen,
+            pill_click(pill_at(&out, "Short break")),
+            &mut tab,
+            &mut pomo,
+            &db,
+            &palette,
+        );
+        assert_eq!(pomo.phase(), Phase::ShortBreak, "idle: the pill arms its phase");
+        assert_eq!(pomo.state(), State::Idle);
+        assert_eq!(pomo.remaining(), Duration::from_secs(5 * 60), "armed at full length");
+        assert!(events.is_empty(), "arming is silent, like select_phase");
+    }
+
+    #[test]
+    fn a_phase_pill_switches_a_paused_focus_through_the_events_out() {
+        let (ctx, palette, db, mut tab, screen) = pill_harness();
+        let mut pomo = Pomodoro::new(Settings::default());
+        let out = run_tab(&ctx, screen, vec![], &mut tab, &mut pomo, &db, &palette);
+        let pill = pill_at(&out, "Short break");
+        // paused one minute into a focus: switching is skip-shaped, and the 60 s the
+        // focus ran come back out of the tab's events parameter
+        pomo.start();
+        pomo.tick(Duration::from_secs(60));
+        pomo.pause();
+        let (_, events) = run_tab_collect(
+            &ctx,
+            screen,
+            pill_click(pill),
+            &mut tab,
+            &mut pomo,
+            &db,
+            &palette,
+        );
+        assert_eq!(
+            events,
+            vec![
+                Event::FocusEnded {
+                    completed: false,
+                    seconds: 60
+                },
+                Event::PhaseStarted(Phase::ShortBreak)
+            ]
+        );
+        assert_eq!(pomo.state(), State::Running);
+        assert_eq!(pomo.phase(), Phase::ShortBreak);
+    }
+
+    #[test]
+    fn running_phase_pills_do_not_switch_the_phase() {
+        let (ctx, palette, db, mut tab, screen) = pill_harness();
+        let mut pomo = Pomodoro::new(Settings::default());
+        pomo.start();
+        pomo.tick(Duration::from_secs(60));
+        let out = run_tab(&ctx, screen, vec![], &mut tab, &mut pomo, &db, &palette);
+        let (_, events) = run_tab_collect(
+            &ctx,
+            screen,
+            pill_click(pill_at(&out, "Long break")),
+            &mut tab,
+            &mut pomo,
+            &db,
+            &palette,
+        );
+        assert_eq!(
+            (pomo.state(), pomo.phase(), pomo.remaining()),
+            (State::Running, Phase::Focus, Duration::from_secs(24 * 60)),
+            "a running phase is left alone"
+        );
+        assert!(events.is_empty(), "no mid-focus reconfiguration");
     }
 
     #[test]

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use pomodoro::{Event, Phase, Pomodoro, Settings, State};
+use system_sense::MIN_POLL_INTERVAL;
 use ui::buddy::{BuddyAppEvent, BuddyEngine, BuddyFrame, BuddyTickContext};
 use ui::Palette;
 
@@ -140,6 +141,11 @@ struct App {
     prev_task_counts: Option<(i64, i64)>,
     nudger: care::Nudger,
     nudge_check: Instant,
+    /// Desktop/system sensor poller for Buddy; see [`App::poll_system_sense`].
+    sense: system_sense::SystemSense,
+    /// Last time [`App::poll_system_sense`] ran; the throttle that keeps its
+    /// subprocess spawns off the per-frame path.
+    last_sense: Instant,
     data_epoch: u64,
 }
 
@@ -217,6 +223,10 @@ impl App {
             prev_task_counts,
             nudger: care::Nudger::new(care::random()),
             nudge_check: now,
+            sense: system_sense::SystemSense::new(Some(
+                engine::state::state_dir().join("current"),
+            )),
+            last_sense: now,
             data_epoch: 0,
         })
     }
@@ -1147,6 +1157,22 @@ impl App {
         self.prev_task_counts = Some((curr.open, curr.done));
     }
 
+    /// One desktop/system sensor cycle for Buddy, at most once per [`MIN_POLL_INTERVAL`]:
+    /// `read_sample` spawns subprocesses (`dunstctl`, `gsettings`) and reads `/sys` and
+    /// `/proc`, so it must run on the throttle cadence, never per frame. Missing binaries
+    /// and unreadable files collapse to no events inside `system_sense` itself.
+    fn poll_system_sense(&mut self) {
+        let now = Instant::now();
+        if !sense_due(self.last_sense, now) {
+            return;
+        }
+        self.last_sense = now;
+        let sample = self.sense.read_sample();
+        for event in self.sense.poll(sample) {
+            self.buddy.apply_system_event(event, now);
+        }
+    }
+
     fn refresh_task_counts(&mut self) {
         if let Ok(curr) = tasks::counts(&self.db, tasks::today()) {
             self.prev_task_counts = Some((curr.open, curr.done));
@@ -1607,6 +1633,16 @@ fn frame_delay(ring_on_screen: bool, remaining: Duration) -> Duration {
     }
 }
 
+/// Whether a sensor poll is due: at most one per [`MIN_POLL_INTERVAL`].
+fn sense_due(last: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last) >= MIN_POLL_INTERVAL
+}
+
+/// How long the UI may sleep until the next sensor-poll boundary (zero when overdue).
+fn sense_wait(last: Instant, now: Instant) -> Duration {
+    MIN_POLL_INTERVAL.saturating_sub(now.saturating_duration_since(last))
+}
+
 const MENU_WIDTH: f32 = 180.0;
 
 /// The tray menu's top-left in points: just below the click, its right edge at the click
@@ -1886,7 +1922,7 @@ impl App {
 
     fn schedule_repaint(&self, ctx: &egui::Context) {
         let now = Instant::now();
-        let delay = if self.pomo.state() == State::Running {
+        let mut delay = if self.pomo.state() == State::Running {
             if self.visible {
                 Duration::from_millis(33)
             } else {
@@ -1899,6 +1935,12 @@ impl App {
         } else {
             self.buddy.next_wakeup(now).min(Duration::from_secs(60))
         };
+        // While visible, the sense feed may need a wake its animation scheduling doesn't
+        // already provide (the mapped-window heartbeat's 33 ms usually covers it). While
+        // hidden, frames only run on the wakes already booked, so no extra wake is added.
+        if self.visible {
+            delay = delay.min(sense_wait(self.last_sense, now));
+        }
         ctx.request_repaint_after(delay);
     }
 }
@@ -1927,6 +1969,7 @@ impl eframe::App for App {
         log_debug_frame(self.visible);
         self.sync_shared_and_window(ctx);
         self.handle_keyboard(ctx);
+        self.poll_system_sense();
         let mut events = self.advance_clock(ctx);
         self.sync_pomo_pause_events(Instant::now());
         self.render_shell(ctx, &mut events);
@@ -2358,6 +2401,8 @@ mod tests {
             prev_task_counts,
             nudger: care::Nudger::new(care::random()),
             nudge_check: Instant::now(),
+            sense: system_sense::SystemSense::new(None),
+            last_sense: Instant::now(),
             data_epoch: 0,
         }
     }
@@ -2370,6 +2415,43 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn the_sense_feed_polls_on_its_throttle_cadence_only() {
+        let now = Instant::now();
+        assert!(
+            !sense_due(now, now + MIN_POLL_INTERVAL - Duration::from_millis(1)),
+            "just inside the window: not due"
+        );
+        assert!(sense_due(now, now + MIN_POLL_INTERVAL), "past the boundary");
+        assert_eq!(sense_wait(now, now), MIN_POLL_INTERVAL, "fresh poll: full wait");
+        assert_eq!(
+            sense_wait(now, now + Duration::from_secs(5)),
+            Duration::ZERO,
+            "overdue: no wait"
+        );
+        assert_eq!(
+            sense_wait(now, now + Duration::from_millis(500)),
+            MIN_POLL_INTERVAL - Duration::from_millis(500),
+            "mid-window: remainder of the cadence"
+        );
+    }
+
+    #[test]
+    fn sense_polling_is_gated_by_the_throttle_and_rearms_it() {
+        let mut app = test_app();
+        let t0 = Instant::now();
+        app.last_sense = t0;
+        app.poll_system_sense();
+        assert_eq!(
+            app.last_sense, t0,
+            "inside the window: read_sample's subprocess spawns must not run"
+        );
+        // past the boundary: the poll runs (real I/O) and re-arms the throttle
+        app.last_sense = t0 - MIN_POLL_INTERVAL;
+        app.poll_system_sense();
+        assert!(app.last_sense > t0, "the due poll ran and re-armed");
     }
 
     #[test]

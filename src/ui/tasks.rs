@@ -57,6 +57,9 @@ struct Draft {
     notes: String,
     due: Option<NaiveDate>,
     reminder: bool,
+    /// The kind the task had when the editor opened; Save only calls
+    /// `tasks::set_kind` when this no longer matches `reminder`.
+    original_reminder: bool,
     time: TimeInput,
     repeat: usize,
     pick: Pick,
@@ -198,6 +201,7 @@ impl TasksTab {
             notes: String::new(),
             due: None,
             reminder: false,
+            original_reminder: false,
             time: TimeInput::default(),
             repeat: 0,
             pick: Pick::default(),
@@ -826,12 +830,14 @@ impl TasksTab {
     }
 
     fn open(&mut self, t: &Task) {
+        let reminder = t.kind == "reminder";
         self.draft = Some(Draft {
             id: t.id,
             title: t.title.clone(),
             notes: t.notes.clone(),
             due: t.due,
-            reminder: t.kind == "reminder",
+            reminder,
+            original_reminder: reminder,
             time: TimeInput::from(t.remind_time.unwrap_or(NaiveTime::MIN + Duration::hours(9))),
             repeat: repeat_index(t.repeat),
             pick: Pick::default(),
@@ -927,7 +933,7 @@ impl TasksTab {
         let Some(d) = self.draft.as_mut() else {
             return false;
         };
-        render_editor_header(ui, d.reminder, p);
+        render_editor_header(ui, d, today, p);
         ui.add_space(10.0);
         egui::ScrollArea::vertical()
             .id_salt("task-editor-fields-scroll")
@@ -949,7 +955,9 @@ impl TasksTab {
     }
 }
 
-fn render_editor_header(ui: &mut egui::Ui, reminder: bool, p: &Palette) {
+/// The editor's header: its title and the task's kind switch. Switching only edits the
+/// draft — the conversion reaches the database on Save, through `tasks::set_kind`.
+fn render_editor_header(ui: &mut egui::Ui, d: &mut Draft, today: NaiveDate, p: &Palette) {
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("Edit task")
@@ -957,21 +965,17 @@ fn render_editor_header(ui: &mut egui::Ui, reminder: bool, p: &Palette) {
                 .color(p.fg),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let badge = if reminder { "Reminder" } else { "Focus Task" };
-            let resp = egui::Frame::none()
-                .fill(p.elevated)
-                .stroke(egui::Stroke::new(1.0_f32, p.border))
-                .rounding(5.0)
-                .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(badge)
-                            .font(fonts::sans(500, 11.5))
-                            .color(p.text_secondary),
-                    );
-                })
-                .response;
-            resp.on_hover_text("Task kind conversion queued for backend update");
+            if let Some(i) = render_kind_switch(ui, d.reminder, p) {
+                let to_reminder = i == 1;
+                if to_reminder != d.reminder {
+                    d.reminder = to_reminder;
+                    d.validation_err = None;
+                    // a reminder needs a date to fire on; an undated task gains today
+                    if to_reminder && d.due.is_none() {
+                        d.due = Some(today);
+                    }
+                }
+            }
         });
     });
 }
@@ -1059,24 +1063,36 @@ fn render_editor_actions(
     err_out: &mut Option<String>,
     p: &Palette,
 ) -> bool {
-    let mut close = false;
-    ui.horizontal(|ui| {
-        if render_primary_btn(ui, "Save", 36.0, 72.0, p).clicked() {
-            if d.title.trim().is_empty() {
-                d.validation_err = Some(EMPTY_TITLE_ERR.into());
-            } else if d.reminder && (d.due.is_none() || d.time.value().is_none()) {
-                d.validation_err = Some(INVALID_REMINDER_ERR.into());
-            } else {
-                *err_out = None;
-                let time = d.time.value().filter(|_| d.reminder);
-                let saved = tasks::update(db, d.id, &d.title, &d.notes, d.due, time)
+        let mut close = false;
+        ui.horizontal(|ui| {
+            if render_primary_btn(ui, "Save", 36.0, 72.0, p).clicked() {
+                if d.title.trim().is_empty() {
+                    d.validation_err = Some(EMPTY_TITLE_ERR.into());
+                } else if d.reminder && (d.due.is_none() || d.time.value().is_none()) {
+                    d.validation_err = Some(INVALID_REMINDER_ERR.into());
+                } else {
+                    *err_out = None;
+                    let time = d.time.value().filter(|_| d.reminder);
+                    let kind = if d.reminder { "reminder" } else { "pomodoro" };
+                    // A kind change runs set_kind first: it settles the row's kind,
+                    // reminder time and fired state per its own doc-comment semantics,
+                    // so update()'s kind-conditional remind_time CASE then writes on
+                    // top of the settled row instead of fighting it. Same kind: only
+                    // update() runs, keeping its own re-arm rule authoritative.
+                    let saved = if kind != if d.original_reminder { "reminder" } else { "pomodoro" }
+                    {
+                        tasks::set_kind(db, d.id, kind, time)
+                            .and_then(|()| tasks::update(db, d.id, &d.title, &d.notes, d.due, time))
+                    } else {
+                        tasks::update(db, d.id, &d.title, &d.notes, d.due, time)
+                    }
                     .and_then(|()| tasks::set_repeat(db, d.id, repeat_at(d.repeat)));
-                match saved {
-                    Ok(()) => close = true,
-                    Err(e) => *err_out = Some(format!("cannot save: {e}")),
+                    match saved {
+                        Ok(()) => close = true,
+                        Err(e) => *err_out = Some(format!("cannot save: {e}")),
+                    }
                 }
             }
-        }
         if render_secondary_btn(ui, "Cancel", 36.0, p).clicked() {
             close = true;
         }
@@ -1684,6 +1700,14 @@ fn render_history_done_row(ui: &mut egui::Ui, rect: egui::Rect, t: &Task, p: &Pa
                 )
                 .truncate(),
             );
+            // a fired reminder records when it actually rang, not just its planned time
+            if let Some(stamp) = &t.reminded_at {
+                ui.label(
+                    egui::RichText::new(format!("· fired {}", start_clock(stamp)))
+                        .font(fonts::sans(400, 11.0))
+                        .color(p.muted),
+                );
+            }
         },
     );
     ui.painter().hline(
@@ -2148,6 +2172,189 @@ mod tests {
         }
     }
 
+    /// The editor drawer's own kind switch: the quick capture carries the same labels,
+    /// so the pill must be picked by its place in the right-hand drawer.
+    fn drawer_pill(texts: &[(String, egui::Rect)], label: &str, wide: egui::Rect) -> egui::Rect {
+        texts
+            .iter()
+            .find(|(s, r)| s == label && r.left() >= wide.width() - DRAWER_WIDTH)
+            .unwrap_or_else(|| panic!("{label} switch missing in the drawer"))
+            .1
+    }
+
+    #[test]
+    fn the_editor_kind_toggle_converts_a_timer_to_a_reminder_via_set_kind() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let t = tasks::add_with(&db, "Ship the release", "pomodoro", "", Some(today), None)
+            .unwrap();
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
+
+        // open the row's editor
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]));
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let title_r = texts.iter().find(|(s, _)| s == "Ship the release").unwrap().1;
+        drop(run_tab(
+            &ctx,
+            wide,
+            &mut tab,
+            &db,
+            today,
+            None,
+            click_events(title_r.center()),
+        ));
+
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let reminder_r = drawer_pill(&texts, "Reminder", wide);
+        drop(run_tab(
+            &ctx,
+            wide,
+            &mut tab,
+            &db,
+            today,
+            None,
+            click_events(reminder_r.center()),
+        ));
+        // switched to Reminder: the TIME field shows for the new kind
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        assert!(texts.iter().any(|(s, _)| s == "TIME"), "reminder time field appears");
+
+        let save_r = texts.iter().find(|(s, _)| s == "Save").unwrap().1;
+        drop(run_tab(
+            &ctx,
+            wide,
+            &mut tab,
+            &db,
+            today,
+            None,
+            click_events(save_r.center()),
+        ));
+        assert!(!tab.is_editor_open(), "save closes the editor");
+        let saved = tasks::due_until(&db, today)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == t.id)
+            .unwrap();
+        assert_eq!(saved.kind, "reminder", "the kind change persists");
+        assert_eq!(saved.remind_time, Some(NaiveTime::from_hms_opt(9, 0, 0).unwrap()));
+        assert_eq!(saved.due, Some(today), "due date untouched by set_kind");
+    }
+
+    #[test]
+    fn the_editor_kind_toggle_converts_a_reminder_to_a_timer_via_set_kind() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let t = tasks::add_with(
+            &db,
+            "Ship the release",
+            "reminder",
+            "",
+            Some(today),
+            Some(NaiveTime::from_hms_opt(9, 0, 0).unwrap()),
+        )
+        .unwrap();
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
+
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]));
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let title_r = texts.iter().find(|(s, _)| s == "Ship the release").unwrap().1;
+        drop(run_tab(
+            &ctx,
+            wide,
+            &mut tab,
+            &db,
+            today,
+            None,
+            click_events(title_r.center()),
+        ));
+
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let focus_r = drawer_pill(&texts, "Focus", wide);
+        drop(run_tab(
+            &ctx,
+            wide,
+            &mut tab,
+            &db,
+            today,
+            None,
+            click_events(focus_r.center()),
+        ));
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let save_r = texts.iter().find(|(s, _)| s == "Save").unwrap().1;
+        drop(run_tab(
+            &ctx,
+            wide,
+            &mut tab,
+            &db,
+            today,
+            None,
+            click_events(save_r.center()),
+        ));
+        assert!(!tab.is_editor_open());
+        let saved = tasks::due_until(&db, today)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == t.id)
+            .unwrap();
+        assert_eq!(saved.kind, "pomodoro");
+        assert_eq!(saved.remind_time, None, "a timer never carries a reminder time");
+    }
+
+    #[test]
+    fn saving_after_the_row_vanished_surfaces_the_error() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let t = tasks::add_with(&db, "Doomed edit", "pomodoro", "", Some(today), None).unwrap();
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
+        tab.open(&t);
+        // the task is deleted out from under the open editor
+        tasks::delete(&db, t.id).unwrap();
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let reminder_r = texts
+            .iter()
+            .find(|(s, r)| s == "Reminder" && r.left() >= wide.width() - DRAWER_WIDTH)
+            .unwrap()
+            .1;
+        drop(run_tab(
+            &ctx,
+            wide,
+            &mut tab,
+            &db,
+            today,
+            None,
+            click_events(reminder_r.center()),
+        ));
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let save_r = texts.iter().find(|(s, _)| s == "Save").unwrap().1;
+        drop(run_tab(
+            &ctx,
+            wide,
+            &mut tab,
+            &db,
+            today,
+            None,
+            click_events(save_r.center()),
+        ));
+        assert!(
+            tab.err.as_deref().is_some_and(|e| e.starts_with("cannot save")),
+            "the failure is surfaced through the err convention: {:?}",
+            tab.err
+        );
+        assert!(tab.is_editor_open(), "a failed save keeps the editor open");
+    }
+
     #[test]
     fn clicking_row_opens_drawer_when_wide_and_modal_when_compact() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
@@ -2182,7 +2389,12 @@ mod tests {
             edit_hdr.left() >= wide.width() - DRAWER_WIDTH - 10.0,
             "drawer header {edit_hdr:?} should sit inside right 300px drawer"
         );
-        assert!(texts.iter().any(|(s, _)| s == "Focus Task"));
+        assert!(
+            texts
+                .iter()
+                .any(|(s, r)| s == "Focus" && r.left() >= wide.width() - DRAWER_WIDTH),
+            "the editor drawer carries its own kind switch"
+        );
 
         // Compact (< 820 px): renders centered modal overlay.
         let compact = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 440.0));
@@ -2298,6 +2510,41 @@ mod tests {
         assert!(texts.iter().any(|(s, _)| s == "14:05"));
         assert!(texts.iter().any(|(s, _)| s == "25 min"));
         assert!(texts.iter().any(|(s, _)| s == "Finish audit"));
+    }
+
+    #[test]
+    fn a_fired_reminder_shows_its_fired_time_in_the_history_rows() {
+        let today = tasks::today();
+        let db = tasks::open_in_memory().unwrap();
+        let t = tasks::add_with(
+            &db,
+            "Call back",
+            "reminder",
+            "",
+            Some(today),
+            Some(NaiveTime::from_hms_opt(9, 0, 0).unwrap()),
+        )
+        .unwrap();
+        // it fired at 15:32, then was marked done
+        db.execute(
+            "UPDATE tasks SET reminded = 1, reminded_at = ?1 WHERE id = ?2",
+            rusqlite::params![format!("{today}T15:32:00"), t.id],
+        )
+        .unwrap();
+        tasks::set_done_on(&db, t.id, true, today).unwrap();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 560.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
+        tab.view = View::History;
+
+        let (texts, _) = run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]);
+        assert!(
+            texts.iter().any(|(s, _)| s == "· fired 15:32"),
+            "the fired time shows next to the title: {texts:?}"
+        );
     }
 
     #[test]
@@ -2426,6 +2673,7 @@ mod tests {
             completed_at: None,
             remind_time: None,
             reminded: false,
+            reminded_at: None,
             repeat: None,
         };
         tab.add_pick.month = Some((2026, 12));

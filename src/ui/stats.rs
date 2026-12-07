@@ -710,16 +710,19 @@ pub mod heatmap_math {
         map
     }
 
-    /// Computes per-day values for the active metric + kind combination.
+    /// Computes per-day values for the active metric + kind combination. Both grids
+    /// arrive already kind-filtered from the SQL queries
+    /// ([`crate::tasks::done_days_filtered`] / [`crate::tasks::focus_days_filtered`]);
+    /// Focus + Reminder stays empty because reminders do not host focus sessions.
     #[must_use]
     pub fn heatmap_values(
         metric: HeatmapMetric,
         kind: HeatmapKind,
-        done_tasks: &[Task],
+        done_days: &BTreeMap<NaiveDate, i64>,
         focus_days: &BTreeMap<NaiveDate, i64>,
     ) -> BTreeMap<NaiveDate, i64> {
         match metric {
-            HeatmapMetric::Tasks => filter_done_tasks_by_day(done_tasks, kind),
+            HeatmapMetric::Tasks => done_days.clone(),
             HeatmapMetric::Focus => match kind {
                 HeatmapKind::Reminder => BTreeMap::new(),
                 HeatmapKind::All | HeatmapKind::Pomodoro => focus_days.clone(),
@@ -778,10 +781,18 @@ fn save_pref(db: &Connection, key: &str, value: &str) {
     }
 }
 
-/// Everything the Overview tab shows, read once per `(today, data_epoch, selected_day)`.
+/// Everything the Overview tab shows, read once per
+/// `(today, data_epoch, selected_day, heatmap_kind)`. The heatmap grids are stored
+/// per kind from the filtered queries, so a kind switch re-reads instead of
+/// showing another kind's data.
 struct Cache {
-    key: (NaiveDate, u64, NaiveDate),
+    key: (NaiveDate, u64, NaiveDate, HeatmapKind),
     done_tasks: Vec<Task>,
+    /// The grid's finished-tasks-per-day, filtered by the selected kind.
+    grid_done_days: BTreeMap<NaiveDate, i64>,
+    /// The grid's focus-seconds-per-day, filtered by the selected kind.
+    grid_focus_days: BTreeMap<NaiveDate, i64>,
+    /// Unfiltered focus days: the year switcher lists years with any data.
     focus_days: BTreeMap<NaiveDate, i64>,
     due_today: Vec<Task>,
     today_sessions: Vec<Session>,
@@ -796,16 +807,24 @@ fn load_cache(
     db: &Connection,
     today: NaiveDate,
     selected: NaiveDate,
-    key: (NaiveDate, u64, NaiveDate),
+    kind: HeatmapKind,
+    key: (NaiveDate, u64, NaiveDate, HeatmapKind),
 ) -> rusqlite::Result<Cache> {
     let today_sessions = tasks::history(db, today)?
         .into_iter()
         .find(|d| d.date == today)
         .map(|d| d.sessions)
         .unwrap_or_default();
+    let kind_str = match kind {
+        HeatmapKind::All => None,
+        HeatmapKind::Pomodoro => Some("pomodoro"),
+        HeatmapKind::Reminder => Some("reminder"),
+    };
     Ok(Cache {
         key,
         done_tasks: tasks::done(db)?,
+        grid_done_days: tasks::done_days_filtered(db, kind_str)?,
+        grid_focus_days: tasks::focus_days_filtered(db, kind_str)?,
         focus_days: tasks::focus_days(db)?,
         due_today: tasks::due_until(db, today)?,
         today_sessions,
@@ -846,9 +865,12 @@ impl StatsTab {
     /// Renders the 5-section read-only Overview tab and returns any navigation action.
     pub fn show(&mut self, ui: &mut egui::Ui, ctx: &OverviewContext<'_>) -> Option<OverviewAction> {
         let selected = self.selected.unwrap_or(ctx.today);
-        let key = (ctx.today, ctx.data_epoch, selected);
+        let mut prefs = *self
+            .prefs
+            .get_or_insert_with(|| OverviewPrefs::load(ctx.db));
+        let key = (ctx.today, ctx.data_epoch, selected, prefs.heatmap_kind);
         if self.cache.as_ref().map(|c| c.key) != Some(key) {
-            match load_cache(ctx.db, ctx.today, selected, key) {
+            match load_cache(ctx.db, ctx.today, selected, prefs.heatmap_kind, key) {
                 Ok(c) => self.cache = Some(c),
                 Err(e) => {
                     ui.label(
@@ -860,9 +882,6 @@ impl StatsTab {
                 }
             }
         }
-        let mut prefs = *self
-            .prefs
-            .get_or_insert_with(|| OverviewPrefs::load(ctx.db));
         let c = self.cache.take()?;
 
         let mut action = None;
@@ -1892,8 +1911,8 @@ fn render_heatmap_section(
     let values = heatmap_math::heatmap_values(
         prefs.heatmap_metric,
         prefs.heatmap_kind,
-        &c.done_tasks,
-        &c.focus_days,
+        &c.grid_done_days,
+        &c.grid_focus_days,
     );
     let in_range: i64 = values.range(range.first..=range.last).map(|(_, n)| n).sum();
     let total_txt = match prefs.heatmap_metric {
@@ -2488,6 +2507,7 @@ mod tests {
             completed_at: None,
             remind_time: NaiveTime::from_hms_opt(15, 30, 0),
             reminded: false,
+            reminded_at: None,
             repeat: None,
         }];
         let blocks = build_schedule_blocks(today, now, &sessions, &due_today, None);
@@ -2522,6 +2542,7 @@ mod tests {
             completed_at: Some(at.into()),
             remind_time: None,
             reminded: false,
+            reminded_at: None,
             repeat: None,
         };
         let tasks = vec![
@@ -2545,13 +2566,213 @@ mod tests {
 
         let mut focus = BTreeMap::new();
         focus.insert(day, 1500);
+        // heatmap_values selects between grids the filtered SQL queries produced;
+        // Focus + Reminder stays empty because reminders do not host focus sessions.
+        let mut done_all: BTreeMap<NaiveDate, i64> = BTreeMap::new();
+        done_all.insert(day, 3);
+        let mut done_pomodoro: BTreeMap<NaiveDate, i64> = BTreeMap::new();
+        done_pomodoro.insert(day, 2);
         assert_eq!(
-            heatmap_values(HeatmapMetric::Focus, HeatmapKind::Pomodoro, &tasks, &focus).get(&day),
+            heatmap_values(HeatmapMetric::Tasks, HeatmapKind::Pomodoro, &done_pomodoro, &focus)
+                .get(&day),
+            Some(&2)
+        );
+        assert_eq!(
+            heatmap_values(HeatmapMetric::Focus, HeatmapKind::Pomodoro, &done_pomodoro, &focus)
+                .get(&day),
             Some(&1500)
         );
         assert!(
-            heatmap_values(HeatmapMetric::Focus, HeatmapKind::Reminder, &tasks, &focus).is_empty()
+            heatmap_values(HeatmapMetric::Focus, HeatmapKind::Reminder, &done_pomodoro, &focus)
+                .is_empty()
         );
+        assert_eq!(
+            heatmap_values(HeatmapMetric::Tasks, HeatmapKind::All, &done_all, &focus).get(&day),
+            Some(&3)
+        );
+    }
+
+    /// Both kinds finished today plus a linked focus session, for per-kind grid tests.
+    fn seed_both_kinds_done() -> Connection {
+        let db = seed_overview_db(); // one done pomodoro already
+        let today = d("2026-12-07");
+        let second = tasks::add_with(&db, "Second pomodoro", "pomodoro", "", Some(today), None)
+            .unwrap();
+        tasks::set_done_on(&db, second.id, true, today).unwrap();
+        let ring = tasks::add_with(
+            &db,
+            "Ring the bell",
+            "reminder",
+            "",
+            Some(today),
+            NaiveTime::from_hms_opt(15, 30, 0),
+        )
+        .unwrap();
+        tasks::set_done_on(&db, ring.id, true, today).unwrap();
+        db
+    }
+
+    fn overview_texts(
+        ctx: &egui::Context,
+        ov: &OverviewContext<'_>,
+        stats: &mut StatsTab,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Rect)> {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(752.0, 600.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                stats.show(ui, ov);
+            });
+        });
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ]
+    }
+
+    #[test]
+    fn the_heatmap_kind_filter_swaps_the_grid_onto_the_filtered_queries() {
+        let db = seed_both_kinds_done();
+
+        // The cached grids themselves come out per-kind from the SQL queries.
+        let today = d("2026-12-07");
+        let key = |kind| (today, 0_u64, today, kind);
+        let all = load_cache(&db, today, today, HeatmapKind::All, key(HeatmapKind::All)).unwrap();
+        assert_eq!(all.grid_done_days.get(&today), Some(&3), "every kind");
+        assert_eq!(all.grid_focus_days.get(&today), Some(&1500), "the session");
+        let timers =
+            load_cache(&db, today, today, HeatmapKind::Pomodoro, key(HeatmapKind::Pomodoro))
+                .unwrap();
+        assert_eq!(timers.grid_done_days.get(&today), Some(&2), "pomodoro tasks only");
+        assert_eq!(
+            timers.grid_focus_days.get(&today),
+            Some(&1500),
+            "task-linked plus free focus"
+        );
+        let rings =
+            load_cache(&db, today, today, HeatmapKind::Reminder, key(HeatmapKind::Reminder))
+                .unwrap();
+        assert_eq!(rings.grid_done_days.get(&today), Some(&1), "reminder tasks only");
+        assert_eq!(
+            rings.grid_focus_days.get(&today).copied().unwrap_or(0),
+            0,
+            "no session links to a reminder"
+        );
+    }
+
+    #[test]
+    fn clicking_the_kind_pills_refilters_the_grid_persists_and_restores() {
+        let db = seed_both_kinds_done();
+        let palette = preset(ThemeId::SignalMatte, None);
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        crate::ui::apply_palette(&ctx, &palette);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let ov = OverviewContext {
+            db: &db,
+            today: d("2026-12-07"),
+            now: dt("2026-12-07T11:20"),
+            pomo_state: State::Idle,
+            pomo_phase: Phase::Focus,
+            pomo_remaining: std::time::Duration::from_secs(1500),
+            pomo_total: std::time::Duration::from_secs(1500),
+            pomo_round: 1,
+            pomo_rounds: 4,
+            active_task_title: None,
+            active_phase_started_at: None,
+            buddy_mood_line: None,
+            data_epoch: 0,
+            palette: &palette,
+        };
+        let total_of = |texts: &[(String, egui::Rect)]| -> String {
+            texts
+                .iter()
+                .find(|(s, _)| s.starts_with("ACTIVITY / "))
+                .unwrap_or_else(|| panic!("activity kicker missing"))
+                .0
+                .clone()
+        };
+        let pill = |texts: &[(String, egui::Rect)], label: &str| -> egui::Pos2 {
+            texts
+                .iter()
+                .find(|(s, _)| s == label)
+                .unwrap_or_else(|| panic!("{label} pill missing"))
+                .1
+                .center()
+        };
+
+        let mut stats = StatsTab::new();
+        let texts = overview_texts(&ctx, &ov, &mut stats, vec![]);
+        assert_eq!(total_of(&texts), "ACTIVITY / 3", "All: both kinds counted");
+
+        // Timer: the click lands in this frame, the next frame refilters and re-queries.
+        let timer = pill(&texts, "Timer");
+        overview_texts(&ctx, &ov, &mut stats, click_at(timer));
+        let texts = overview_texts(&ctx, &ov, &mut stats, vec![]);
+        assert_eq!(total_of(&texts), "ACTIVITY / 2", "pomodoro tasks only");
+        assert_eq!(
+            tasks::get_setting(&db, HEATMAP_KIND_KEY).as_deref(),
+            Some("pomodoro"),
+            "the filter persists through set_setting"
+        );
+
+        // A freshly opened tab restores the persisted filter.
+        let mut reopened = StatsTab::new();
+        let texts = overview_texts(&ctx, &ov, &mut reopened, vec![]);
+        assert_eq!(total_of(&texts), "ACTIVITY / 2", "restored on open");
+
+        // Reminder: only reminder tasks, and Focus switches to the empty reminder grid.
+        let reminder = pill(&texts, "Reminder");
+        overview_texts(&ctx, &ov, &mut reopened, click_at(reminder));
+        let texts = overview_texts(&ctx, &ov, &mut reopened, vec![]);
+        assert_eq!(total_of(&texts), "ACTIVITY / 1", "reminder tasks only");
+        let focus = pill(&texts, "Focus");
+        overview_texts(&ctx, &ov, &mut reopened, click_at(focus));
+        let texts = overview_texts(&ctx, &ov, &mut reopened, vec![]);
+        assert_eq!(
+            total_of(&texts),
+            "ACTIVITY / 0 MIN",
+            "reminders do not host focus sessions"
+        );
+        // Back to Timer focus: the linked session shows up as its hours.
+        let timer = pill(&texts, "Timer");
+        overview_texts(&ctx, &ov, &mut reopened, click_at(timer));
+        let texts = overview_texts(&ctx, &ov, &mut reopened, vec![]);
+        assert_eq!(total_of(&texts), "ACTIVITY / 25 MIN");
+        // And All focus is the same grid here (free focus would count too).
+        let all = pill(&texts, "All");
+        overview_texts(&ctx, &ov, &mut reopened, click_at(all));
+        let texts = overview_texts(&ctx, &ov, &mut reopened, vec![]);
+        assert_eq!(total_of(&texts), "ACTIVITY / 25 MIN");
     }
 
     fn seed_overview_db() -> Connection {
