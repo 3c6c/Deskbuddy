@@ -147,6 +147,12 @@ struct App {
     /// subprocess spawns off the per-frame path.
     last_sense: Instant,
     data_epoch: u64,
+    /// `Connection::total_changes` when the fields below were read; `None` forces a read.
+    db_seen: Option<u64>,
+    /// The active task, re-read only after a DB write (frames render it, not query it).
+    cached_active: Option<tasks::Task>,
+    /// The `dnd` setting, re-read only after a DB write.
+    dnd_enabled: bool,
 }
 
 impl App {
@@ -223,11 +229,12 @@ impl App {
             prev_task_counts,
             nudger: care::Nudger::new(care::random()),
             nudge_check: now,
-            sense: system_sense::SystemSense::new(Some(
-                engine::state::state_dir().join("current"),
-            )),
+            sense: system_sense::SystemSense::new(Some(engine::state::state_dir().join("current"))),
             last_sense: now,
             data_epoch: 0,
+            db_seen: None,
+            cached_active: None,
+            dnd_enabled: true,
         })
     }
 
@@ -434,6 +441,22 @@ impl App {
         tasks::active(&self.db).ok().flatten()
     }
 
+    /// Re-reads what frames render from the DB, only when a write happened since the
+    /// last read: a key compare per frame instead of queries per frame.
+    fn refresh_db_cache(&mut self) {
+        let rev = self.db.total_changes();
+        if self.db_seen == Some(rev) {
+            return;
+        }
+        // counts first: a change bumps data_epoch and tells Buddy, as the Tasks tab did
+        if self.db_seen.is_some() {
+            self.sync_task_count_events(Instant::now());
+        }
+        self.db_seen = Some(rev);
+        self.cached_active = self.active_task();
+        self.dnd_enabled = tasks::get_setting(&self.db, "dnd").as_deref() != Some("off");
+    }
+
     fn log_session(&mut self, task: Option<i64>, started: &str, seconds: i64, completed: bool) {
         self.stats = None;
         self.data_epoch = self.data_epoch.wrapping_add(1);
@@ -637,8 +660,7 @@ impl App {
     /// Pause dunst while a focus runs, when the setting allows.
     fn do_not_disturb(&mut self) {
         let focusing = self.pomo.state() == State::Running && self.pomo.phase() == Phase::Focus;
-        let enabled = || tasks::get_setting(&self.db, "dnd").as_deref() != Some("off");
-        let (next, level) = dnd(self.dnd, focusing, enabled(), dunst_level);
+        let (next, level) = dnd(self.dnd, focusing, self.dnd_enabled, dunst_level);
         if let Some(level) = level {
             set_dunst_level(level);
         }
@@ -1487,6 +1509,9 @@ const CHIME: &str = "/usr/share/sounds/freedesktop/stereo/complete.oga";
 /// could not start.
 /// No input for this long pauses a running focus.
 const AWAY: Duration = Duration::from_secs(300);
+/// Frame interval for Buddy's idle breathing: ~0.15 px steps on a 44 px Buddy, smooth to
+/// the eye at a quarter of the cost of 30 fps.
+const BREATHE_FRAME: Duration = Duration::from_millis(125);
 
 /// Input within the last minute means the user is back at a focus we paused for them.
 const BACK: Duration = Duration::from_secs(60);
@@ -1862,7 +1887,7 @@ impl App {
             Tab::Tasks => {
                 let palette = self.current_palette();
                 let active_focus = (
-                    self.active_task().map(|t| t.id),
+                    self.cached_active.as_ref().map(|t| t.id),
                     self.pomo.state() == State::Running,
                 );
                 if let Some(action) = self.tasks_tab.show(
@@ -1875,14 +1900,13 @@ impl App {
                 ) {
                     self.handle_tasks_action(action);
                 }
-                self.sync_task_count_events(Instant::now());
             }
         }
     }
 
     fn render_overview_tab(&mut self, ui: &mut egui::Ui) {
         let palette = self.current_palette();
-        let active_title = self.active_task().map(|t| t.title);
+        let active_title = self.cached_active.as_ref().map(|t| t.title.clone());
         let now = chrono::Local::now().naive_local();
         let overview_ctx = ui::stats::OverviewContext {
             db: &self.db,
@@ -1910,23 +1934,27 @@ impl App {
 
     fn schedule_repaint(&self, ctx: &egui::Context) {
         let now = Instant::now();
-        let mut delay = if self.pomo.state() == State::Running {
-            if self.visible {
-                Duration::from_millis(33)
-            } else {
-                frame_delay(false, self.pomo.remaining())
-            }
-        } else if self.visible && self.buddy.needs_animation_frame(now) {
+        let running = self.pomo.state() == State::Running;
+        let mut delay = if self.visible && self.buddy.needs_animation_frame(now) {
             Duration::from_millis(33)
+        } else if running {
+            // the ring is only drawn on the Focus tab; elsewhere whole seconds suffice
+            let ring_on_screen = self.visible && self.tab == Tab::Pomodoro;
+            frame_delay(ring_on_screen, self.pomo.remaining())
         } else if self.away_paused {
             Duration::from_secs(1)
         } else {
             self.buddy.next_wakeup(now).min(Duration::from_secs(60))
         };
-        // While visible, the sense feed may need a wake its animation scheduling doesn't
-        // already provide (the mapped-window heartbeat's 33 ms usually covers it). While
-        // hidden, frames only run on the wakes already booked, so no extra wake is added.
+        // While visible: Buddy's blinks and idle breathing, and the sense feed, need wakes
+        // of their own. The heartbeat thread only wakes frames for pointer/window moves.
+        // While hidden, frames only run on the wakes already booked.
         if self.visible {
+            delay = delay.min(self.buddy.next_wakeup(now));
+            let focusing = running && self.pomo.phase() == Phase::Focus;
+            if !focusing && self.buddy.breathing() {
+                delay = delay.min(BREATHE_FRAME);
+            }
             delay = delay.min(sense_wait(self.last_sense, now));
         }
         ctx.request_repaint_after(delay);
@@ -1960,11 +1988,13 @@ impl eframe::App for App {
         self.poll_system_sense();
         let mut events = self.advance_clock(ctx);
         self.sync_pomo_pause_events(Instant::now());
+        self.refresh_db_cache();
         self.render_shell(ctx, &mut events);
         self.handle(events);
         self.reminder_actions();
         self.away_check();
         self.sync_pomo_pause_events(Instant::now());
+        self.refresh_db_cache();
         self.do_not_disturb();
         if self.pomo.state() == State::Idle {
             self.active_phase_started_at = None;
@@ -2017,6 +2047,9 @@ fn is_deskbuddy_window(conn: &x11rb::rust_connection::RustConnection, w: u32) ->
         == Some(b"DeskBuddy".as_slice())
 }
 
+/// (mapped, window position, pointer position), as the heartbeat thread last saw them.
+type HeartbeatSeen = (bool, Option<(i16, i16)>, Option<(i16, i16)>);
+
 fn spawn_heartbeat(heartbeat: Arc<Shared>) {
     std::thread::spawn(move || {
         use x11rb::protocol::xproto::{self, ConnectionExt};
@@ -2026,6 +2059,8 @@ fn spawn_heartbeat(heartbeat: Arc<Shared>) {
         let root = x11rb::connection::Connection::setup(&conn).roots[screen].root;
         let mut xwin: Option<xproto::Window> = None;
         let mut checked = Instant::now() - Duration::from_secs(10);
+        // what the UI last saw: a repaint is only worth waking for when one of these moves
+        let mut last: Option<HeartbeatSeen> = None;
         loop {
             std::thread::sleep(Duration::from_millis(33));
             let do_check = match xwin {
@@ -2051,23 +2086,38 @@ fn spawn_heartbeat(heartbeat: Arc<Shared>) {
                 .is_some_and(|a| a.map_state == xproto::MapState::VIEWABLE);
             heartbeat.mapped.store(mapped, Ordering::Relaxed);
             if !mapped {
+                // one wake on the transition so the UI notices it was hidden
+                if last.is_some_and(|(m, ..)| m) {
+                    heartbeat.repaint();
+                }
+                last = Some((false, None, None));
                 continue;
             }
-            if let Some(pos) = conn
+            let win = conn
                 .translate_coordinates(w, root, 0, 0)
                 .ok()
                 .and_then(|c| c.reply().ok())
-            {
+                .map(|pos| (pos.dst_x, pos.dst_y));
+            if let Some((x, y)) = win {
                 if let Ok(mut g) = heartbeat.xwin_pos.lock() {
-                    *g = Some((i32::from(pos.dst_x), i32::from(pos.dst_y)));
+                    *g = Some((i32::from(x), i32::from(y)));
                 }
             }
-            if let Some(p) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) {
+            let ptr = conn
+                .query_pointer(root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|p| (p.root_x, p.root_y));
+            if let Some((x, y)) = ptr {
                 if let Ok(mut g) = heartbeat.pointer_pos.lock() {
-                    *g = Some((f32::from(p.root_x), f32::from(p.root_y)));
+                    *g = Some((f32::from(x), f32::from(y)));
                 }
             }
-            heartbeat.repaint();
+            let now_seen = Some((true, win, ptr));
+            if now_seen != last {
+                last = now_seen;
+                heartbeat.repaint();
+            }
         }
     });
 }
@@ -2393,6 +2443,9 @@ mod tests {
             sense: system_sense::SystemSense::new(None),
             last_sense: Instant::now(),
             data_epoch: 0,
+            db_seen: None,
+            cached_active: None,
+            dnd_enabled: true,
         }
     }
 
@@ -2414,7 +2467,11 @@ mod tests {
             "just inside the window: not due"
         );
         assert!(sense_due(now, now + MIN_POLL_INTERVAL), "past the boundary");
-        assert_eq!(sense_wait(now, now), MIN_POLL_INTERVAL, "fresh poll: full wait");
+        assert_eq!(
+            sense_wait(now, now),
+            MIN_POLL_INTERVAL,
+            "fresh poll: full wait"
+        );
         assert_eq!(
             sense_wait(now, now + Duration::from_secs(5)),
             Duration::ZERO,

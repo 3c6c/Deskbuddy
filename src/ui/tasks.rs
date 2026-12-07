@@ -2,7 +2,7 @@
 //! hairline Today/Upcoming sections, virtualized Done/History lists, and
 //! responsive contextual task editor (300 px right drawer or centered modal).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use eframe::egui;
@@ -129,11 +129,74 @@ pub struct TasksTab {
     err: Option<String>,
     /// Focuses the quick-capture `TextEdit` on the next frame.
     capture_focus_requested: bool,
+    cache: Option<Cache>,
+}
+
+/// The tab's DB reads, kept until the database or the day changes, so frames don't query.
+struct Cache {
+    /// `(Connection::total_changes, today, view)`: any write on the connection
+    /// (from this tab or elsewhere in the app) invalidates it.
+    key: (u64, NaiveDate, View),
+    today_n: usize,
+    upcoming_n: usize,
+    /// The rows of the Today, Upcoming or Done view.
+    list: Result<Vec<Task>, String>,
+    /// History view entries; empty for the other views.
+    history: Result<Vec<HistoryEntry>, String>,
+    /// Task id → completed focus seconds.
+    focus: HashMap<i64, i64>,
+    pomo: Settings,
+}
+
+impl Cache {
+    fn load(db: &Connection, key: (u64, NaiveDate, View)) -> Self {
+        let (_, today, view) = key;
+        let history = if view == View::History {
+            build_history_entries(db, today).map_err(|e| e.to_string())
+        } else {
+            Ok(Vec::new())
+        };
+        Self {
+            key,
+            today_n: tasks::due_until(db, today).map_or(0, |l| l.len()),
+            upcoming_n: tasks::upcoming(db, today).map_or(0, |l| l.len()),
+            list: rows(db, view, today).map_err(|e| e.to_string()),
+            history,
+            focus: tasks::focus_totals(db).unwrap_or_default(),
+            pomo: tasks::load_pomo_settings(db),
+        }
+    }
 }
 
 impl TasksTab {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn refresh_cache(&mut self, db: &Connection, today: NaiveDate) {
+        let key = (db.total_changes(), today, self.view);
+        if self.cache.as_ref().map(|c| c.key) != Some(key) {
+            self.cache = Some(Cache::load(db, key));
+        }
+    }
+
+    fn pomo_settings(&self, db: &Connection) -> Settings {
+        self.cache
+            .as_ref()
+            .map_or_else(|| tasks::load_pomo_settings(db), |c| c.pomo)
+    }
+
+    /// Moves the cached rows out for a render pass that also needs `&mut self`.
+    fn take_list(&mut self) -> Result<Vec<Task>, String> {
+        self.cache.as_mut().map_or(Ok(Vec::new()), |c| {
+            std::mem::replace(&mut c.list, Ok(Vec::new()))
+        })
+    }
+
+    fn put_list(&mut self, list: Result<Vec<Task>, String>) {
+        if let Some(c) = self.cache.as_mut() {
+            c.list = list;
+        }
     }
 
     pub fn show(
@@ -145,7 +208,10 @@ impl TasksTab {
         p: &Palette,
         active_focus: Option<(Option<i64>, bool)>,
     ) -> Option<TasksAction> {
-        self.render_header_bar(ui, db, today, p);
+        self.refresh_cache(db, today);
+        self.render_header_bar(ui, p);
+        // the header may have switched the view: reload before the body reads the cache
+        self.refresh_cache(db, today);
         ui.add_space(10.0);
 
         if let Some(error) = &self.err {
@@ -178,6 +244,14 @@ impl TasksTab {
         );
         if let Some(d) = self.draft.as_mut() {
             calendar(ctx, "calendar", today, &mut d.pick, &mut d.due, p);
+        }
+        // a write this frame left the cache stale: one more frame shows the change
+        if self
+            .cache
+            .as_ref()
+            .is_some_and(|c| c.key.0 != db.total_changes())
+        {
+            ctx.request_repaint();
         }
         action
     }
@@ -255,15 +329,11 @@ impl TasksTab {
         self.escape_calendar() || self.escape_editor()
     }
 
-    fn render_header_bar(
-        &mut self,
-        ui: &mut egui::Ui,
-        db: &Connection,
-        today: NaiveDate,
-        p: &Palette,
-    ) {
-        let today_n = tasks::due_until(db, today).map(|l| l.len()).unwrap_or(0);
-        let upcoming_n = tasks::upcoming(db, today).map(|l| l.len()).unwrap_or(0);
+    fn render_header_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let (today_n, upcoming_n) = self
+            .cache
+            .as_ref()
+            .map_or((0, 0), |c| (c.today_n, c.upcoming_n));
         let today_label = format!("Today {today_n}");
         let upcoming_label = format!("Upcoming {upcoming_n}");
         let tabs = [
@@ -310,7 +380,7 @@ impl TasksTab {
     ) -> Option<TasksAction> {
         let view = self.view;
         if view == View::History {
-            self.render_history_view(ui, db, today, p);
+            self.render_history_view(ui, p);
             return None;
         }
         if view == View::Done {
@@ -319,15 +389,16 @@ impl TasksTab {
         self.render_quick_capture(ui, db, today, p);
         ui.add_space(10.0);
         let mut action = None;
+        let list = self.take_list();
         egui::ScrollArea::vertical()
             .id_salt("scroll-tasks")
             .auto_shrink([false, false])
-            .show(ui, |ui| match rows(db, view, today) {
+            .show(ui, |ui| match &list {
                 Ok(list) if view == View::Today => {
-                    action = self.render_today_view(ui, db, &list, today, p, active_focus);
+                    action = self.render_today_view(ui, db, list, today, p, active_focus);
                 }
                 Ok(list) => {
-                    action = self.render_upcoming_view(ui, db, &list, today, p, active_focus);
+                    action = self.render_upcoming_view(ui, db, list, today, p, active_focus);
                 }
                 Err(e) => {
                     ui.label(
@@ -337,6 +408,7 @@ impl TasksTab {
                     );
                 }
             });
+        self.put_list(list);
         action
     }
 
@@ -521,7 +593,7 @@ impl TasksTab {
             // the focus plan is a timer thing: reminders never get steppers, and an
             // untouched stepper stores NULL — the new task follows the global settings
             if !reminder {
-                let global = tasks::load_pomo_settings(db);
+                let global = self.pomo_settings(db);
                 field_label(ui, "Rounds");
                 let rounds = self.add_rounds.unwrap_or(global.rounds);
                 if let Some(up) = render_stepper(
@@ -739,47 +811,41 @@ impl TasksTab {
         today: NaiveDate,
         p: &Palette,
     ) -> Option<TasksAction> {
-        let list = match tasks::done(db) {
-            Ok(list) => list,
+        let list = self.take_list();
+        let mut action = None;
+        match &list {
             Err(e) => {
                 ui.label(
                     egui::RichText::new(format!("cannot read completed tasks: {e}"))
                         .font(fonts::sans(500, 12.5))
                         .color(p.red),
                 );
-                return None;
             }
-        };
-        if list.is_empty() {
-            render_empty(ui, "Nothing done yet.", p);
-            return None;
+            Ok(list) if list.is_empty() => render_empty(ui, "Nothing done yet.", p),
+            Ok(list) => {
+                egui::ScrollArea::vertical()
+                    .id_salt("scroll-done")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, ROW_HEIGHT, list.len(), |ui, range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for t in &list[range] {
+                            let row_action = ui
+                                .push_id(t.id, |ui| self.render_task_row(ui, db, t, today, p, None))
+                                .inner;
+                            if action.is_none() {
+                                action = row_action;
+                            }
+                        }
+                    });
+            }
         }
-        let mut action = None;
-        egui::ScrollArea::vertical()
-            .id_salt("scroll-done")
-            .auto_shrink([false, false])
-            .show_rows(ui, ROW_HEIGHT, list.len(), |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for t in &list[range] {
-                    let row_action = ui
-                        .push_id(t.id, |ui| self.render_task_row(ui, db, t, today, p, None))
-                        .inner;
-                    if action.is_none() {
-                        action = row_action;
-                    }
-                }
-            });
+        self.put_list(list);
         action
     }
 
-    fn render_history_view(
-        &self,
-        ui: &mut egui::Ui,
-        db: &Connection,
-        today: NaiveDate,
-        p: &Palette,
-    ) {
-        let entries = match build_history_entries(db, today) {
+    fn render_history_view(&self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(cache) = &self.cache else { return };
+        let entries = match &cache.history {
             Ok(list) => list,
             Err(e) => {
                 ui.label(
@@ -815,7 +881,12 @@ impl TasksTab {
         active_focus: Option<(Option<i64>, bool)>,
     ) -> Option<TasksAction> {
         let done = t.status == "done";
-        let meta = compute_row_meta(db, t, today, p, active_focus);
+        let focus_secs = self
+            .cache
+            .as_ref()
+            .and_then(|c| c.focus.get(&t.id).copied())
+            .unwrap_or(0);
+        let meta = compute_row_meta(t, focus_secs, today, p, active_focus);
         let avail_w = ui.available_width();
         let (row_rect, _) =
             ui.allocate_exact_size(egui::vec2(avail_w, ROW_HEIGHT), egui::Sense::hover());
@@ -983,6 +1054,7 @@ impl TasksTab {
         fields_max_h: f32,
         p: &Palette,
     ) -> bool {
+        let global = self.pomo_settings(db);
         let Some(d) = self.draft.as_mut() else {
             return false;
         };
@@ -993,7 +1065,7 @@ impl TasksTab {
             .max_height(fields_max_h.max(120.0))
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                render_editor_fields(ui, d, today, tasks::load_pomo_settings(db), p);
+                render_editor_fields(ui, d, today, global, p);
             });
         if let Some(msg) = &d.validation_err {
             ui.add_space(4.0);
@@ -1416,8 +1488,8 @@ fn render_section_header(ui: &mut egui::Ui, p: &Palette, label: &str) {
 }
 
 fn compute_row_meta(
-    db: &Connection,
     t: &Task,
+    focus_secs: i64,
     today: NaiveDate,
     p: &Palette,
     active_focus: Option<(Option<i64>, bool)>,
@@ -1433,7 +1505,6 @@ fn compute_row_meta(
         (text, if overdue { p.red } else { p.muted })
     });
     let time_label = t.remind_time.map(|tm| tm.format("%H:%M").to_string());
-    let focus_secs = tasks::focus_total(db, t.id);
     let focus_label = (focus_secs > 0).then(|| spent(focus_secs));
     let show_focus_btn = !done && t.kind == "pomodoro";
     let is_running_focus = active_focus == Some((Some(t.id), true));
@@ -2214,6 +2285,32 @@ pub fn start_clock(stamp: &str) -> &str {
 mod tests {
     use super::*;
     use crate::ui::themes::{self, ThemeId};
+
+    #[test]
+    fn the_cache_rereads_only_after_a_write_or_a_view_change() {
+        let db = tasks::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let mut tab = TasksTab::new();
+        tab.refresh_cache(&db, today);
+        let first = tab.cache.as_ref().unwrap().key;
+        tab.refresh_cache(&db, today);
+        assert_eq!(tab.cache.as_ref().unwrap().key, first, "no write: same cache");
+        assert_eq!(tab.cache.as_ref().unwrap().today_n, 0);
+
+        let t = tasks::add_with(&db, "write", "pomodoro", "", Some(today), None, None, None)
+            .unwrap();
+        tasks::add_session(&db, Some(t.id), "2026-12-08T09:00:00", "", 900, true).unwrap();
+        tab.refresh_cache(&db, today);
+        let c = tab.cache.as_ref().unwrap();
+        assert_eq!(c.today_n, 1, "a write invalidates the counts");
+        assert_eq!(c.list.as_ref().map(Vec::len), Ok(1), "and the rows");
+        assert_eq!(c.focus.get(&t.id), Some(&900), "and the focus totals");
+
+        tab.view = View::History;
+        tab.refresh_cache(&db, today);
+        let c = tab.cache.as_ref().unwrap();
+        assert!(c.history.as_ref().is_ok_and(|h| !h.is_empty()), "view switch loads history");
+    }
 
     fn test_palette() -> Palette {
         themes::preset(ThemeId::SignalMatte, None)

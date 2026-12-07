@@ -1399,6 +1399,13 @@ impl BuddyEngine {
             || self.overheat_until.is_some_and(|u| now < u)
     }
 
+    /// Whether Buddy's idle breathing animates (it stops during a focus, asleep, or
+    /// with reduced motion), so a visible Buddy needs steady frames.
+    #[must_use]
+    pub fn breathing(&self) -> bool {
+        !self.reduced_motion && !self.sleeping
+    }
+
     /// Returns the recommended repaint sleep interval until Buddy's next state change.
     #[must_use]
     pub fn next_wakeup(&self, now: Instant) -> Duration {
