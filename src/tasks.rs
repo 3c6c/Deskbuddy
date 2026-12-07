@@ -58,7 +58,7 @@ impl Repeat {
             Repeat::Daily | Repeat::Weekdays => from,
         };
         loop {
-            d = d + chrono::Duration::days(if self == Repeat::Weekly { 7 } else { 1 });
+            d += chrono::Duration::days(if self == Repeat::Weekly { 7 } else { 1 });
             let workday = !matches!(d.weekday(), Weekday::Sat | Weekday::Sun);
             if d > from && (self != Repeat::Weekdays || workday) {
                 return d;
@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS tasks(
     due_date TEXT,
     remind_time TEXT,
     reminded INTEGER NOT NULL DEFAULT 0,
+    reminded_at TEXT,
     repeat TEXT,
     created_at TEXT,
     completed_at TEXT,
@@ -137,13 +138,27 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         ("kind", "kind TEXT NOT NULL DEFAULT 'pomodoro'"),
         ("remind_time", "remind_time TEXT"),
         ("reminded", "reminded INTEGER NOT NULL DEFAULT 0"),
+        ("reminded_at", "reminded_at TEXT"),
         ("repeat", "repeat TEXT"),
     ] {
         if !columns.iter().any(|c| c == name) {
             conn.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {ddl};"))?;
         }
     }
+    ensure_index(conn);
     Ok(())
+}
+
+/// The heatmap's covering index, best effort: a missing index only costs speed, so a
+/// failure is reported and open carries on without it.
+fn ensure_index(conn: &Connection) {
+    if let Err(e) = conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_done_kind_date
+         ON tasks (kind, substr(completed_at, 1, 10))
+         WHERE status = 'done' AND completed_at IS NOT NULL;",
+    ) {
+        eprintln!("desk-buddy: could not create the done-kind-date index: {e}");
+    }
 }
 
 /// Open the database at `path`, creating the file and the schema when absent.
@@ -224,11 +239,11 @@ pub fn add_with(
         "INSERT INTO tasks (title, kind, notes, due_date, remind_time, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![title.trim(), kind, notes, due.map(|d| d.to_string()), time, now()],
     )?;
-    Ok(conn.query_row(
+    conn.query_row(
         &format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"),
         params![conn.last_insert_rowid()],
         task_row,
-    )?)
+    )
 }
 
 pub fn update(
@@ -281,8 +296,9 @@ pub fn snooze(conn: &Connection, id: i64, at: NaiveDateTime) -> rusqlite::Result
     Ok(())
 }
 
+/// Mark a reminder fired and stamp `reminded_at` with when it actually fired.
 pub fn mark_reminded(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute("UPDATE tasks SET reminded = 1 WHERE id = ?1", params![id])?;
+    conn.execute("UPDATE tasks SET reminded = 1, reminded_at = ?1 WHERE id = ?2", params![now(), id])?;
     Ok(())
 }
 
@@ -480,24 +496,62 @@ pub fn stats(conn: &Connection, today: NaiveDate) -> rusqlite::Result<Stats> {
 
 /// Tasks finished per day, all time: the Stats grid and its streaks.
 pub fn done_days(conn: &Connection) -> rusqlite::Result<std::collections::BTreeMap<NaiveDate, i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT substr(completed_at, 1, 10), COUNT(*) FROM tasks
-         WHERE status = 'done' AND completed_at IS NOT NULL GROUP BY 1",
-    )?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    // a completed_at that doesn't parse is left off the grid rather than failing it
-    Ok(rows.into_iter().filter_map(|(d, n)| Some((NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()?, n))).collect())
+    done_days_filtered(conn, None)
 }
 
 /// Focus seconds per day, all time: the Stats grid's Focus view.
 pub fn focus_days(conn: &Connection) -> rusqlite::Result<std::collections::BTreeMap<NaiveDate, i64>> {
-    let mut stmt = conn.prepare("SELECT substr(started_at, 1, 10), SUM(seconds) FROM sessions GROUP BY 1")?;
+    focus_days_filtered(conn, None)
+}
+
+/// Day-stamp/count pairs as a date grid; a stamp that doesn't parse is left off the grid
+/// rather than failing it.
+fn date_grid(rows: Vec<(String, i64)>) -> std::collections::BTreeMap<NaiveDate, i64> {
+    rows.into_iter()
+        .filter_map(|(d, n)| Some((NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()?, n)))
+        .collect()
+}
+
+/// Tasks finished per day, filtered by `kind` (`Some("pomodoro")`, `Some("reminder")`);
+/// `None` is every kind. The Stats grid's per-kind heatmap.
+pub fn done_days_filtered(
+    conn: &Connection,
+    kind: Option<&str>,
+) -> rusqlite::Result<std::collections::BTreeMap<NaiveDate, i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT substr(completed_at, 1, 10), COUNT(*) FROM tasks
+         WHERE status = 'done' AND completed_at IS NOT NULL AND (?1 IS NULL OR kind = ?1)
+         GROUP BY 1",
+    )?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .query_map(params![kind], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows.into_iter().filter_map(|(d, n)| Some((NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()?, n))).collect())
+    Ok(date_grid(rows))
+}
+
+/// Focus seconds per day, filtered by the linked task's `kind`. `None` is every session,
+/// including free focus with no task. `Some("pomodoro")` keeps those free sessions too:
+/// free focus belongs to the focus grid. `Some("reminder")` is a strict join on
+/// `tasks.kind = 'reminder'` — the app can never produce such a session (a reminder cannot
+/// become the focus target), so it reads as an empty grid in practice; the join is kept so
+/// a hand-edited database still reads truthfully.
+pub fn focus_days_filtered(
+    conn: &Connection,
+    kind: Option<&str>,
+) -> rusqlite::Result<std::collections::BTreeMap<NaiveDate, i64>> {
+    let free_focus_is_pomodoro = kind == Some("pomodoro");
+    let mut stmt = conn.prepare(
+        "SELECT substr(s.started_at, 1, 10), SUM(s.seconds)
+         FROM sessions s LEFT JOIN tasks t ON t.id = s.task_id
+         WHERE ?1 IS NULL OR t.kind = ?1 OR (?2 AND t.kind IS NULL)
+         GROUP BY 1",
+    )?;
+    let rows = stmt
+        .query_map(params![kind, free_focus_is_pomodoro], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(date_grid(rows))
 }
 
 /// The tasks finished on `day`, earliest first.
@@ -618,6 +672,17 @@ mod tests {
         .unwrap();
     }
 
+    /// Like `seed`, but the task's kind is chosen: the heatmap filters by it.
+    fn seed_kind(conn: &Connection, title: &str, kind: &str, done_at: Option<&str>) {
+        let t = add(conn, title, kind).unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = CASE WHEN ?1 IS NULL THEN 'planned' ELSE 'done' END,
+             completed_at = ?1 WHERE id = ?2",
+            params![done_at, t.id],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn repeats_land_on_the_next_matching_day() {
         // 2026-12-04 is a Friday, 12-05 Saturday
@@ -710,6 +775,77 @@ mod tests {
         add_session(&conn, None, "2026-12-03T10:00:00", "", 1500, true).unwrap();
         let days = focus_days(&conn).unwrap();
         assert_eq!(days.into_iter().collect::<Vec<_>>(), [(day("2026-12-01"), 2100), (day("2026-12-03"), 1500)]);
+    }
+
+    #[test]
+    fn done_days_filtered_matches_the_manual_per_kind_counts() {
+        let conn = db();
+        seed_kind(&conn, "p1", "pomodoro", Some("2026-12-01T09:00:00"));
+        seed_kind(&conn, "p2", "pomodoro", Some("2026-12-01T17:00:00"));
+        seed_kind(&conn, "r1", "reminder", Some("2026-12-03T09:00:00"));
+        seed_kind(&conn, "open", "reminder", None);
+        // each filter equals the plain row count for that kind
+        let mut stmt =
+            conn.prepare("SELECT COUNT(*) FROM tasks WHERE status = 'done' AND kind = ?1").unwrap();
+        for kind in ["pomodoro", "reminder"] {
+            let manual: i64 = stmt.query_row(params![kind], |r| r.get(0)).unwrap();
+            let days = done_days_filtered(&conn, Some(kind)).unwrap();
+            assert_eq!(days.values().sum::<i64>(), manual, "kind = {kind}");
+        }
+        // and the days land where the seed put them
+        assert_eq!(
+            done_days_filtered(&conn, Some("pomodoro")).unwrap().into_iter().collect::<Vec<_>>(),
+            [(day("2026-12-01"), 2)]
+        );
+        assert_eq!(
+            done_days_filtered(&conn, Some("reminder")).unwrap().into_iter().collect::<Vec<_>>(),
+            [(day("2026-12-03"), 1)]
+        );
+        // None is the unfiltered grid
+        assert_eq!(done_days_filtered(&conn, None).unwrap(), done_days(&conn).unwrap());
+        assert_eq!(
+            done_days_filtered(&conn, None).unwrap().into_iter().collect::<Vec<_>>(),
+            [(day("2026-12-01"), 2), (day("2026-12-03"), 1)]
+        );
+    }
+
+    #[test]
+    fn focus_days_filtered_pomodoro_matches_unfiltered_when_only_pomodoro_sessions_exist() {
+        let conn = db();
+        let p = add(&conn, "write", "pomodoro").unwrap().id;
+        add_session(&conn, Some(p), "2026-12-01T10:00:00", "", 1500, true).unwrap();
+        add_session(&conn, None, "2026-12-01T14:00:00", "", 600, false).unwrap(); // free focus
+        add_session(&conn, Some(p), "2026-12-02T10:00:00", "", 900, true).unwrap();
+        let all = focus_days(&conn).unwrap();
+        assert_eq!(focus_days_filtered(&conn, None).unwrap(), all);
+        assert_eq!(
+            focus_days_filtered(&conn, Some("pomodoro")).unwrap(),
+            all,
+            "free focus counts toward the pomodoro grid"
+        );
+    }
+
+    #[test]
+    fn focus_days_filtered_by_reminder_reads_only_reminder_linked_sessions() {
+        let conn = db();
+        let p = add(&conn, "write", "pomodoro").unwrap().id;
+        add_session(&conn, Some(p), "2026-12-01T10:00:00", "", 1500, true).unwrap();
+        add_session(&conn, None, "2026-12-01T14:00:00", "", 600, true).unwrap();
+        // reminders cannot host focus, so the app itself can produce no such session
+        assert!(
+            focus_days_filtered(&conn, Some("reminder")).unwrap().is_empty(),
+            "an empty grid while nothing links to a reminder"
+        );
+        // a session row pointed at a reminder (only possible by hand) reads back under its kind
+        let r = add(&conn, "ring", "reminder").unwrap().id;
+        add_session(&conn, Some(r), "2026-12-03T09:00:00", "", 60, true).unwrap();
+        assert_eq!(
+            focus_days_filtered(&conn, Some("reminder")).unwrap().into_iter().collect::<Vec<_>>(),
+            [(day("2026-12-03"), 60)]
+        );
+        // it never leaks into the pomodoro filter, but stays in the unfiltered grid
+        assert!(!focus_days_filtered(&conn, Some("pomodoro")).unwrap().contains_key(&day("2026-12-03")));
+        assert_eq!(focus_days_filtered(&conn, None).unwrap().get(&day("2026-12-03")), Some(&60));
     }
 
     #[test]
@@ -1076,6 +1212,71 @@ mod tests {
         let t = get(&conn, 1);
         assert_eq!((t.kind.as_str(), t.remind_time, t.reminded), ("pomodoro", None, false));
         init(&conn).unwrap(); // a second open changes nothing
+    }
+
+    #[test]
+    fn an_old_database_gains_reminded_at_null_for_legacy_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks(id INTEGER PRIMARY KEY, title TEXT NOT NULL, notes TEXT DEFAULT '',
+             status TEXT DEFAULT 'planned', due_date TEXT, created_at TEXT, completed_at TEXT,
+             sort_order INTEGER DEFAULT 0);
+             INSERT INTO tasks (title, created_at) VALUES ('old', '2026-01-01T00:00:00');",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        let reminded_at: Option<String> = conn
+            .query_row("SELECT reminded_at FROM tasks WHERE title = 'old'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reminded_at, None, "legacy rows read back with reminded_at NULL");
+    }
+
+    #[test]
+    fn reopening_the_database_adds_reminded_at_once_and_keeps_the_index() {
+        let path = std::env::temp_dir().join(format!(
+            "desk-buddy-migration-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let first = open(&path).unwrap();
+        drop(first); // open, then close
+        let reopened = open(&path).unwrap(); // a plain ALTER would fail here: duplicate column
+        drop(reopened);
+        let conn = Connection::open(&path).unwrap();
+        let columns: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'reminded_at'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(columns, 1, "the column is added exactly once");
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_done_kind_date'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 1, "the covering index exists after open");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn mark_reminded_stamps_when_the_reminder_fired() {
+        let conn = db();
+        let t = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), time("09:00")).unwrap();
+        let before: Option<String> = conn
+            .query_row("SELECT reminded_at FROM tasks WHERE id = ?1", params![t.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, None, "nothing stamped before the fire");
+        mark_reminded(&conn, t.id).unwrap();
+        let (reminded_at, reminded): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT reminded_at, reminded FROM tasks WHERE id = ?1",
+                params![t.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(reminded, 1);
+        let stamp = reminded_at.expect("the fire path stamps reminded_at");
+        NaiveDateTime::parse_from_str(&stamp, "%Y-%m-%dT%H:%M:%S").expect("the stamp is a local timestamp");
     }
 
 }
