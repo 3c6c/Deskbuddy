@@ -2,11 +2,13 @@
 //! "today" is always an argument, so tests never read the clock.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::engine::state::home;
+use crate::pomodoro::Settings;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Task {
@@ -27,6 +29,12 @@ pub struct Task {
     /// Reminders only: a local timestamp for when it actually fired — `None` before
     /// the first fire and on rows from before the column existed.
     pub reminded_at: Option<String>,
+    /// Focus plan, timers only: the task's own pomodoro round count; `None` follows
+    /// the global setting.
+    pub rounds: Option<u32>,
+    /// Focus plan, timers only: the task's own per-round break length in seconds;
+    /// `None` follows the global setting.
+    pub break_secs: Option<u64>,
     /// Finishing it makes the next one.
     pub repeat: Option<Repeat>,
 }
@@ -107,6 +115,8 @@ CREATE TABLE IF NOT EXISTS tasks(
     reminded INTEGER NOT NULL DEFAULT 0,
     reminded_at TEXT,
     repeat TEXT,
+    rounds INTEGER,
+    break_sec INTEGER,
     created_at TEXT,
     completed_at TEXT,
     sort_order INTEGER DEFAULT 0);
@@ -136,6 +146,8 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         ("reminded", "reminded INTEGER NOT NULL DEFAULT 0"),
         ("reminded_at", "reminded_at TEXT"),
         ("repeat", "repeat TEXT"),
+        ("rounds", "rounds INTEGER"),
+        ("break_sec", "break_sec INTEGER"),
     ] {
         if !columns.iter().any(|c| c == name) {
             conn.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {ddl};"))?;
@@ -194,7 +206,7 @@ pub fn today() -> NaiveDate {
     Local::now().date_naive()
 }
 
-const TASK_COLS: &str = "id, title, notes, status, due_date, created_at, completed_at, kind, remind_time, reminded, reminded_at, repeat";
+const TASK_COLS: &str = "id, title, notes, status, due_date, created_at, completed_at, kind, remind_time, reminded, reminded_at, repeat, rounds, break_sec";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
     let due: Option<String> = r.get(4)?;
@@ -212,16 +224,20 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         remind_time: r.get::<_, Option<String>>(8)?.and_then(|s| NaiveTime::parse_from_str(&s, "%H:%M").ok()),
         reminded: r.get::<_, i64>(9)? != 0,
         reminded_at: r.get(10)?,
+        // a nonsensical (negative) plan reads as no plan instead of one
+        rounds: r.get::<_, Option<i64>>(12)?.and_then(|v| u32::try_from(v).ok()),
+        break_secs: r.get::<_, Option<i64>>(13)?.and_then(|v| u64::try_from(v).ok()),
         repeat: r.get::<_, Option<String>>(11)?.as_deref().and_then(Repeat::parse),
     })
 }
 
 #[cfg(test)]
 pub fn add(conn: &Connection, title: &str, kind: &str) -> rusqlite::Result<Task> {
-    add_with(conn, title, kind, "", None, None)
+    add_with(conn, title, kind, "", None, None, None, None)
 }
 
-/// A whole task in one write. `time` is kept for reminders only.
+/// A whole task in one write. `time` is kept for reminders only, and a focus plan
+/// (`rounds` / `break_secs`) for timers only — reminders are alerts, not focus targets.
 pub fn add_with(
     conn: &Connection,
     title: &str,
@@ -229,12 +245,17 @@ pub fn add_with(
     notes: &str,
     due: Option<NaiveDate>,
     time: Option<NaiveTime>,
+    rounds: Option<u32>,
+    break_secs: Option<u64>,
 ) -> rusqlite::Result<Task> {
     let kind = if kind == "reminder" { "reminder" } else { "pomodoro" };
     let time = time.filter(|_| kind == "reminder").map(|t| t.format("%H:%M").to_string());
+    let rounds = rounds.filter(|_| kind == "pomodoro").map(i64::from);
+    let break_secs = break_secs.filter(|_| kind == "pomodoro").map(|s| s as i64);
     conn.execute(
-        "INSERT INTO tasks (title, kind, notes, due_date, remind_time, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![title.trim(), kind, notes, due.map(|d| d.to_string()), time, now()],
+        "INSERT INTO tasks (title, kind, notes, due_date, remind_time, created_at, rounds, break_sec) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![title.trim(), kind, notes, due.map(|d| d.to_string()), time, now(), rounds, break_secs],
     )?;
     conn.query_row(
         &format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"),
@@ -329,7 +350,7 @@ pub fn set_done_on(conn: &Connection, id: i64, done: bool, today: NaiveDate) -> 
         |r| r.get(0),
     )?;
     if !open_twin {
-        let next = add_with(conn, &t.title, &t.kind, &t.notes, Some(repeat.next(t.due.unwrap_or(today), today)), t.remind_time)?;
+        let next = add_with(conn, &t.title, &t.kind, &t.notes, Some(repeat.next(t.due.unwrap_or(today), today)), t.remind_time, t.rounds, t.break_secs)?;
         set_repeat(conn, next.id, Some(repeat))?;
     }
     Ok(())
@@ -423,13 +444,34 @@ pub fn set_kind(
              kind = ?1,
              remind_time = CASE WHEN ?1 = 'reminder' THEN ?2 END,
              reminded = CASE WHEN kind = 'reminder' AND remind_time IS ?2 THEN reminded ELSE 0 END,
-             status = CASE WHEN status = 'active' AND ?1 = 'reminder' THEN 'planned' ELSE status END
+             status = CASE WHEN status = 'active' AND ?1 = 'reminder' THEN 'planned' ELSE status END,
+             rounds = CASE WHEN ?1 = 'reminder' THEN NULL ELSE rounds END,
+             break_sec = CASE WHEN ?1 = 'reminder' THEN NULL ELSE break_sec END
          WHERE id = ?3",
         params![kind, time, id],
     )?;
     if changed == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
+    Ok(())
+}
+
+/// Store a task's own focus plan — the pomodoro rounds and per-round break length a
+/// focus on it runs with instead of the global settings; `None` follows the globals
+/// again. Only a `pomodoro` task keeps a plan: reminders are alerts, not focus targets.
+pub fn set_focus_plan(
+    conn: &Connection,
+    id: i64,
+    rounds: Option<u32>,
+    break_secs: Option<u64>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE tasks SET
+             rounds = CASE WHEN kind = 'pomodoro' THEN ?1 END,
+             break_sec = CASE WHEN kind = 'pomodoro' THEN ?2 END
+         WHERE id = ?3",
+        params![rounds.map(i64::from), break_secs.map(|s| s as i64), id],
+    )?;
     Ok(())
 }
 
@@ -680,6 +722,19 @@ pub fn focus_total(conn: &Connection, id: i64) -> i64 {
     .unwrap_or(0)
 }
 
+/// The pomodoro timing from the settings table, defaults when keys are missing.
+pub fn load_pomo_settings(conn: &Connection) -> Settings {
+    let secs = |key: &str, default: i64| {
+        Duration::from_secs(get_int(conn, key, default).max(1) as u64)
+    };
+    Settings {
+        focus: secs("pomo_focus_sec", 1500),
+        short: secs("pomo_short_sec", 300),
+        long: secs("pomo_long_sec", 900),
+        rounds: get_int(conn, "pomo_rounds", 4).max(1) as u32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,7 +789,7 @@ mod tests {
     #[test]
     fn finishing_a_repeating_task_makes_the_next_one_once() {
         let conn = open_in_memory().unwrap();
-        let t = add_with(&conn, "Stretch", "reminder", "neck", Some(day("2026-12-05")), NaiveTime::from_hms_opt(9, 0, 0)).unwrap();
+        let t = add_with(&conn, "Stretch", "reminder", "neck", Some(day("2026-12-05")), NaiveTime::from_hms_opt(9, 0, 0), None, None).unwrap();
         set_repeat(&conn, t.id, Some(Repeat::Daily)).unwrap();
         set_done_on(&conn, t.id, true, day("2026-12-05")).unwrap();
         let next = upcoming(&conn, day("2026-12-05")).unwrap();
@@ -751,7 +806,7 @@ mod tests {
     #[test]
     fn a_one_off_task_makes_nothing_when_done() {
         let conn = open_in_memory().unwrap();
-        let t = add_with(&conn, "once", "pomodoro", "", Some(day("2026-12-05")), None).unwrap();
+        let t = add_with(&conn, "once", "pomodoro", "", Some(day("2026-12-05")), None, None, None).unwrap();
         set_done_on(&conn, t.id, true, day("2026-12-05")).unwrap();
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
@@ -773,7 +828,7 @@ mod tests {
     #[test]
     fn a_snoozed_reminder_fires_again_at_its_new_time() {
         let conn = open_in_memory().unwrap();
-        let t = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), NaiveTime::from_hms_opt(9, 0, 0)).unwrap();
+        let t = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), NaiveTime::from_hms_opt(9, 0, 0), None, None).unwrap();
         mark_reminded(&conn, t.id).unwrap();
         let later = day("2026-12-05").and_hms_opt(9, 10, 0).unwrap();
         snooze(&conn, t.id, later).unwrap();
@@ -904,8 +959,8 @@ mod tests {
         seed(&conn, "overdue", None, Some("2026-12-04"));
         seed(&conn, "due today", None, Some("2026-12-05"));
         seed(&conn, "someday", None, None);
-        add_with(&conn, "ring", "reminder", "", Some(day("2026-12-06")), NaiveTime::from_hms_opt(9, 0, 0)).unwrap();
-        let rang = add_with(&conn, "rang", "reminder", "", Some(day("2026-12-05")), NaiveTime::from_hms_opt(8, 0, 0)).unwrap();
+        add_with(&conn, "ring", "reminder", "", Some(day("2026-12-06")), NaiveTime::from_hms_opt(9, 0, 0), None, None).unwrap();
+        let rang = add_with(&conn, "rang", "reminder", "", Some(day("2026-12-05")), NaiveTime::from_hms_opt(8, 0, 0), None, None).unwrap();
         mark_reminded(&conn, rang.id).unwrap();
         let c = counts(&conn, day("2026-12-05")).unwrap();
         assert_eq!(c, Counts { open: 5, overdue: 1, reminders: 1, done: 1 });
@@ -1192,23 +1247,23 @@ mod tests {
     #[test]
     fn a_task_is_added_whole_in_one_write() {
         let conn = db();
-        let t = add_with(&conn, " Call mum ", "reminder", "about Sunday", Some(date("2026-12-09")), time("15:30")).unwrap();
+        let t = add_with(&conn, " Call mum ", "reminder", "about Sunday", Some(date("2026-12-09")), time("15:30"), None, None).unwrap();
         assert_eq!((t.title.as_str(), t.kind.as_str(), t.notes.as_str()), ("Call mum", "reminder", "about Sunday"));
         assert_eq!((t.due, t.remind_time, t.reminded), (Some(date("2026-12-09")), time("15:30"), false));
         assert_eq!(t.remind_at(), Some(at("2026-12-09T15:30")));
         // a timer task never carries a reminder time
-        let t = add_with(&conn, "Write", "pomodoro", "", Some(date("2026-12-09")), time("15:30")).unwrap();
+        let t = add_with(&conn, "Write", "pomodoro", "", Some(date("2026-12-09")), time("15:30"), None, None).unwrap();
         assert_eq!((t.remind_time, t.remind_at()), (None, None));
     }
 
     #[test]
     fn only_open_unfired_reminders_whose_time_passed_are_due() {
         let conn = db();
-        let due = add_with(&conn, "due", "reminder", "", Some(date("2026-12-05")), time("10:00")).unwrap();
-        add_with(&conn, "later", "reminder", "", Some(date("2026-12-05")), time("10:01")).unwrap();
-        let done = add_with(&conn, "done", "reminder", "", Some(date("2026-12-04")), time("09:00")).unwrap();
+        let due = add_with(&conn, "due", "reminder", "", Some(date("2026-12-05")), time("10:00"), None, None).unwrap();
+        add_with(&conn, "later", "reminder", "", Some(date("2026-12-05")), time("10:01"), None, None).unwrap();
+        let done = add_with(&conn, "done", "reminder", "", Some(date("2026-12-04")), time("09:00"), None, None).unwrap();
         set_done(&conn, done.id, true).unwrap();
-        add_with(&conn, "timer", "pomodoro", "", Some(date("2026-12-04")), None).unwrap();
+        add_with(&conn, "timer", "pomodoro", "", Some(date("2026-12-04")), None, None, None).unwrap();
         let now = at("2026-12-05T10:00");
         assert_eq!(titles(&due_reminders(&conn, now).unwrap()), vec!["due"]);
         mark_reminded(&conn, due.id).unwrap();
@@ -1219,7 +1274,7 @@ mod tests {
     #[test]
     fn rescheduling_a_reminder_lets_it_fire_again() {
         let conn = db();
-        let t = add_with(&conn, "r", "reminder", "", Some(date("2026-12-05")), time("10:00")).unwrap();
+        let t = add_with(&conn, "r", "reminder", "", Some(date("2026-12-05")), time("10:00"), None, None).unwrap();
         mark_reminded(&conn, t.id).unwrap();
         // saving without a change keeps it fired
         update(&conn, t.id, "r2", "", Some(date("2026-12-05")), time("10:00")).unwrap();
@@ -1292,7 +1347,7 @@ mod tests {
     #[test]
     fn mark_reminded_stamps_when_the_reminder_fired() {
         let conn = db();
-        let t = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), time("09:00")).unwrap();
+        let t = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), time("09:00"), None, None).unwrap();
         let before: Option<String> = conn
             .query_row("SELECT reminded_at FROM tasks WHERE id = ?1", params![t.id], |r| r.get(0))
             .unwrap();
@@ -1333,7 +1388,7 @@ mod tests {
     #[test]
     fn converting_to_a_timer_clears_the_reminder_bits_and_back() {
         let conn = db();
-        let r = add_with(&conn, "ring", "reminder", "call back", Some(day("2026-12-05")), time("09:00")).unwrap();
+        let r = add_with(&conn, "ring", "reminder", "call back", Some(day("2026-12-05")), time("09:00"), None, None).unwrap();
         mark_reminded(&conn, r.id).unwrap();
         set_kind(&conn, r.id, "pomodoro", None).unwrap();
         let t = get(&conn, r.id);
@@ -1357,7 +1412,7 @@ mod tests {
     #[test]
     fn resaving_a_reminder_without_changing_its_time_keeps_it_fired() {
         let conn = db();
-        let r = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), time("09:00")).unwrap();
+        let r = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), time("09:00"), None, None).unwrap();
         mark_reminded(&conn, r.id).unwrap();
         set_kind(&conn, r.id, "reminder", time("09:00")).unwrap();
         assert!(get(&conn, r.id).reminded, "same time: stays fired");
@@ -1372,9 +1427,116 @@ mod tests {
     }
 
     #[test]
+    fn the_focus_plan_columns_round_trip_and_legacy_rows_read_null() {
+        let conn = db();
+        // a planned task with a focus plan
+        let t = add_with(&conn, "Deep work", "pomodoro", "", None, None, Some(2), Some(1200)).unwrap();
+        let t = get(&conn, t.id);
+        assert_eq!((t.rounds, t.break_secs), (Some(2), Some(1200)));
+        // no plan: the columns are NULL and read back as None
+        let plain = add(&conn, "plain", "pomodoro").unwrap();
+        let plain = get(&conn, plain.id);
+        assert_eq!((plain.rounds, plain.break_secs), (None, None));
+        // reminders never carry a plan, whatever the caller passed
+        let r = add_with(&conn, "ring", "reminder", "", Some(date("2026-12-05")), time("09:00"), Some(3), Some(600)).unwrap();
+        assert_eq!((r.rounds, r.break_secs), (None, None), "a reminder has no focus plan");
+        // negative junk reads as no plan instead of a nonsense plan
+        conn.execute("UPDATE tasks SET rounds = -3, break_sec = -5 WHERE id = ?1", params![t.id]).unwrap();
+        let junk = get(&conn, t.id);
+        assert_eq!(junk.rounds, None, "a negative rounds reads as no plan");
+        assert_eq!(junk.break_secs, None, "a negative break reads as no plan");
+        // rows from before the columns existed read NULL, not an error
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(
+            "CREATE TABLE tasks(id INTEGER PRIMARY KEY, title TEXT NOT NULL, notes TEXT DEFAULT '',
+             status TEXT DEFAULT 'planned', due_date TEXT, created_at TEXT, completed_at TEXT,
+             sort_order INTEGER DEFAULT 0);
+             INSERT INTO tasks (title, created_at) VALUES ('old', '2026-01-01T00:00:00');",
+        )
+        .unwrap();
+        init(&old).unwrap();
+        let legacy = get(&old, 1);
+        assert_eq!((legacy.rounds, legacy.break_secs), (None, None), "legacy rows read NULL");
+    }
+
+    #[test]
+    fn reopening_the_database_adds_the_focus_plan_columns_exactly_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks(id INTEGER PRIMARY KEY, title TEXT NOT NULL, notes TEXT DEFAULT '',
+             status TEXT DEFAULT 'planned', due_date TEXT, created_at TEXT, completed_at TEXT,
+             sort_order INTEGER DEFAULT 0);
+             INSERT INTO tasks (title, created_at) VALUES ('old', '2026-01-01T00:00:00');",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        let columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name IN ('rounds', 'break_sec')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 2, "both plan columns exist");
+        init(&conn).unwrap(); // a second open changes nothing
+        let columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name IN ('rounds', 'break_sec')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 2, "the columns are added exactly once");
+    }
+
+    #[test]
+    fn set_focus_plan_stores_clears_and_keeps_reminders_plan_free() {
+        let conn = db();
+        let t = add(&conn, "deep", "pomodoro").unwrap();
+        set_focus_plan(&conn, t.id, Some(3), Some(900)).unwrap();
+        let t = get(&conn, t.id);
+        assert_eq!((t.rounds, t.break_secs), (Some(3), Some(900)));
+        // each half clears on its own
+        set_focus_plan(&conn, t.id, None, Some(900)).unwrap();
+        assert_eq!((get(&conn, t.id).rounds, get(&conn, t.id).break_secs), (None, Some(900)));
+        set_focus_plan(&conn, t.id, Some(5), None).unwrap();
+        assert_eq!((get(&conn, t.id).rounds, get(&conn, t.id).break_secs), (Some(5), None));
+        // None clears both: the task follows the globals again
+        set_focus_plan(&conn, t.id, None, None).unwrap();
+        assert_eq!((get(&conn, t.id).rounds, get(&conn, t.id).break_secs), (None, None));
+        // a reminder never keeps a plan
+        let r = add(&conn, "ring", "reminder").unwrap();
+        set_focus_plan(&conn, r.id, Some(3), Some(900)).unwrap();
+        assert_eq!((get(&conn, r.id).rounds, get(&conn, r.id).break_secs), (None, None));
+        // converting a planned timer to a reminder drops the plan
+        set_focus_plan(&conn, t.id, Some(2), Some(1200)).unwrap();
+        set_kind(&conn, t.id, "reminder", None).unwrap();
+        let converted = get(&conn, t.id);
+        assert_eq!(
+            (converted.rounds, converted.break_secs),
+            (None, None),
+            "a reminder has no focus plan"
+        );
+    }
+
+    #[test]
+    fn a_repeating_task_hands_its_plan_to_the_next_one() {
+        let conn = db();
+        let t = add_with(&conn, "daily deep", "pomodoro", "", Some(day("2026-12-05")), None, Some(2), Some(1500)).unwrap();
+        set_repeat(&conn, t.id, Some(Repeat::Daily)).unwrap();
+        set_done_on(&conn, t.id, true, day("2026-12-05")).unwrap();
+        let next = &upcoming(&conn, day("2026-12-05")).unwrap()[0];
+        assert_eq!(
+            (next.rounds, next.break_secs),
+            (Some(2), Some(1500)),
+            "the next one inherits the plan"
+        );
+    }
+
+    #[test]
     fn task_rows_carry_when_the_reminder_fired_and_legacy_rows_read_null() {
         let conn = db();
-        let t = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), time("09:00")).unwrap();
+        let t = add_with(&conn, "ring", "reminder", "", Some(day("2026-12-05")), time("09:00"), None, None).unwrap();
         assert_eq!(get(&conn, t.id).reminded_at, None, "unfired: no stamp yet");
         mark_reminded(&conn, t.id).unwrap();
         let fired = get(&conn, t.id);

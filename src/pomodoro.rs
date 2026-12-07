@@ -265,6 +265,34 @@ fn sane(s: Settings) -> Settings {
     }
 }
 
+/// Per-task rounds-plan bounds, matching the settings' rounds stepper.
+pub const ROUNDS_MIN: u32 = 1;
+/// Per-task rounds-plan bounds, matching the settings' rounds stepper.
+pub const ROUNDS_MAX: u32 = 12;
+/// Per-task break-plan bounds in seconds, matching the duration steppers (10 s – 2 h).
+pub const BREAK_SECS_MIN: u64 = 10;
+/// Per-task break-plan bounds in seconds, matching the duration steppers (10 s – 2 h).
+pub const BREAK_SECS_MAX: u64 = 7200;
+
+/// The settings a focus on a task runs with: its own focus plan where set, the globals
+/// where `None`. An override touches the round count and the per-round (short) break;
+/// the focus length and the earned long break keep the global values. Out-of-range
+/// plan values clamp to the same bounds the steppers enforce.
+#[must_use]
+pub fn effective_settings(
+    global: Settings,
+    task_rounds: Option<u32>,
+    task_break_secs: Option<u64>,
+) -> Settings {
+    Settings {
+        rounds: task_rounds.map_or(global.rounds, |r| r.clamp(ROUNDS_MIN, ROUNDS_MAX)),
+        short: task_break_secs.map_or(global.short, |s| {
+            Duration::from_secs(s.clamp(BREAK_SECS_MIN, BREAK_SECS_MAX))
+        }),
+        ..global
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,6 +651,52 @@ mod tests {
         p.pause();
         assert_eq!(p.select_phase(Phase::Focus), Vec::new());
         assert_eq!((p.state(), p.phase(), p.remaining()), (State::Paused, Phase::Focus, mins(23)));
+    }
+
+    #[test]
+    fn a_task_plan_overrides_only_its_own_rounds_and_break() {
+        let global = Settings { focus: mins(25), short: mins(5), long: mins(15), rounds: 4 };
+        // both overrides set
+        assert_eq!(
+            effective_settings(global, Some(2), Some(600)),
+            Settings { rounds: 2, short: mins(10), ..global }
+        );
+        // either one alone, the other falls through
+        assert_eq!(
+            effective_settings(global, Some(6), None),
+            Settings { rounds: 6, ..global }
+        );
+        assert_eq!(
+            effective_settings(global, None, Some(90)),
+            Settings { short: Duration::from_secs(90), ..global }
+        );
+        // no plan at all: the globals stand
+        assert_eq!(effective_settings(global, None, None), global);
+        // focus and the earned long break are never overridden by a task plan
+        assert_eq!(effective_settings(global, Some(1), Some(7200)).focus, global.focus);
+        assert_eq!(effective_settings(global, Some(1), Some(7200)).long, global.long);
+    }
+
+    #[test]
+    fn a_task_plan_clamps_to_the_stepper_bounds() {
+        let global = Settings { focus: mins(25), short: mins(5), long: mins(15), rounds: 4 };
+        // rounds 1..=12
+        assert_eq!(effective_settings(global, Some(0), None).rounds, 1);
+        assert_eq!(effective_settings(global, Some(13), None).rounds, 12);
+        assert_eq!(effective_settings(global, Some(7), None).rounds, 7);
+        // break 10 s ..= 2 h
+        assert_eq!(
+            effective_settings(global, None, Some(0)).short,
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            effective_settings(global, None, Some(100_000)).short,
+            Duration::from_secs(7200)
+        );
+        assert_eq!(
+            effective_settings(global, None, Some(1500)).short,
+            Duration::from_secs(1500)
+        );
     }
 
 }

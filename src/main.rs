@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use pomodoro::{Event, Phase, Pomodoro, Settings, State};
+use pomodoro::{Event, Phase, Pomodoro, State};
 use system_sense::MIN_POLL_INTERVAL;
 use ui::buddy::{BuddyAppEvent, BuddyEngine, BuddyFrame, BuddyTickContext};
 use ui::Palette;
@@ -159,7 +159,7 @@ impl App {
                 (db, Some(format!("database unavailable: {e}")))
             }
         };
-        let settings = load_pomo_settings(&db);
+        let settings = tasks::load_pomo_settings(&db);
         let theme = ui::theme::ThemeTab::new(&db);
         let theme_id =
             ui::themes::ThemeId::from_key(&tasks::get_setting(&db, "ui_theme").unwrap_or_default());
@@ -919,14 +919,14 @@ impl App {
     }
 
     fn buddy_pointer_offset(&self, ctx: &egui::Context, center: egui::Pos2) -> Option<egui::Vec2> {
-        let (mx, my) = self.shared.pointer_pos.lock().ok().and_then(|g| *g)?;
-        let (wx, wy) = self.shared.xwin_pos.lock().ok().and_then(|g| *g)?;
-        let ppp = ctx.pixels_per_point().max(0.1);
-        let local = egui::pos2((mx - wx as f32) / ppp, (my - wy as f32) / ppp);
-        if !ctx.screen_rect().contains(local) {
-            return None;
+        let pointer = self.shared.pointer_pos.lock().ok().and_then(|g| *g);
+        let xwin = self.shared.xwin_pos.lock().ok().and_then(|g| *g);
+        if let (Some((mx, my)), Some((wx, wy))) = (pointer, xwin) {
+            let ppp = ctx.pixels_per_point().max(0.1);
+            let local = egui::pos2((mx - wx as f32) / ppp, (my - wy as f32) / ppp);
+            return Some(local - center);
         }
-        Some(local - center)
+        ctx.input(|i| i.pointer.hover_pos()).map(|p| p - center)
     }
 
     fn sidebar_nav(&mut self, ui: &mut egui::Ui, palette: &Palette, compact: bool) {
@@ -1279,18 +1279,6 @@ impl App {
                 }
             }
         }
-    }
-}
-
-fn load_pomo_settings(db: &rusqlite::Connection) -> Settings {
-    let secs = |key: &str, default: i64| {
-        Duration::from_secs(tasks::get_int(db, key, default).max(1) as u64)
-    };
-    Settings {
-        focus: secs("pomo_focus_sec", 1500),
-        short: secs("pomo_short_sec", 300),
-        long: secs("pomo_long_sec", 900),
-        rounds: tasks::get_int(db, "pomo_rounds", 4).max(1) as u32,
     }
 }
 
@@ -2124,6 +2112,7 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pomodoro::Settings;
 
     #[test]
     fn a_finished_focus_announces_the_break_that_follows() {
@@ -2914,6 +2903,8 @@ mod tests {
             "Keep contrast >= 4.5:1",
             Some(today),
             None,
+            None,
+            None,
         )
         .unwrap();
         tasks::set_active(&app.db, Some(active.id)).unwrap();
@@ -2925,6 +2916,8 @@ mod tests {
             "",
             Some(yesterday),
             None,
+            None,
+            None,
         )
         .unwrap();
 
@@ -2935,6 +2928,8 @@ mod tests {
             "",
             Some(today),
             Some(remind_time),
+            None,
+            None,
         )
         .unwrap();
 
@@ -2944,6 +2939,8 @@ mod tests {
             "pomodoro",
             "",
             Some(today),
+            None,
+            None,
             None,
         )
         .unwrap();
@@ -3072,5 +3069,51 @@ mod tests {
         for size in [[640.0_f32, 440.0], [960.0, 600.0]] {
             probe_settings_modal_layout(&mut app, &palette, size);
         }
+    }
+
+    #[test]
+    fn buddy_pointer_offset_tracks_cursor_outside_screen_rect_and_falls_back_to_hover() {
+        let app = test_app();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let center = egui::pos2(104.0, 48.0);
+
+        if let Ok(mut xwin) = app.shared.xwin_pos.lock() {
+            *xwin = Some((100, 200));
+        }
+        if let Ok(mut pointer) = app.shared.pointer_pos.lock() {
+            *pointer = Some((1600.0, 950.0));
+        }
+
+        let ctx = egui::Context::default();
+        let mut outside_offset = None;
+        drop(ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                outside_offset = app.buddy_pointer_offset(ctx, center);
+            },
+        ));
+        assert_eq!(
+            outside_offset,
+            Some(egui::vec2(1500.0 - 104.0, 750.0 - 48.0))
+        );
+
+        if let Ok(mut pointer) = app.shared.pointer_pos.lock() {
+            *pointer = None;
+        }
+        let mut hover_offset = None;
+        drop(ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(egui::pos2(250.0, 180.0))],
+                ..Default::default()
+            },
+            |ctx| {
+                hover_offset = app.buddy_pointer_offset(ctx, center);
+            },
+        ));
+        assert_eq!(hover_offset, Some(egui::vec2(146.0, 132.0)));
     }
 }

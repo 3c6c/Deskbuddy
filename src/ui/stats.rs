@@ -913,23 +913,35 @@ impl StatsTab {
         selected: NaiveDate,
         prefs: &mut OverviewPrefs,
     ) -> Option<OverviewAction> {
-        let p = ctx.palette;
-        let compact = ui.available_width() < 620.0;
+        let avail_w = ui.available_width();
+        let compact = avail_w < 620.0;
+        let wide = avail_w >= 900.0;
+        let short = ui.ctx().screen_rect().height() <= 650.0;
+        let gap_sm = if !wide && short { 6.0 } else { 10.0 };
+        let gap_md = if !wide && short { 8.0 } else { 12.0 };
         let prev_y = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
 
         let mut action = render_briefing_header(ui, ctx, c, compact);
-        ui.add_space(10.0);
-        render_telemetry_strip(ui, ctx, c, compact);
-        ui.add_space(12.0);
-        if let Some(a) = render_schedule_section(ui, ctx, c, prefs, compact) {
-            action = action.or(Some(a));
+        ui.add_space(gap_sm);
+        render_telemetry_strip(ui, ctx, c, compact, wide);
+        ui.add_space(gap_md);
+        if wide {
+            if let Some(a) = render_middle_split(ui, ctx, c, prefs, compact) {
+                action = action.or(Some(a));
+            }
+        } else {
+            if let Some(a) = render_schedule_section(ui, ctx, c, prefs, compact, false) {
+                action = action.or(Some(a));
+            }
+            ui.add_space(gap_sm);
+            if let Some(a) =
+                render_open_queue(ui, ctx.today, &c.due_today, compact, false, ctx.palette)
+            {
+                action = action.or(Some(a));
+            }
         }
-        ui.add_space(10.0);
-        if let Some(a) = render_open_queue(ui, ctx.today, &c.due_today, compact, p) {
-            action = action.or(Some(a));
-        }
-        ui.add_space(10.0);
+        ui.add_space(gap_sm);
         render_heatmap_section(
             ui,
             ctx,
@@ -940,6 +952,59 @@ impl StatsTab {
         ui.spacing_mut().item_spacing.y = prev_y;
         action
     }
+}
+
+fn render_middle_split(
+    ui: &mut egui::Ui,
+    ctx: &OverviewContext<'_>,
+    c: &Cache,
+    prefs: &mut OverviewPrefs,
+    compact: bool,
+) -> Option<OverviewAction> {
+    let p = ctx.palette;
+    let avail_w = ui.available_width();
+    let left_w = (avail_w * 0.58).floor();
+    let right_w = (avail_w - left_w - 20.0).max(200.0);
+    let mut action = None;
+    let mut divider_x = 0.0_f32;
+    let resp = ui.allocate_ui_with_layout(
+        egui::vec2(avail_w, 0.0),
+        egui::Layout::left_to_right(egui::Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let left_resp = ui.allocate_ui_with_layout(
+                egui::vec2(left_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(left_w);
+                    if let Some(a) = render_schedule_section(ui, ctx, c, prefs, compact, true) {
+                        action = action.or(Some(a));
+                    }
+                },
+            );
+            divider_x = left_resp.response.rect.right() + 10.0;
+            ui.add_space(20.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(right_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(right_w);
+                    if let Some(a) =
+                        render_open_queue(ui, ctx.today, &c.due_today, compact, true, p)
+                    {
+                        action = action.or(Some(a));
+                    }
+                },
+            );
+        },
+    );
+    let row_rect = resp.response.rect;
+    ui.painter().vline(
+        divider_x,
+        row_rect.top()..=row_rect.bottom(),
+        egui::Stroke::new(1.0_f32, p.border_subtle),
+    );
+    action
 }
 
 fn render_briefing_header(
@@ -1088,13 +1153,26 @@ fn render_timer_pill(
         .then_some(OverviewAction::OpenFocus)
 }
 
-fn render_telemetry_strip(ui: &mut egui::Ui, ctx: &OverviewContext<'_>, c: &Cache, compact: bool) {
+fn render_telemetry_strip(
+    ui: &mut egui::Ui,
+    ctx: &OverviewContext<'_>,
+    c: &Cache,
+    compact: bool,
+    wide: bool,
+) {
     let p = ctx.palette;
     let done_today = c.today_done_tasks.len() as i64;
     let total_today = done_today + c.due_today.len() as i64;
     let done_days = heatmap_math::filter_done_tasks_by_day(&c.done_tasks, HeatmapKind::All);
     let (streak, longest) = streaks(&done_days, ctx.today);
     let dots = telemetry_math::trailing_seven_day_dots(&done_days, ctx.today);
+    let digit_size = if compact {
+        19.0
+    } else if wide {
+        24.0
+    } else {
+        22.0
+    };
 
     let prev_gap = ui.spacing().item_spacing.x;
     ui.spacing_mut().item_spacing.x = if compact { 10.0 } else { 18.0 };
@@ -1102,7 +1180,7 @@ fn render_telemetry_strip(ui: &mut egui::Ui, ctx: &OverviewContext<'_>, c: &Cach
         render_telemetry_bar_col(
             &mut cols[0],
             p,
-            compact,
+            digit_size,
             TelemetryBar {
                 kicker: "TASKS COMPLETED",
                 value: &format!("{done_today:02}/{total_today:02}"),
@@ -1114,7 +1192,7 @@ fn render_telemetry_strip(ui: &mut egui::Ui, ctx: &OverviewContext<'_>, c: &Cach
         render_telemetry_bar_col(
             &mut cols[1],
             p,
-            compact,
+            digit_size,
             TelemetryBar {
                 kicker: "FOCUSED TODAY",
                 value: &hours(c.today_focus.0),
@@ -1123,7 +1201,7 @@ fn render_telemetry_strip(ui: &mut egui::Ui, ctx: &OverviewContext<'_>, c: &Cach
                 caption: &format!("{} sessions completed", c.today_focus.1),
             },
         );
-        render_telemetry_streak_col(&mut cols[2], p, compact, streak, longest, &dots);
+        render_telemetry_streak_col(&mut cols[2], p, digit_size, streak, longest, &dots);
     });
     ui.spacing_mut().item_spacing.x = prev_gap;
 }
@@ -1136,16 +1214,21 @@ struct TelemetryBar<'a> {
     caption: &'a str,
 }
 
-fn render_telemetry_bar_col(ui: &mut egui::Ui, p: &Palette, compact: bool, bar: TelemetryBar<'_>) {
+fn render_telemetry_bar_col(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    digit_size: f32,
+    bar: TelemetryBar<'_>,
+) {
     ui.label(fonts::kicker_job(bar.kicker, p.muted));
     ui.add_space(2.0);
     ui.label(
         egui::RichText::new(bar.value)
-            .font(fonts::sans(700, if compact { 19.0 } else { 22.0 }))
+            .font(fonts::sans(700, digit_size))
             .color(p.fg),
     );
     ui.add_space(5.0);
-    let bar_w = ui.available_width().clamp(60.0, 160.0);
+    let bar_w = (ui.available_width() * 0.85).clamp(72.0, 280.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.0), egui::Sense::hover());
     let gap = 3.0_f32;
     let seg_w =
@@ -1172,7 +1255,7 @@ fn render_telemetry_bar_col(ui: &mut egui::Ui, p: &Palette, compact: bool, bar: 
 fn render_telemetry_streak_col(
     ui: &mut egui::Ui,
     p: &Palette,
-    compact: bool,
+    digit_size: f32,
     streak: i64,
     longest: i64,
     dots: &[(char, bool); 7],
@@ -1181,11 +1264,11 @@ fn render_telemetry_streak_col(
     ui.add_space(2.0);
     ui.label(
         egui::RichText::new(format!("{streak:02} days"))
-            .font(fonts::sans(700, if compact { 19.0 } else { 22.0 }))
+            .font(fonts::sans(700, digit_size))
             .color(p.fg),
     );
     ui.add_space(3.0);
-    let strip_w = ui.available_width().clamp(70.0, 140.0);
+    let strip_w = (ui.available_width() * 0.82).clamp(80.0, 240.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(strip_w, 20.0), egui::Sense::hover());
     let step = rect.width() / 7.0;
     for (i, &(ch, active)) in dots.iter().enumerate() {
@@ -1222,6 +1305,7 @@ fn render_schedule_section(
     c: &Cache,
     prefs: &mut OverviewPrefs,
     compact: bool,
+    wide: bool,
 ) -> Option<OverviewAction> {
     let p = ctx.palette;
     render_schedule_header(ui, ctx, prefs, compact);
@@ -1251,7 +1335,7 @@ fn render_schedule_section(
             render_schedule_timeline(ui, &blocks, now_min, prefs.now_indicator, p);
         }
         ScheduleMode::Sequence => {
-            render_schedule_sequence(ui, &blocks, now_min, p);
+            render_schedule_sequence(ui, &blocks, now_min, wide, p);
         }
     }
     None
@@ -1332,6 +1416,7 @@ fn render_schedule_header(
                     .font(fonts::sans(600, 15.0))
                     .color(p.fg),
             );
+            ui.add_space(8.0);
             ui.label(fonts::kicker_job(&date_badge, p.muted));
             let gap = (ui.available_width() - mode_w).max(8.0);
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -1359,6 +1444,7 @@ fn render_schedule_header(
                 .font(fonts::sans(600, 15.0))
                 .color(p.fg),
         );
+        ui.add_space(8.0);
         ui.label(fonts::kicker_job(&date_badge, p.muted));
         let gap = (ui.available_width() - controls_w).max(8.0);
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -1634,16 +1720,51 @@ fn render_schedule_sequence(
     ui: &mut egui::Ui,
     blocks: &[schedule_math::ScheduleBlock],
     now_min: f32,
+    wide: bool,
     p: &Palette,
 ) {
+    let max_h = if wide { 148.0 } else { 92.0 };
+    egui::ScrollArea::vertical()
+        .id_salt("seq-scroll")
+        .max_height(max_h)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let row_avail = (ui.available_width() - 10.0).max(100.0);
+            let pill_max_w = row_avail.min(280.0);
+            let gap = 6.0_f32;
+            let row_items =
+                build_sequence_rows(ui, blocks, now_min, (row_avail, pill_max_w, gap), p);
+            for (idx, row) in row_items.into_iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(6.0);
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for pill in row {
+                        paint_sequence_pill(ui, &pill, p);
+                    }
+                });
+            }
+        });
+}
+
+fn build_sequence_rows<'a>(
+    ui: &egui::Ui,
+    blocks: &'a [schedule_math::ScheduleBlock],
+    now_min: f32,
+    layout: (f32, f32, f32),
+    p: &Palette,
+) -> Vec<Vec<SequencePill<'a>>> {
     use schedule_math::ScheduleBlockKind;
+    let (row_avail, pill_max_w, gap) = layout;
     let mut saw_next = false;
-    let mut items = Vec::new();
+    let mut row_items: Vec<Vec<SequencePill<'a>>> = vec![Vec::new()];
+    let mut row_w = 0.0_f32;
     for b in blocks {
         if b.kind == ScheduleBlockKind::PausedTail {
             continue;
         }
-        let (tag, col) = match b.kind {
+        let (tag, color) = match b.kind {
             ScheduleBlockKind::CompletedSession => ("Completed ✓", p.green),
             ScheduleBlockKind::ActiveFocus | ScheduleBlockKind::ActiveBreak => {
                 ("Active NOW", p.accent)
@@ -1656,21 +1777,13 @@ fn render_schedule_sequence(
             ScheduleBlockKind::PausedTail => ("Paused", p.muted),
         };
         let time = format_block_time(b.kind, b.start_min, b.end_min, b.exact_min);
-        items.push((tag, b.title.as_str(), time, col));
-    }
-
-    let max_w = ui.available_width();
-    let mut row_items: Vec<Vec<SequencePill<'_>>> = vec![Vec::new()];
-    let mut row_w = 0.0_f32;
-    let gap = 6.0_f32;
-    for (tag, title, time, color) in items {
-        let width = measure_sequence_pill(ui, tag, title, &time, max_w);
+        let width = measure_sequence_pill(ui, tag, &b.title, &time, pill_max_w);
         let need = if row_items.last().is_some_and(Vec::is_empty) {
             width
         } else {
             row_w + gap + width
         };
-        if need > max_w && row_items.last().is_some_and(|r| !r.is_empty()) {
+        if need > row_avail && row_items.last().is_some_and(|r| !r.is_empty()) {
             row_items.push(Vec::new());
             row_w = width;
         } else {
@@ -1680,24 +1793,13 @@ fn render_schedule_sequence(
             last.push(SequencePill {
                 width,
                 tag,
-                title,
+                title: b.title.as_str(),
                 time,
                 color,
             });
         }
     }
-
-    for (idx, row) in row_items.into_iter().enumerate() {
-        if idx > 0 {
-            ui.add_space(6.0);
-        }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for pill in row {
-                paint_sequence_pill(ui, &pill, p);
-            }
-        });
-    }
+    row_items
 }
 
 fn measure_sequence_pill(ui: &egui::Ui, tag: &str, title: &str, time: &str, max_w: f32) -> f32 {
@@ -1770,10 +1872,14 @@ fn render_open_queue(
     today: NaiveDate,
     due_today: &[Task],
     compact: bool,
+    wide: bool,
     p: &Palette,
 ) -> Option<OverviewAction> {
-    let limit = if ui.ctx().screen_rect().height() <= 650.0 {
+    let short = ui.ctx().screen_rect().height() <= 650.0;
+    let limit = if short {
         2
+    } else if wide {
+        5
     } else if compact {
         3
     } else {
@@ -1833,14 +1939,15 @@ fn render_open_queue(
                 egui::Stroke::new(1.0_f32, p.border_subtle),
             );
         }
-        render_queue_row(ui, today, t, p);
+        render_queue_row(ui, today, t, short, p);
     }
     action
 }
 
-fn render_queue_row(ui: &mut egui::Ui, today: NaiveDate, t: &Task, p: &Palette) {
+fn render_queue_row(ui: &mut egui::Ui, today: NaiveDate, t: &Task, short: bool, p: &Palette) {
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::hover());
+    let row_h = if short { 28.0 } else { 34.0 };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::hover());
     let dot_col = if t.due.is_some_and(|d| d < today) {
         p.red
     } else if t.status == "active" {
@@ -1920,11 +2027,13 @@ fn render_heatmap_section(
         HeatmapMetric::Focus => hours(in_range).to_uppercase(),
     };
 
+    let short = ui.ctx().screen_rect().height() <= 650.0;
+    let row_gap = if short { 3.0 } else { 5.0 };
     render_heatmap_top_bar(ui, ctx.db, &total_txt, prefs, p);
-    ui.add_space(5.0);
+    ui.add_space(row_gap);
     let years = heatmap_math::available_years(&c.done_tasks, &c.focus_days, ctx.today);
     render_heatmap_years(ui, view, &years, p);
-    ui.add_space(5.0);
+    ui.add_space(row_gap);
 
     let level = match prefs.heatmap_metric {
         HeatmapMetric::Tasks => shade,
@@ -1937,6 +2046,8 @@ fn render_heatmap_section(
         p.elevated.lerp_to_gamma(p.accent, 0.78),
         p.accent,
     ];
+    let compact = ui.available_width() < 620.0;
+    let pad = if compact || short { 10.0 } else { 14.0 };
     let grid = HeatmapGridSpec {
         today: ctx.today,
         range,
@@ -1947,8 +2058,17 @@ fn render_heatmap_section(
         prefs,
         p,
     };
-    let cell_size = render_heatmap_grid(ui, &grid, selected_state);
-    ui.add_space(5.0);
+    let mut cell_size = 8.0_f32;
+    egui::Frame::none()
+        .fill(p.surface)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .rounding(6.0)
+        .inner_margin(pad)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            cell_size = render_heatmap_grid(ui, &grid, selected_state);
+        });
+    ui.add_space(row_gap);
     render_heatmap_legend_and_inspect(ui, c, selected, cell_size, &shades, prefs, p);
 }
 
@@ -1984,22 +2104,27 @@ fn render_heatmap_top_bar(
         return;
     }
 
+    let metric_w = pill_group_width(ui, &metric_items);
+    let kind_w = pill_group_width(ui, &kind_items);
+    let controls_w = metric_w + 6.0 + kind_w;
+
     ui.horizontal(|ui| {
         ui.label(fonts::kicker_job(
             &format!("ACTIVITY / {total_txt}"),
             p.muted,
         ));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(k) = render_pill_group(ui, p, &kind_items, prefs.heatmap_kind) {
-                prefs.heatmap_kind = k;
-                save_pref(db, HEATMAP_KIND_KEY, k.key());
-            }
-            ui.add_space(6.0);
-            if let Some(m) = render_pill_group(ui, p, &metric_items, prefs.heatmap_metric) {
-                prefs.heatmap_metric = m;
-                save_pref(db, HEATMAP_METRIC_KEY, m.key());
-            }
-        });
+        let gap = (ui.available_width() - controls_w).max(8.0);
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(gap);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if let Some(m) = render_pill_group(ui, p, &metric_items, prefs.heatmap_metric) {
+            prefs.heatmap_metric = m;
+            save_pref(db, HEATMAP_METRIC_KEY, m.key());
+        }
+        if let Some(k) = render_pill_group(ui, p, &kind_items, prefs.heatmap_kind) {
+            prefs.heatmap_kind = k;
+            save_pref(db, HEATMAP_KIND_KEY, k.key());
+        }
     });
 }
 
@@ -2038,15 +2163,14 @@ fn render_heatmap_grid(
     let p = grid.p;
     let range = grid.range;
     let avail_w = ui.available_width();
-    let label_w = 24.0_f32;
+    let label_w = if avail_w >= 820.0 { 30.0 } else { 24.0 };
     let month_h = 15.0_f32;
     let cols = range.columns().max(1);
-    let gap = 2.0_f32;
-    let base_size = if avail_w < 590.0 { 7.0 } else { 8.5 };
-    let max_pitch = ((avail_w - label_w) / cols as f32).floor().max(4.0);
-    let pitch = (base_size + gap).min(max_pitch);
+    let avail_grid = (avail_w - label_w).max(100.0);
+    let pitch = (avail_grid / cols as f32).clamp(6.0, 21.0);
+    let gap = (pitch * 0.24).clamp(1.8, 4.0);
     let size = (pitch - gap).max(2.0);
-    let total_w = (label_w + cols as f32 * pitch).min(avail_w);
+    let total_w = label_w + cols as f32 * pitch;
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(total_w, month_h + pitch * 7.0),
         egui::Sense::click(),
@@ -2054,16 +2178,7 @@ fn render_heatmap_grid(
     let painter = ui.painter_at(rect);
     let origin = rect.min + egui::vec2(label_w, month_h);
 
-    for (row, name) in [(0, "Mon"), (2, "Wed"), (4, "Fri")] {
-        let y = origin.y + row as f32 * pitch + size * 0.5;
-        painter.text(
-            egui::pos2(rect.min.x, y),
-            egui::Align2::LEFT_CENTER,
-            name,
-            fonts::mono(400, 9.5),
-            p.muted,
-        );
-    }
+    paint_heatmap_weekday_labels(&painter, rect.min.x, origin.y, (pitch, size), p);
 
     let mut last_label = f32::MIN;
     for col in 0..cols {
@@ -2101,6 +2216,42 @@ fn render_heatmap_grid(
 
     handle_heatmap_hover(ui, &response, origin, (pitch, cols), grid, selected_state);
     size
+}
+
+fn paint_heatmap_weekday_labels(
+    painter: &egui::Painter,
+    left_x: f32,
+    origin_y: f32,
+    cell_dims: (f32, f32),
+    p: &Palette,
+) {
+    const ALL_DAYS: [(usize, &str); 7] = [
+        (0, "Mon"),
+        (1, "Tue"),
+        (2, "Wed"),
+        (3, "Thu"),
+        (4, "Fri"),
+        (5, "Sat"),
+        (6, "Sun"),
+    ];
+    const COMPACT_DAYS: [(usize, &str); 3] = [(0, "Mon"), (2, "Wed"), (4, "Fri")];
+    let (pitch, size) = cell_dims;
+    let labels: &[(usize, &str)] = if pitch >= 14.0 {
+        &ALL_DAYS
+    } else {
+        &COMPACT_DAYS
+    };
+    let font = fonts::mono(400, if pitch >= 14.0 { 10.0 } else { 9.5 });
+    for &(row, name) in labels {
+        let y = origin_y + row as f32 * pitch + size * 0.5;
+        painter.text(
+            egui::pos2(left_x, y),
+            egui::Align2::LEFT_CENTER,
+            name,
+            font.clone(),
+            p.muted,
+        );
+    }
 }
 
 fn handle_heatmap_hover(
@@ -2156,46 +2307,59 @@ fn render_heatmap_legend_and_inspect(
     let inspect = format_inspect_summary(selected, &c.day_tasks, c.day_focus);
 
     if ui.available_width() < 560.0 {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(inspect)
-                    .font(fonts::sans(400, 12.0))
-                    .color(p.text_secondary),
-            )
-            .truncate(),
-        );
-        if focus_reminder {
-            ui.label(
-                egui::RichText::new("Reminders do not host focus sessions")
-                    .font(fonts::sans(400, 11.5))
-                    .color(p.muted),
-            );
-        }
+        paint_inspect_text(ui, &inspect, focus_reminder, p);
         ui.add_space(4.0);
         paint_legend_row(ui, cell_size, shades, p);
         return;
     }
 
+    let legend_w = legend_row_width(ui, cell_size, p);
     ui.horizontal(|ui| {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(inspect)
-                    .font(fonts::sans(400, 12.0))
-                    .color(p.text_secondary),
-            )
-            .truncate(),
+        let left_max = (ui.available_width() - legend_w - 12.0).max(120.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(left_max, 16.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| paint_inspect_text(ui, &inspect, focus_reminder, p),
         );
-        if focus_reminder {
-            ui.label(
-                egui::RichText::new("Reminders do not host focus sessions")
-                    .font(fonts::sans(400, 11.5))
-                    .color(p.muted),
-            );
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            paint_legend_row(ui, cell_size, shades, p);
-        });
+        let gap = (ui.available_width() - legend_w).max(0.0);
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(gap);
+        paint_legend_row(ui, cell_size, shades, p);
     });
+}
+
+fn paint_inspect_text(ui: &mut egui::Ui, inspect: &str, focus_reminder: bool, p: &Palette) {
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(inspect)
+                .font(fonts::sans(400, 12.0))
+                .color(p.text_secondary),
+        )
+        .truncate(),
+    );
+    if focus_reminder {
+        ui.label(
+            egui::RichText::new("Reminders do not host focus sessions")
+                .font(fonts::sans(400, 11.5))
+                .color(p.muted),
+        );
+    }
+}
+
+fn legend_row_width(ui: &egui::Ui, cell_size: f32, p: &Palette) -> f32 {
+    let sq = cell_size.clamp(7.0, 9.0);
+    let font = fonts::mono(400, 10.5);
+    let less_w = ui
+        .painter()
+        .layout_no_wrap("Less".to_owned(), font.clone(), p.muted)
+        .size()
+        .x;
+    let more_w = ui
+        .painter()
+        .layout_no_wrap("More".to_owned(), font, p.muted)
+        .size()
+        .x;
+    less_w + more_w + 5.0 * sq + 4.0 * 3.0 + 12.0
 }
 
 fn format_inspect_summary(day: NaiveDate, day_tasks: &[Task], day_focus: (i64, i64)) -> String {
@@ -2508,6 +2672,8 @@ mod tests {
             remind_time: NaiveTime::from_hms_opt(15, 30, 0),
             reminded: false,
             reminded_at: None,
+            rounds: None,
+            break_secs: None,
             repeat: None,
         }];
         let blocks = build_schedule_blocks(today, now, &sessions, &due_today, None);
@@ -2543,6 +2709,8 @@ mod tests {
             remind_time: None,
             reminded: false,
             reminded_at: None,
+            rounds: None,
+            break_secs: None,
             repeat: None,
         };
         let tasks = vec![
@@ -2573,19 +2741,32 @@ mod tests {
         let mut done_pomodoro: BTreeMap<NaiveDate, i64> = BTreeMap::new();
         done_pomodoro.insert(day, 2);
         assert_eq!(
-            heatmap_values(HeatmapMetric::Tasks, HeatmapKind::Pomodoro, &done_pomodoro, &focus)
-                .get(&day),
+            heatmap_values(
+                HeatmapMetric::Tasks,
+                HeatmapKind::Pomodoro,
+                &done_pomodoro,
+                &focus
+            )
+            .get(&day),
             Some(&2)
         );
         assert_eq!(
-            heatmap_values(HeatmapMetric::Focus, HeatmapKind::Pomodoro, &done_pomodoro, &focus)
-                .get(&day),
+            heatmap_values(
+                HeatmapMetric::Focus,
+                HeatmapKind::Pomodoro,
+                &done_pomodoro,
+                &focus
+            )
+            .get(&day),
             Some(&1500)
         );
-        assert!(
-            heatmap_values(HeatmapMetric::Focus, HeatmapKind::Reminder, &done_pomodoro, &focus)
-                .is_empty()
-        );
+        assert!(heatmap_values(
+            HeatmapMetric::Focus,
+            HeatmapKind::Reminder,
+            &done_pomodoro,
+            &focus
+        )
+        .is_empty());
         assert_eq!(
             heatmap_values(HeatmapMetric::Tasks, HeatmapKind::All, &done_all, &focus).get(&day),
             Some(&3)
@@ -2596,8 +2777,17 @@ mod tests {
     fn seed_both_kinds_done() -> Connection {
         let db = seed_overview_db(); // one done pomodoro already
         let today = d("2026-12-07");
-        let second = tasks::add_with(&db, "Second pomodoro", "pomodoro", "", Some(today), None)
-            .unwrap();
+        let second = tasks::add_with(
+            &db,
+            "Second pomodoro",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         tasks::set_done_on(&db, second.id, true, today).unwrap();
         let ring = tasks::add_with(
             &db,
@@ -2606,6 +2796,8 @@ mod tests {
             "",
             Some(today),
             NaiveTime::from_hms_opt(15, 30, 0),
+            None,
+            None,
         )
         .unwrap();
         tasks::set_done_on(&db, ring.id, true, today).unwrap();
@@ -2669,19 +2861,37 @@ mod tests {
         let all = load_cache(&db, today, today, HeatmapKind::All, key(HeatmapKind::All)).unwrap();
         assert_eq!(all.grid_done_days.get(&today), Some(&3), "every kind");
         assert_eq!(all.grid_focus_days.get(&today), Some(&1500), "the session");
-        let timers =
-            load_cache(&db, today, today, HeatmapKind::Pomodoro, key(HeatmapKind::Pomodoro))
-                .unwrap();
-        assert_eq!(timers.grid_done_days.get(&today), Some(&2), "pomodoro tasks only");
+        let timers = load_cache(
+            &db,
+            today,
+            today,
+            HeatmapKind::Pomodoro,
+            key(HeatmapKind::Pomodoro),
+        )
+        .unwrap();
+        assert_eq!(
+            timers.grid_done_days.get(&today),
+            Some(&2),
+            "pomodoro tasks only"
+        );
         assert_eq!(
             timers.grid_focus_days.get(&today),
             Some(&1500),
             "task-linked plus free focus"
         );
-        let rings =
-            load_cache(&db, today, today, HeatmapKind::Reminder, key(HeatmapKind::Reminder))
-                .unwrap();
-        assert_eq!(rings.grid_done_days.get(&today), Some(&1), "reminder tasks only");
+        let rings = load_cache(
+            &db,
+            today,
+            today,
+            HeatmapKind::Reminder,
+            key(HeatmapKind::Reminder),
+        )
+        .unwrap();
+        assert_eq!(
+            rings.grid_done_days.get(&today),
+            Some(&1),
+            "reminder tasks only"
+        );
         assert_eq!(
             rings.grid_focus_days.get(&today).copied().unwrap_or(0),
             0,
@@ -2785,6 +2995,8 @@ mod tests {
             "",
             Some(today),
             None,
+            None,
+            None,
         )
         .unwrap();
         tasks::set_active(&db, Some(t1.id)).unwrap();
@@ -2795,6 +3007,8 @@ mod tests {
             "",
             Some(today),
             NaiveTime::from_hms_opt(15, 30, 0),
+            None,
+            None,
         )
         .unwrap();
         tasks::add_session(
@@ -2806,8 +3020,17 @@ mod tests {
             true,
         )
         .unwrap();
-        let done_t =
-            tasks::add_with(&db, "Morning standup", "pomodoro", "", Some(today), None).unwrap();
+        let done_t = tasks::add_with(
+            &db,
+            "Morning standup",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         tasks::set_done_on(&db, done_t.id, true, today).unwrap();
         db
     }
@@ -2970,6 +3193,8 @@ mod tests {
             "",
             Some(today),
             None,
+            None,
+            None,
         )
         .unwrap();
         assert!(t_extra.id > 0);
@@ -3019,5 +3244,182 @@ mod tests {
             "Sequence pill kisses right margin/scrollbar: {:?}",
             x_of("Sequence")
         );
+        assert_ltr_order(&texts, &["Tasks", "Focus", "All", "Timer", "Reminder"]);
+        assert_ltr_order(&texts, &["Less", "More"]);
+    }
+
+    fn assert_ltr_order(texts: &[(String, egui::Rect)], labels: &[&str]) {
+        let x_of = |label: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("missing label {label:?}"))
+                .1
+        };
+        for pair in labels.windows(2) {
+            assert!(
+                x_of(pair[0]).left() < x_of(pair[1]).left(),
+                "{} ({:?}) should be left of {} ({:?})",
+                pair[0],
+                x_of(pair[0]),
+                pair[1],
+                x_of(pair[1])
+            );
+        }
+    }
+
+    fn run_heatmap_grid_at(
+        width: f32,
+        today: NaiveDate,
+        palette: &Palette,
+    ) -> (f32, Vec<(String, egui::Rect)>, f32) {
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        crate::ui::apply_palette(&ctx, palette);
+        let range = View::LastMonths(12).range(today);
+        let values = BTreeMap::new();
+        let prefs = OverviewPrefs::default();
+        let shades = [palette.elevated; 5];
+        let spec = HeatmapGridSpec {
+            today,
+            range,
+            values: &values,
+            level: shade,
+            shades: &shades,
+            selected: today,
+            prefs: &prefs,
+            p: palette,
+        };
+        let mut cell_size = 0.0_f32;
+        let mut selected = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 400.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(ctx, |ui| {
+                    cell_size = render_heatmap_grid(ui, &spec, &mut selected);
+                });
+        });
+        let mut texts = Vec::new();
+        let mut max_rect_right = 0.0_f32;
+        for clipped in &out.shapes {
+            match &clipped.shape {
+                egui::Shape::Text(t) => texts.push((
+                    t.galley.text().to_owned(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::Shape::Rect(r) if r.fill == palette.elevated => {
+                    max_rect_right = max_rect_right.max(r.rect.right());
+                }
+                _ => {}
+            }
+        }
+        (cell_size, texts, max_rect_right)
+    }
+
+    #[test]
+    fn heatmap_cell_size_scales_with_available_width_filling_wide_panels() {
+        let palette = preset(ThemeId::SignalMatte, None);
+        let today = d("2026-12-07");
+        let (size_700, texts_700, _) = run_heatmap_grid_at(700.0, today, &palette);
+        let (size_1100, texts_1100, max_right_1100) = run_heatmap_grid_at(1100.0, today, &palette);
+
+        assert!(
+            size_1100 > size_700,
+            "expected larger cells at 1100px ({size_1100}) than 700px ({size_700})"
+        );
+        assert!(
+            size_1100 > 12.0,
+            "expected > 12px cells at 1100px, got {size_1100}"
+        );
+        assert!(
+            (1070.0..=1100.5).contains(&max_right_1100),
+            "heatmap cells should fill 1100px panel cleanly, max right = {max_right_1100}"
+        );
+        assert!(
+            !texts_700.iter().any(|(t, _)| t == "Tue"),
+            "700px grid (pitch < 14) should show Mon/Wed/Fri only"
+        );
+        for day in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] {
+            assert!(
+                texts_1100.iter().any(|(t, _)| t == day),
+                "1100px grid (pitch >= 14) missing weekday label {day}"
+            );
+        }
+    }
+
+    #[test]
+    fn overview_renders_side_by_side_and_bounded_sequence_at_1280x800_and_1440x900() {
+        let db = seed_overview_db();
+        let today = d("2026-12-07");
+        tasks::set_setting(&db, SCHEDULE_MODE_KEY, ScheduleMode::Sequence.key()).unwrap();
+        for idx in 1..=7 {
+            let start = format!("2026-12-07T{:02}:00:00", idx + 1);
+            let end = format!("2026-12-07T{:02}:25:00", idx + 1);
+            tasks::add_session(&db, None, &start, &end, 1500, true).unwrap();
+        }
+        for idx in 1..=4 {
+            tasks::add_with(
+                &db,
+                &format!("Wide queue item {idx} with detailed work title"),
+                "pomodoro",
+                "",
+                Some(today),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        }
+
+        for size in [egui::vec2(1072.0, 800.0), egui::vec2(1232.0, 900.0)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let texts = render_overview_at(screen, &db, today, dt("2026-12-07T11:20"), State::Idle);
+            for (text, r) in &texts {
+                assert!(
+                    r.left() >= screen.left() - 0.5 && r.right() <= screen.right() + 0.5,
+                    "text {text:?} at {r:?} overflows {screen:?}"
+                );
+            }
+            let find = |prefix: &str| {
+                texts
+                    .iter()
+                    .find(|(t, _)| t.starts_with(prefix))
+                    .unwrap_or_else(|| panic!("missing {prefix:?} at {size:?}"))
+                    .1
+            };
+            let sched = find("Your schedule");
+            let queue = find("TODAY / ");
+            let activity = find("ACTIVITY / ");
+            let more = find("More");
+            assert!(
+                sched.right() < screen.width() * 0.60 && queue.left() > screen.width() * 0.55,
+                "expected side-by-side split at {size:?}: sched={sched:?}, queue={queue:?}"
+            );
+            assert!(
+                (sched.top() - queue.top()).abs() < 8.0,
+                "expected top-aligned columns at {size:?}: sched={sched:?}, queue={queue:?}"
+            );
+            assert!(
+                activity.top() < 470.0,
+                "bounded Sequence should keep ACTIVITY high at {size:?}: {activity:?}"
+            );
+            assert!(
+                more.bottom() <= screen.bottom() - 16.0 + 1.0,
+                "heatmap cut off at {size:?}: {more:?}"
+            );
+            assert!(
+                texts.iter().any(|(t, _)| t == "+ 1 remaining in Tasks ↗"),
+                "expected 5 rows + 1 remaining link at {size:?}"
+            );
+            assert_ltr_order(&texts, &["Tasks", "Focus", "All", "Timer", "Reminder"]);
+            assert_ltr_order(&texts, &["Less", "More"]);
+        }
     }
 }

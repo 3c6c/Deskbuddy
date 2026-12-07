@@ -8,13 +8,24 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use eframe::egui;
 use rusqlite::Connection;
 
+use crate::pomodoro::{self, Settings};
 use crate::tasks::{self, Repeat, Task};
+use crate::ui::pomodoro::step;
+use crate::ui::settings::{format_duration, render_stepper};
 use crate::ui::{focus_ring, fonts, icon, segmented, Icon, Palette};
 
 const EMPTY_TITLE_ERR: &str = "Title cannot be empty";
 const INVALID_REMINDER_ERR: &str = "Use valid reminder date & time";
 const DRAWER_MIN_SCREEN_W: f32 = 820.0;
 const DRAWER_WIDTH: f32 = 300.0;
+
+fn drawer_width(screen_w: f32) -> f32 {
+    if screen_w >= DRAWER_MIN_SCREEN_W {
+        (screen_w * 0.28).clamp(DRAWER_WIDTH, 380.0)
+    } else {
+        DRAWER_WIDTH
+    }
+}
 const ROW_HEIGHT: f32 = 52.0;
 const HISTORY_ROW_HEIGHT: f32 = 38.0;
 
@@ -62,6 +73,10 @@ struct Draft {
     original_reminder: bool,
     time: TimeInput,
     repeat: usize,
+    /// The stored focus plan (None = follow the global settings); the steppers show
+    /// it or the globals, and a click stores the touched value.
+    rounds: Option<u32>,
+    break_secs: Option<u64>,
     pick: Pick,
     confirm_delete: bool,
     validation_err: Option<String>,
@@ -98,6 +113,10 @@ pub struct TasksTab {
     add_time: TimeInput,
     /// Index into REPEATS.
     add_repeat: usize,
+    /// Touched Rounds stepper for a new timer; None stores NULL — follow the globals.
+    add_rounds: Option<u32>,
+    /// Touched Break stepper (seconds) for a new timer; None stores NULL.
+    add_break_secs: Option<u64>,
     add_pick: Pick,
     /// The options row stays open after `+ New task` or while `Reminder` is selected.
     expanded: bool,
@@ -204,6 +223,8 @@ impl TasksTab {
             original_reminder: false,
             time: TimeInput::default(),
             repeat: 0,
+            rounds: None,
+            break_secs: None,
             pick: Pick::default(),
             confirm_delete: false,
             validation_err: None,
@@ -332,6 +353,8 @@ impl TasksTab {
             self.add_notes.clear();
             self.add_repeat = 0;
             self.add_due = None;
+            self.add_rounds = None;
+            self.add_break_secs = None;
         }
 
         let mut submit = false;
@@ -348,7 +371,7 @@ impl TasksTab {
                 submit = self.render_capture_row_one(ui, reminder, title_err, p);
                 if expanded {
                     ui.add_space(8.0);
-                    self.render_capture_options(ui, today, reminder, reminder_err, p);
+                    self.render_capture_options(ui, db, today, reminder, reminder_err, p);
                 }
                 if submit {
                     self.submit_quick_capture(db, today);
@@ -465,17 +488,21 @@ impl TasksTab {
     fn render_capture_options(
         &mut self,
         ui: &mut egui::Ui,
+        db: &Connection,
         today: NaiveDate,
         reminder: bool,
         reminder_err: bool,
         p: &Palette,
     ) {
-        ui.horizontal_wrapped(|ui| {
+        let field_label = |ui: &mut egui::Ui, label: &str| {
             ui.label(
-                egui::RichText::new("Date")
+                egui::RichText::new(label)
                     .font(fonts::sans(500, 12.0))
                     .color(p.text_secondary),
             );
+        };
+        ui.horizontal_wrapped(|ui| {
+            field_label(ui, "Date");
             let date_bad = reminder_err && self.add_due.is_none();
             date_button(
                 ui,
@@ -487,19 +514,38 @@ impl TasksTab {
                 p,
             );
             if reminder {
-                ui.label(
-                    egui::RichText::new("Time")
-                        .font(fonts::sans(500, 12.0))
-                        .color(p.text_secondary),
-                );
+                field_label(ui, "Time");
                 let time_bad = reminder_err && self.add_time.value().is_none();
                 render_time_box(ui, &mut self.add_time, time_bad, p);
             }
-            ui.label(
-                egui::RichText::new("Repeat")
-                    .font(fonts::sans(500, 12.0))
-                    .color(p.text_secondary),
-            );
+            // the focus plan is a timer thing: reminders never get steppers, and an
+            // untouched stepper stores NULL — the new task follows the global settings
+            if !reminder {
+                let global = tasks::load_pomo_settings(db);
+                field_label(ui, "Rounds");
+                let rounds = self.add_rounds.unwrap_or(global.rounds);
+                if let Some(up) = render_stepper(
+                    ui,
+                    p,
+                    &rounds.to_string(),
+                    rounds > pomodoro::ROUNDS_MIN,
+                    rounds < pomodoro::ROUNDS_MAX,
+                ) {
+                    self.add_rounds = Some(if up { rounds + 1 } else { rounds - 1 });
+                }
+                field_label(ui, "Break");
+                let break_secs = self.add_break_secs.unwrap_or(global.short.as_secs());
+                if let Some(up) = render_stepper(
+                    ui,
+                    p,
+                    &format_duration(break_secs),
+                    break_secs > pomodoro::BREAK_SECS_MIN,
+                    break_secs < pomodoro::BREAK_SECS_MAX,
+                ) {
+                    self.add_break_secs = Some(step(break_secs, up));
+                }
+            }
+            field_label(ui, "Repeat");
             repeat_input(ui, &mut self.add_repeat, &mut self.add_due, today);
         });
         if self.validation_err.as_deref() == Some(INVALID_REMINDER_ERR)
@@ -566,6 +612,8 @@ impl TasksTab {
             &self.add_notes,
             self.add_due,
             time,
+            self.add_rounds,
+            self.add_break_secs,
         )
         .and_then(|mut t| {
             if repeat.is_some() {
@@ -840,6 +888,8 @@ impl TasksTab {
             original_reminder: reminder,
             time: TimeInput::from(t.remind_time.unwrap_or(NaiveTime::MIN + Duration::hours(9))),
             repeat: repeat_index(t.repeat),
+            rounds: t.rounds,
+            break_secs: t.break_secs,
             pick: Pick::default(),
             confirm_delete: false,
             validation_err: None,
@@ -854,12 +904,15 @@ impl TasksTab {
         p: &Palette,
     ) {
         let mut close = false;
+        let width = drawer_width(ui.ctx().screen_rect().width());
+        let confirm_del = self.draft.as_ref().is_some_and(|d| d.confirm_delete);
+        let reserved_h = if confirm_del { 184.0 } else { 148.0 };
         let panel = egui::SidePanel::right("task-editor-drawer")
             .resizable(false)
-            .exact_width(DRAWER_WIDTH)
+            .exact_width(width)
             .frame(egui::Frame::none().fill(p.surface).inner_margin(16.0))
             .show_inside(ui, |ui| {
-                close = self.render_editor_shell(ui, db, today, ui.available_height() - 110.0, p);
+                close = self.render_editor_shell(ui, db, today, ui.available_height() - reserved_h, p);
             });
         let rect = panel.response.rect;
         ui.painter().vline(
@@ -940,7 +993,7 @@ impl TasksTab {
             .max_height(fields_max_h.max(120.0))
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                render_editor_fields(ui, d, today, p);
+                render_editor_fields(ui, d, today, tasks::load_pomo_settings(db), p);
             });
         if let Some(msg) = &d.validation_err {
             ui.add_space(4.0);
@@ -980,7 +1033,13 @@ fn render_editor_header(ui: &mut egui::Ui, d: &mut Draft, today: NaiveDate, p: &
     });
 }
 
-fn render_editor_fields(ui: &mut egui::Ui, d: &mut Draft, today: NaiveDate, p: &Palette) {
+fn render_editor_fields(
+    ui: &mut egui::Ui,
+    d: &mut Draft,
+    today: NaiveDate,
+    global: Settings,
+    p: &Palette,
+) {
     let title_err = d.validation_err.as_deref() == Some(EMPTY_TITLE_ERR);
     let reminder_err = d.validation_err.as_deref() == Some(INVALID_REMINDER_ERR);
     render_editor_title_notes(ui, d, title_err, p);
@@ -1011,6 +1070,59 @@ fn render_editor_fields(ui: &mut egui::Ui, d: &mut Draft, today: NaiveDate, p: &
     ui.label(fonts::kicker_job("REPEAT", p.muted));
     ui.add_space(3.0);
     ui.horizontal(|ui| repeat_input(ui, &mut d.repeat, &mut d.due, today));
+
+    // the focus plan is a timer thing; switching the kind to reminder and saving
+    // drops it (set_focus_plan only writes for pomodoro rows)
+    if !d.reminder {
+        ui.add_space(8.0);
+        ui.label(fonts::kicker_job("FOCUS", p.muted));
+        ui.add_space(3.0);
+        render_focus_plan_rows(ui, d, global, p);
+    }
+}
+
+/// The editor's Rounds and Break rows: the stored plan, or the global values while
+/// the plan is empty. A click on a stepper stores the touched value; untouched
+/// drafts keep whatever was stored, NULL included.
+fn render_focus_plan_rows(ui: &mut egui::Ui, d: &mut Draft, global: Settings, p: &Palette) {
+    let rounds = d.rounds.unwrap_or(global.rounds);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Rounds")
+                .font(fonts::sans(500, 13.5))
+                .color(p.fg),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(up) = render_stepper(
+                ui,
+                p,
+                &rounds.to_string(),
+                rounds > pomodoro::ROUNDS_MIN,
+                rounds < pomodoro::ROUNDS_MAX,
+            ) {
+                d.rounds = Some(if up { rounds + 1 } else { rounds - 1 });
+            }
+        });
+    });
+    let break_secs = d.break_secs.unwrap_or(global.short.as_secs());
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Break")
+                .font(fonts::sans(500, 13.5))
+                .color(p.fg),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(up) = render_stepper(
+                ui,
+                p,
+                &format_duration(break_secs),
+                break_secs > pomodoro::BREAK_SECS_MIN,
+                break_secs < pomodoro::BREAK_SECS_MAX,
+            ) {
+                d.break_secs = Some(step(break_secs, up));
+            }
+        });
+    });
 }
 
 fn render_editor_title_notes(ui: &mut egui::Ui, d: &mut Draft, title_err: bool, p: &Palette) {
@@ -1063,36 +1175,41 @@ fn render_editor_actions(
     err_out: &mut Option<String>,
     p: &Palette,
 ) -> bool {
-        let mut close = false;
-        ui.horizontal(|ui| {
-            if render_primary_btn(ui, "Save", 36.0, 72.0, p).clicked() {
-                if d.title.trim().is_empty() {
-                    d.validation_err = Some(EMPTY_TITLE_ERR.into());
-                } else if d.reminder && (d.due.is_none() || d.time.value().is_none()) {
-                    d.validation_err = Some(INVALID_REMINDER_ERR.into());
-                } else {
-                    *err_out = None;
-                    let time = d.time.value().filter(|_| d.reminder);
-                    let kind = if d.reminder { "reminder" } else { "pomodoro" };
-                    // A kind change runs set_kind first: it settles the row's kind,
-                    // reminder time and fired state per its own doc-comment semantics,
-                    // so update()'s kind-conditional remind_time CASE then writes on
-                    // top of the settled row instead of fighting it. Same kind: only
-                    // update() runs, keeping its own re-arm rule authoritative.
-                    let saved = if kind != if d.original_reminder { "reminder" } else { "pomodoro" }
-                    {
-                        tasks::set_kind(db, d.id, kind, time)
-                            .and_then(|()| tasks::update(db, d.id, &d.title, &d.notes, d.due, time))
+    let mut close = false;
+    ui.horizontal(|ui| {
+        if render_primary_btn(ui, "Save", 36.0, 72.0, p).clicked() {
+            if d.title.trim().is_empty() {
+                d.validation_err = Some(EMPTY_TITLE_ERR.into());
+            } else if d.reminder && (d.due.is_none() || d.time.value().is_none()) {
+                d.validation_err = Some(INVALID_REMINDER_ERR.into());
+            } else {
+                *err_out = None;
+                let time = d.time.value().filter(|_| d.reminder);
+                let kind = if d.reminder { "reminder" } else { "pomodoro" };
+                // A kind change runs set_kind first: it settles the row's kind,
+                // reminder time and fired state per its own doc-comment semantics,
+                // so update()'s kind-conditional remind_time CASE then writes on
+                // top of the settled row instead of fighting it. Same kind: only
+                // update() runs, keeping its own re-arm rule authoritative.
+                let saved = if kind
+                    != if d.original_reminder {
+                        "reminder"
                     } else {
-                        tasks::update(db, d.id, &d.title, &d.notes, d.due, time)
-                    }
-                    .and_then(|()| tasks::set_repeat(db, d.id, repeat_at(d.repeat)));
-                    match saved {
-                        Ok(()) => close = true,
-                        Err(e) => *err_out = Some(format!("cannot save: {e}")),
-                    }
+                        "pomodoro"
+                    } {
+                    tasks::set_kind(db, d.id, kind, time)
+                        .and_then(|()| tasks::update(db, d.id, &d.title, &d.notes, d.due, time))
+                } else {
+                    tasks::update(db, d.id, &d.title, &d.notes, d.due, time)
+                }
+                .and_then(|()| tasks::set_repeat(db, d.id, repeat_at(d.repeat)))
+                .and_then(|()| tasks::set_focus_plan(db, d.id, d.rounds, d.break_secs));
+                match saved {
+                    Ok(()) => close = true,
+                    Err(e) => *err_out = Some(format!("cannot save: {e}")),
                 }
             }
+        }
         if render_secondary_btn(ui, "Cancel", 36.0, p).clicked() {
             close = true;
         }
@@ -1857,7 +1974,7 @@ fn render_calendar_grid(
         });
 }
 
-/// A date button that opens the calendar under it; Clear when the date is optional.
+/// A date button that toggles the calendar under it; Clear when the date is optional.
 fn date_button(
     ui: &mut egui::Ui,
     today: NaiveDate,
@@ -1883,12 +2000,19 @@ fn date_button(
         .min_size(egui::vec2(64.0, 26.0)),
     );
     if button.clicked() {
-        pick.month = Some(
-            due.map(|d| (d.year(), d.month()))
-                .unwrap_or((today.year(), today.month())),
-        );
-        pick.pos = button.rect.left_bottom() + egui::vec2(0.0, 4.0);
-        pick.just_opened = true;
+        // the button owns this popover: a click while it is open toggles it closed,
+        // a click while closed opens it (just_opened keeps that click from
+        // immediately dismissing it as an outside click)
+        if pick.month.is_some() {
+            pick.month = None;
+        } else {
+            pick.month = Some(
+                due.map(|d| (d.year(), d.month()))
+                    .unwrap_or((today.year(), today.month())),
+            );
+            pick.pos = button.rect.left_bottom() + egui::vec2(0.0, 4.0);
+            pick.just_opened = true;
+        }
     }
     if clearable && due.is_some() && ui.small_button("Clear").clicked() {
         *due = None;
@@ -2153,7 +2277,17 @@ mod tests {
     fn the_composer_and_rows_stay_inside_the_window_at_both_sizes() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
         let db = tasks::open_in_memory().unwrap();
-        tasks::add_with(&db, "Ship the release", "pomodoro", "", Some(today), None).unwrap();
+        tasks::add_with(
+            &db,
+            "Ship the release",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         for size in [egui::vec2(550.0, 390.0), egui::vec2(720.0, 560.0)] {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             let ctx = egui::Context::default();
@@ -2186,8 +2320,17 @@ mod tests {
     fn the_editor_kind_toggle_converts_a_timer_to_a_reminder_via_set_kind() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
         let db = tasks::open_in_memory().unwrap();
-        let t = tasks::add_with(&db, "Ship the release", "pomodoro", "", Some(today), None)
-            .unwrap();
+        let t = tasks::add_with(
+            &db,
+            "Ship the release",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
         let ctx = egui::Context::default();
         crate::ui::apply_style(&ctx);
@@ -2197,7 +2340,11 @@ mod tests {
         // open the row's editor
         drop(run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]));
         let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
-        let title_r = texts.iter().find(|(s, _)| s == "Ship the release").unwrap().1;
+        let title_r = texts
+            .iter()
+            .find(|(s, _)| s == "Ship the release")
+            .unwrap()
+            .1;
         drop(run_tab(
             &ctx,
             wide,
@@ -2221,7 +2368,10 @@ mod tests {
         ));
         // switched to Reminder: the TIME field shows for the new kind
         let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
-        assert!(texts.iter().any(|(s, _)| s == "TIME"), "reminder time field appears");
+        assert!(
+            texts.iter().any(|(s, _)| s == "TIME"),
+            "reminder time field appears"
+        );
 
         let save_r = texts.iter().find(|(s, _)| s == "Save").unwrap().1;
         drop(run_tab(
@@ -2240,7 +2390,10 @@ mod tests {
             .find(|row| row.id == t.id)
             .unwrap();
         assert_eq!(saved.kind, "reminder", "the kind change persists");
-        assert_eq!(saved.remind_time, Some(NaiveTime::from_hms_opt(9, 0, 0).unwrap()));
+        assert_eq!(
+            saved.remind_time,
+            Some(NaiveTime::from_hms_opt(9, 0, 0).unwrap())
+        );
         assert_eq!(saved.due, Some(today), "due date untouched by set_kind");
     }
 
@@ -2255,6 +2408,8 @@ mod tests {
             "",
             Some(today),
             Some(NaiveTime::from_hms_opt(9, 0, 0).unwrap()),
+            None,
+            None,
         )
         .unwrap();
         let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
@@ -2265,7 +2420,11 @@ mod tests {
 
         drop(run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]));
         let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
-        let title_r = texts.iter().find(|(s, _)| s == "Ship the release").unwrap().1;
+        let title_r = texts
+            .iter()
+            .find(|(s, _)| s == "Ship the release")
+            .unwrap()
+            .1;
         drop(run_tab(
             &ctx,
             wide,
@@ -2305,14 +2464,27 @@ mod tests {
             .find(|row| row.id == t.id)
             .unwrap();
         assert_eq!(saved.kind, "pomodoro");
-        assert_eq!(saved.remind_time, None, "a timer never carries a reminder time");
+        assert_eq!(
+            saved.remind_time, None,
+            "a timer never carries a reminder time"
+        );
     }
 
     #[test]
     fn saving_after_the_row_vanished_surfaces_the_error() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
         let db = tasks::open_in_memory().unwrap();
-        let t = tasks::add_with(&db, "Doomed edit", "pomodoro", "", Some(today), None).unwrap();
+        let t = tasks::add_with(
+            &db,
+            "Doomed edit",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
         let ctx = egui::Context::default();
         crate::ui::apply_style(&ctx);
@@ -2348,7 +2520,9 @@ mod tests {
             click_events(save_r.center()),
         ));
         assert!(
-            tab.err.as_deref().is_some_and(|e| e.starts_with("cannot save")),
+            tab.err
+                .as_deref()
+                .is_some_and(|e| e.starts_with("cannot save")),
             "the failure is surfaced through the err convention: {:?}",
             tab.err
         );
@@ -2359,7 +2533,17 @@ mod tests {
     fn clicking_row_opens_drawer_when_wide_and_modal_when_compact() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
         let db = tasks::open_in_memory().unwrap();
-        tasks::add_with(&db, "Ship the release", "pomodoro", "", Some(today), None).unwrap();
+        tasks::add_with(
+            &db,
+            "Ship the release",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         // Wide (>= 820 px): clicking row opens right-side drawer.
         let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
@@ -2412,7 +2596,17 @@ mod tests {
     fn active_focus_pause_play_and_checkbox_emit_actions() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
         let db = tasks::open_in_memory().unwrap();
-        let t1 = tasks::add_with(&db, "Write docs", "pomodoro", "", Some(today), None).unwrap();
+        let t1 = tasks::add_with(
+            &db,
+            "Write docs",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         tasks::set_active(&db, Some(t1.id)).unwrap();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 560.0));
         let ctx = egui::Context::default();
@@ -2494,7 +2688,17 @@ mod tests {
     fn virtualized_history_displays_sessions_and_completed_tasks() {
         let today = tasks::today();
         let db = tasks::open_in_memory().unwrap();
-        let t = tasks::add_with(&db, "Finish audit", "pomodoro", "", Some(today), None).unwrap();
+        let t = tasks::add_with(
+            &db,
+            "Finish audit",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let stamp = format!("{}T14:05:00", today);
         tasks::add_session(&db, Some(t.id), &stamp, &stamp, 1500, true).unwrap();
         tasks::set_done_on(&db, t.id, true, today).unwrap();
@@ -2523,6 +2727,8 @@ mod tests {
             "",
             Some(today),
             Some(NaiveTime::from_hms_opt(9, 0, 0).unwrap()),
+            None,
+            None,
         )
         .unwrap();
         // it fired at 15:32, then was marked done
@@ -2551,8 +2757,17 @@ mod tests {
     fn delete_requires_confirmation_only_when_task_has_logged_sessions() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
         let db = tasks::open_in_memory().unwrap();
-        let t_with =
-            tasks::add_with(&db, "With session", "pomodoro", "", Some(today), None).unwrap();
+        let t_with = tasks::add_with(
+            &db,
+            "With session",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         tasks::add_session(
             &db,
             Some(t_with.id),
@@ -2562,8 +2777,17 @@ mod tests {
             true,
         )
         .unwrap();
-        let t_clean =
-            tasks::add_with(&db, "No session", "pomodoro", "", Some(today), None).unwrap();
+        let t_clean = tasks::add_with(
+            &db,
+            "No session",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
         let ctx = egui::Context::default();
@@ -2627,7 +2851,17 @@ mod tests {
     fn virtualized_done_tab_renders_completed_tasks_and_reopens_on_check() {
         let today = tasks::today();
         let db = tasks::open_in_memory().unwrap();
-        let t = tasks::add_with(&db, "Reviewed PR", "pomodoro", "", Some(today), None).unwrap();
+        let t = tasks::add_with(
+            &db,
+            "Reviewed PR",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         tasks::set_done_on(&db, t.id, true, today).unwrap();
 
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 560.0));
@@ -2674,6 +2908,8 @@ mod tests {
             remind_time: None,
             reminded: false,
             reminded_at: None,
+            rounds: None,
+            break_secs: None,
             repeat: None,
         };
         tab.add_pick.month = Some((2026, 12));
@@ -2692,6 +2928,329 @@ mod tests {
         assert!(tab.escape());
         assert!(tab.draft.is_none(), "dialog closed");
         assert!(!tab.escape(), "nothing left to close");
+    }
+
+    #[test]
+    fn the_composer_offers_rounds_and_break_steppers_for_timers_only() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(778.0, 568.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
+        tab.expanded = true;
+
+        let (texts, _) = run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]);
+        assert!(
+            texts.iter().any(|(s, _)| s == "Rounds"),
+            "timer composer shows Rounds"
+        );
+        assert!(
+            texts.iter().any(|(s, _)| s == "Break"),
+            "timer composer shows Break"
+        );
+
+        // reminders are alerts, not focus targets: no plan steppers
+        tab.add_kind = "reminder".into();
+        let (texts, _) = run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]);
+        assert!(
+            !texts.iter().any(|(s, _)| s == "Rounds"),
+            "reminder composer hides Rounds"
+        );
+        assert!(
+            !texts.iter().any(|(s, _)| s == "Break"),
+            "reminder composer hides Break"
+        );
+    }
+
+    #[test]
+    fn the_composer_stores_touched_steppers_and_null_when_untouched() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(778.0, 568.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
+        tab.expanded = true;
+        let find = |texts: &[(String, egui::Rect)], s: &str| {
+            texts.iter().find(|(t, _)| t == s).map(|(_, r)| *r)
+        };
+        let row = |title: &str| {
+            tasks::open_tasks(&db)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.title == title)
+                .unwrap()
+        };
+        let click_add = |tab: &mut TasksTab, title: &str| {
+            tab.add = title.into();
+            let (texts, _) = run_tab(&ctx, screen, tab, &db, today, None, vec![]);
+            let add_r = find(&texts, "Add").unwrap();
+            drop(run_tab(
+                &ctx,
+                screen,
+                tab,
+                &db,
+                today,
+                None,
+                click_events(add_r.center()),
+            ));
+        };
+
+        // untouched steppers store NULL: the new task follows the global settings
+        click_add(&mut tab, "Untouched");
+        let added = row("Untouched");
+        assert_eq!(
+            (added.rounds, added.break_secs),
+            (None, None),
+            "untouched steppers store NULL"
+        );
+
+        // touching the Rounds stepper stores the explicit value
+        tab.add = "Planned".into();
+        let (texts, _) = run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]);
+        let rounds_r = find(&texts, "Rounds").unwrap();
+        let plus = texts
+            .iter()
+            .filter(|(s, r)| s == "+" && (r.center().y - rounds_r.center().y).abs() < 12.0)
+            .map(|(_, r)| *r)
+            .min_by(|a, b| a.left().total_cmp(&b.left()))
+            .unwrap_or_else(|| panic!("Rounds stepper + not drawn"));
+        drop(run_tab(
+            &ctx,
+            screen,
+            &mut tab,
+            &db,
+            today,
+            None,
+            click_events(plus.center()),
+        ));
+        click_add(&mut tab, "Planned");
+        let planned = row("Planned");
+        assert_eq!(planned.rounds, Some(5), "global rounds 4, one click up");
+        assert_eq!(
+            planned.break_secs, None,
+            "the break stepper stayed untouched"
+        );
+    }
+
+    #[test]
+    fn the_editor_saves_a_focus_plan_and_untouched_keeps_the_stored_value() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let t = tasks::add_with(
+            &db,
+            "Ship the release",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
+        let row = |id: i64| {
+            tasks::due_until(&db, today)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == id)
+                .unwrap()
+        };
+        let open_editor = |tab: &mut TasksTab| {
+            drop(run_tab(&ctx, wide, tab, &db, today, None, vec![]));
+            let (texts, _) = run_tab(&ctx, wide, tab, &db, today, None, vec![]);
+            let title_r = texts
+                .iter()
+                .find(|(s, _)| s == "Ship the release")
+                .unwrap()
+                .1;
+            drop(run_tab(
+                &ctx,
+                wide,
+                tab,
+                &db,
+                today,
+                None,
+                click_events(title_r.center()),
+            ));
+        };
+
+        // open the editor, click the Rounds stepper's +, save
+        open_editor(&mut tab);
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let rounds_r = texts.iter().find(|(s, _)| s == "Rounds").unwrap().1;
+        let plus = texts
+            .iter()
+            .filter(|(s, r)| s == "+" && (r.center().y - rounds_r.center().y).abs() < 12.0)
+            .map(|(_, r)| *r)
+            .max_by(|a, b| a.left().total_cmp(&b.left()))
+            .unwrap_or_else(|| panic!("editor Rounds stepper + not drawn"));
+        drop(run_tab(
+            &ctx,
+            wide,
+            &mut tab,
+            &db,
+            today,
+            None,
+            click_events(plus.center()),
+        ));
+        let save_r = texts.iter().find(|(s, _)| s == "Save").unwrap().1;
+        drop(run_tab(
+            &ctx,
+            wide,
+            &mut tab,
+            &db,
+            today,
+            None,
+            click_events(save_r.center()),
+        ));
+        assert!(!tab.is_editor_open(), "save closes the editor");
+        let saved = row(t.id);
+        assert_eq!(saved.rounds, Some(5), "global rounds 4, one click up");
+        assert_eq!(saved.break_secs, None, "untouched break stays NULL");
+
+        // reopening shows the stored override, and saving without touching keeps it
+        open_editor(&mut tab);
+        assert_eq!(
+            tab.draft.as_ref().unwrap().rounds,
+            Some(5),
+            "prefilled with the stored override"
+        );
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let save_r = texts.iter().find(|(s, _)| s == "Save").unwrap().1;
+        drop(run_tab(
+            &ctx,
+            wide,
+            &mut tab,
+            &db,
+            today,
+            None,
+            click_events(save_r.center()),
+        ));
+        let saved = row(t.id);
+        assert_eq!(
+            (saved.rounds, saved.break_secs),
+            (Some(5), None),
+            "untouched keeps the stored plan"
+        );
+    }
+
+    #[test]
+    fn the_date_button_toggles_its_own_calendar_open_and_closed() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        tasks::add_with(
+            &db,
+            "Ship the release",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
+        tab.expanded = true;
+
+        // the undated add button reads "No date", the editor's (due today) reads
+        // "today"; the drawer's own widgets sit right of the drawer's left edge
+        let button_in = |texts: &[(String, egui::Rect)], label: &str| {
+            texts
+                .iter()
+                .find(|(s, r)| {
+                    s == label && (r.left() >= wide.width() - DRAWER_WIDTH) == (label == "today")
+                })
+                .unwrap_or_else(|| panic!("{label} date button not drawn"))
+                .1
+        };
+        let click = |tab: &mut TasksTab, at: egui::Pos2| {
+            drop(run_tab(&ctx, wide, tab, &db, today, None, click_events(at)));
+        };
+
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]));
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let title_r = texts
+            .iter()
+            .find(|(s, _)| s == "Ship the release")
+            .unwrap()
+            .1;
+        click(&mut tab, title_r.center());
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let add = button_in(&texts, "No date").center();
+        let editor = button_in(&texts, "today").center();
+
+        click(&mut tab, add);
+        assert!(tab.add_pick.month.is_some(), "the click opens the calendar");
+
+        // clicking the button that owns the open calendar closes it again
+        click(&mut tab, add);
+        assert!(tab.add_pick.month.is_none(), "a second click closes it");
+
+        // opening again keeps it open past its own frame, then clicking the editor's
+        // date button moves the popover: that click is an outside click for the add
+        // row's calendar, and the editor's opens under its own button
+        click(&mut tab, add);
+        assert!(tab.add_pick.month.is_some());
+        click(&mut tab, editor);
+        assert!(
+            tab.draft.as_ref().is_some_and(|d| d.pick.month.is_some()),
+            "the editor's calendar opens"
+        );
+        assert!(
+            tab.add_pick.month.is_none(),
+            "the add row's was an outside click"
+        );
+
+        // a second click on the same button closes only the calendar it owns
+        click(&mut tab, editor);
+        assert!(
+            tab.draft.as_ref().is_some_and(|d| d.pick.month.is_none()),
+            "a second click closes the editor's calendar"
+        );
+    }
+
+    #[test]
+    fn zz_probe_texts() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(778.0, 568.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
+        tab.expanded = true;
+        tab.add = "Untouched".into();
+        let (texts, _) = run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]);
+        println!(
+            "COMPOSER TEXTS: {:?}",
+            texts.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>()
+        );
+
+        let t =
+            tasks::add_with(&db, "Ship", "pomodoro", "", Some(today), None, None, None).unwrap();
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let ctx2 = egui::Context::default();
+        crate::ui::apply_style(&ctx2);
+        ctx2.style_mut(|s| s.animation_time = 0.0);
+        let mut tab2 = TasksTab::new();
+        tab2.open(&t);
+        let (texts2, _) = run_tab(&ctx2, wide, &mut tab2, &db, today, None, vec![]);
+        println!(
+            "EDITOR TEXTS: {:?}",
+            texts2.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>()
+        );
     }
 
     #[test]
