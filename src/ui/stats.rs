@@ -2508,6 +2508,8 @@ mod tests {
             remind_time: NaiveTime::from_hms_opt(15, 30, 0),
             reminded: false,
             reminded_at: None,
+            rounds: None,
+            break_secs: None,
             repeat: None,
         }];
         let blocks = build_schedule_blocks(today, now, &sessions, &due_today, None);
@@ -2543,6 +2545,8 @@ mod tests {
             remind_time: None,
             reminded: false,
             reminded_at: None,
+            rounds: None,
+            break_secs: None,
             repeat: None,
         };
         let tasks = vec![
@@ -2596,7 +2600,7 @@ mod tests {
     fn seed_both_kinds_done() -> Connection {
         let db = seed_overview_db(); // one done pomodoro already
         let today = d("2026-12-07");
-        let second = tasks::add_with(&db, "Second pomodoro", "pomodoro", "", Some(today), None)
+        let second = tasks::add_with(&db, "Second pomodoro", "pomodoro", "", Some(today), None, None, None)
             .unwrap();
         tasks::set_done_on(&db, second.id, true, today).unwrap();
         let ring = tasks::add_with(
@@ -2606,6 +2610,8 @@ mod tests {
             "",
             Some(today),
             NaiveTime::from_hms_opt(15, 30, 0),
+            None,
+            None,
         )
         .unwrap();
         tasks::set_done_on(&db, ring.id, true, today).unwrap();
@@ -2785,6 +2791,8 @@ mod tests {
             "",
             Some(today),
             None,
+            None,
+            None,
         )
         .unwrap();
         tasks::set_active(&db, Some(t1.id)).unwrap();
@@ -2795,6 +2803,8 @@ mod tests {
             "",
             Some(today),
             NaiveTime::from_hms_opt(15, 30, 0),
+            None,
+            None,
         )
         .unwrap();
         tasks::add_session(
@@ -2807,7 +2817,7 @@ mod tests {
         )
         .unwrap();
         let done_t =
-            tasks::add_with(&db, "Morning standup", "pomodoro", "", Some(today), None).unwrap();
+            tasks::add_with(&db, "Morning standup", "pomodoro", "", Some(today), None, None, None).unwrap();
         tasks::set_done_on(&db, done_t.id, true, today).unwrap();
         db
     }
@@ -2969,6 +2979,8 @@ mod tests {
             "pomodoro",
             "",
             Some(today),
+            None,
+            None,
             None,
         )
         .unwrap();

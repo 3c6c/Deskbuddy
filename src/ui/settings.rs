@@ -223,7 +223,7 @@ fn render_focus_goal_row(ui: &mut egui::Ui, db: &Connection, p: &Palette) {
     });
 }
 
-fn render_stepper(
+pub(crate) fn render_stepper(
     ui: &mut egui::Ui,
     p: &Palette,
     value: &str,
@@ -418,7 +418,7 @@ pub fn step_focus_goal(secs: i64, up: bool) -> i64 {
     next.clamp(FOCUS_GOAL_MIN, FOCUS_GOAL_MAX)
 }
 
-fn format_duration(secs: u64) -> String {
+pub(crate) fn format_duration(secs: u64) -> String {
     if secs.is_multiple_of(60) {
         format!("{} min", secs / 60)
     } else {

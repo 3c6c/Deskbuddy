@@ -159,7 +159,7 @@ impl App {
                 (db, Some(format!("database unavailable: {e}")))
             }
         };
-        let settings = load_pomo_settings(&db);
+        let settings = tasks::load_pomo_settings(&db);
         let theme = ui::theme::ThemeTab::new(&db);
         let theme_id =
             ui::themes::ThemeId::from_key(&tasks::get_setting(&db, "ui_theme").unwrap_or_default());
@@ -1279,18 +1279,6 @@ impl App {
                 }
             }
         }
-    }
-}
-
-fn load_pomo_settings(db: &rusqlite::Connection) -> Settings {
-    let secs = |key: &str, default: i64| {
-        Duration::from_secs(tasks::get_int(db, key, default).max(1) as u64)
-    };
-    Settings {
-        focus: secs("pomo_focus_sec", 1500),
-        short: secs("pomo_short_sec", 300),
-        long: secs("pomo_long_sec", 900),
-        rounds: tasks::get_int(db, "pomo_rounds", 4).max(1) as u32,
     }
 }
 
@@ -2914,6 +2902,8 @@ mod tests {
             "Keep contrast >= 4.5:1",
             Some(today),
             None,
+            None,
+            None,
         )
         .unwrap();
         tasks::set_active(&app.db, Some(active.id)).unwrap();
@@ -2925,6 +2915,8 @@ mod tests {
             "",
             Some(yesterday),
             None,
+            None,
+            None,
         )
         .unwrap();
 
@@ -2935,6 +2927,8 @@ mod tests {
             "",
             Some(today),
             Some(remind_time),
+            None,
+            None,
         )
         .unwrap();
 
@@ -2944,6 +2938,8 @@ mod tests {
             "pomodoro",
             "",
             Some(today),
+            None,
+            None,
             None,
         )
         .unwrap();
