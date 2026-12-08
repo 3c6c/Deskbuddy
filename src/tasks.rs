@@ -154,6 +154,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
     ensure_index(conn);
+    coalesce_history(conn)?;
     Ok(())
 }
 
@@ -238,6 +239,10 @@ pub fn add(conn: &Connection, title: &str, kind: &str) -> rusqlite::Result<Task>
 
 /// A whole task in one write. `time` is kept for reminders only, and a focus plan
 /// (`rounds` / `break_secs`) for timers only — reminders are alerts, not focus targets.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "task creation surface; the plan options stay flat like the rest of the row"
+)]
 pub fn add_with(
     conn: &Connection,
     title: &str,
@@ -491,12 +496,136 @@ pub fn add_session(
             task_id = None;
         }
     }
+    // A task finished inside this session's window means completed work, even
+    // if the phase was stopped right after the mark.
+    let mut completed = completed;
+    if let Some(id) = task_id {
+        let done_at: Option<String> = conn
+            .query_row(
+                "SELECT completed_at FROM tasks WHERE id = ?1 AND status = 'done'",
+                params![id],
+                |r| r.get(0),
+            )
+            .ok();
+        if work_completed_during(started_at, ended_at, done_at.as_deref()) {
+            completed = true;
+        }
+        // consecutive rounds inside the short-break window are one work stint:
+        // extend the previous entry instead of adding another row for the work
+        let prev: Option<(i64, Option<String>)> = conn
+            .query_row(
+                "SELECT id, ended_at FROM sessions WHERE task_id = ?1 ORDER BY ended_at DESC, id DESC LIMIT 1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((prev_id, prev_ended)) = prev {
+            if prev_ended.as_deref().is_some_and(|e| continues_stint(e, started_at)) {
+                conn.execute(
+                    "UPDATE sessions SET ended_at = ?1, seconds = seconds + ?2, completed = ?3 WHERE id = ?4",
+                    params![ended_at, seconds, completed, prev_id],
+                )?;
+                return Ok(());
+            }
+        }
+    }
     conn.execute(
         "INSERT INTO sessions (task_id, started_at, ended_at, seconds, completed) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![task_id, started_at, ended_at, seconds, completed],
     )?;
     Ok(())
+}
+
+/// Two rounds of the same task are one work stint when the second starts
+/// within this many minutes of the first ending — a short break, not a
+/// fresh start.
+const STINT_GAP_MINUTES: i64 = 10;
+
+fn parse_stamp(stamp: &str) -> Option<chrono::NaiveDateTime> {
+    chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M:%S")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M"))
+        .ok()
+}
+
+/// True when the task was finished during the session's window: the entry then
+/// records completed work, not an abandoned attempt. Stamps carry minute
+/// precision, so the task's completion second is compared to the minute it
+/// falls in.
+fn work_completed_during(started_at: &str, ended_at: &str, task_completed_at: Option<&str>) -> bool {
+    let Some(done) = task_completed_at.and_then(parse_stamp) else {
+        return false;
+    };
+    let secs = |t: chrono::NaiveDateTime| t.and_utc().timestamp();
+    // stamps carry minute precision: compare the task's completion minute
+    let done = secs(done) - secs(done) % 60;
+    match (parse_stamp(started_at), parse_stamp(ended_at)) {
+        (Some(start), Some(end)) => secs(start) <= done && done <= secs(end),
+        _ => false,
+    }
+}
+
+/// True when `started_at` continues the previous session of the same task: a
+/// gap inside the short-break window, no overlap.
+fn continues_stint(prev_ended_at: &str, started_at: &str) -> bool {
+    match (parse_stamp(prev_ended_at), parse_stamp(started_at)) {
+        (Some(prev), Some(start)) => {
+            start >= prev && (start - prev).num_minutes() <= STINT_GAP_MINUTES
+        }
+        _ => false,
+    }
+}
+
+/// One-time history cleanup, run at open: consecutive same-task sessions
+/// inside the short-break window become one stint row (earliest start, summed
+/// time, latest round's flag), and a task finished inside a session's window
+/// marks that session completed. Free-focus rows are untouched. Idempotent.
+pub fn coalesce_history(conn: &Connection) -> rusqlite::Result<usize> {
+    let mut merged = 0;
+    let task_ids: Vec<i64> = conn
+        .prepare("SELECT DISTINCT task_id FROM sessions WHERE task_id IS NOT NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in task_ids {
+        let done_at: Option<String> = conn
+            .query_row(
+                "SELECT completed_at FROM tasks WHERE id = ?1 AND status = 'done'",
+                params![id],
+                |r| r.get(0),
+            )
+            .ok();
+        let mut rows: Vec<(i64, String, String, i64, bool)> = conn
+            .prepare("SELECT id, started_at, ended_at, seconds, completed FROM sessions WHERE task_id = ?1 ORDER BY ended_at, id")?
+            .query_map(params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for row in rows.iter_mut() {
+            if !row.4 && work_completed_during(&row.1, &row.2, done_at.as_deref()) {
+                row.4 = true;
+                conn.execute("UPDATE sessions SET completed = 1 WHERE id = ?1", params![row.0])?;
+            }
+        }
+        let mut acc: Option<(i64, String, String, i64, bool)> = None;
+        for row in rows {
+            match &mut acc {
+                None => acc = Some(row),
+                Some(a) if continues_stint(&a.2, &row.1) => {
+                    conn.execute(
+                        "UPDATE sessions SET ended_at = ?1, seconds = seconds + ?2, completed = ?3 WHERE id = ?4",
+                        params![row.2, row.3, row.4, a.0],
+                    )?;
+                    conn.execute("DELETE FROM sessions WHERE id = ?1", params![row.0])?;
+                    a.2 = row.2;
+                    a.3 += row.3;
+                    a.4 = row.4;
+                    merged += 1;
+                }
+                Some(_) => acc = Some(row),
+            }
+        }
+    }
+    Ok(merged)
 }
 
 fn task_exists(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
@@ -1586,6 +1715,123 @@ mod tests {
         .unwrap();
         init(&old).unwrap();
         assert_eq!(get(&old, 1).reminded_at, None, "legacy rows read NULL");
+    }
+
+    #[test]
+    fn work_completed_during_reads_the_task_window() {
+        let f = work_completed_during;
+        assert!(f("2026-12-08T13:38", "2026-12-08T13:44", Some("2026-12-08T13:44:29")),
+            "done at 13:44:29 lands in the 13:44 minute of the session");
+        assert!(!f("2026-12-08T13:38", "2026-12-08T13:44", Some("2026-12-08T22:07:45")),
+            "done much later is not this session's work");
+        assert!(!f("2026-12-08T13:38", "2026-12-08T13:44", None));
+        assert!(!f("garbage", "2026-12-08T13:44", Some("2026-12-08T13:40")));
+    }
+
+    #[test]
+    fn continues_stint_merges_inside_the_short_break_window() {
+        let f = continues_stint;
+        assert!(f("2026-12-08T00:40", "2026-12-08T00:50"), "10 min: a short break");
+        assert!(f("2026-12-08T00:40", "2026-12-08T00:41"));
+        assert!(!f("2026-12-08T00:40", "2026-12-08T00:52"), "12 min: a fresh start");
+        assert!(!f("2026-12-08T00:40", "2026-12-08T00:39"), "overlap is not a continuation");
+        assert!(!f("garbage", "2026-12-08T00:41"));
+    }
+
+    #[test]
+    fn add_session_extends_the_previous_stint_of_the_same_task() {
+        let db = open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        add_with(&db, "Stint", "pomodoro", "", Some(today), None, None, None).unwrap();
+        let id = due_until(&db, today).unwrap()[0].id;
+        add_session(&db, Some(id), "2026-12-08T06:26", "2026-12-08T06:51", 1500, true).unwrap();
+        add_session(&db, Some(id), "2026-12-08T06:57", "2026-12-08T07:22", 1500, true).unwrap();
+        let (n, secs, ended): (i64, i64, String) = db
+            .query_row("SELECT COUNT(*), SUM(seconds), MAX(ended_at) FROM sessions", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(n, 1, "two rounds inside the break window are one stint");
+        assert_eq!(secs, 3000);
+        assert_eq!(ended, "2026-12-08T07:22");
+        add_with(&db, "Other", "pomodoro", "", Some(today), None, None, None).unwrap();
+        let other = due_until(&db, today)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.title == "Other")
+            .unwrap();
+        add_session(&db, Some(other.id), "2026-12-08T08:00", "2026-12-08T08:25", 1500, true).unwrap();
+        let n: i64 = db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2, "a different task starts its own stint");
+    }
+
+    #[test]
+    fn add_session_marks_work_completed_when_the_task_was_finished_inside_it() {
+        let db = open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        add_with(&db, "Micro tasks", "pomodoro", "", Some(today), None, None, None).unwrap();
+        let id = due_until(&db, today).unwrap()[0].id;
+        db.execute(
+            "UPDATE tasks SET status = 'done', completed_at = '2026-12-08T13:44:29' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        add_session(&db, Some(id), "2026-12-08T13:38", "2026-12-08T13:44", 368, false).unwrap();
+        let c: bool = db.query_row("SELECT completed FROM sessions", [], |r| r.get(0)).unwrap();
+        assert!(c, "the work was finished inside the session");
+    }
+
+    #[test]
+    fn coalesce_history_merges_chains_and_is_idempotent() {
+        let db = open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        add_with(&db, "Chain", "pomodoro", "", Some(today), None, None, None).unwrap();
+        let id = due_until(&db, today).unwrap()[0].id;
+        // seeded with raw inserts: this is the legacy data the pass exists for
+        // (add_session already merges on the way in)
+        for (start, end, secs, c) in [
+            ("2026-12-08T06:26", "2026-12-08T06:51", 1500, true),
+            ("2026-12-08T06:57", "2026-12-08T07:22", 1500, true),
+            ("2026-12-08T11:43", "2026-12-08T11:44", 70, false),
+            ("2026-12-08T20:02", "2026-12-08T20:18", 101, false),
+            ("2026-12-08T20:27", "2026-12-08T20:52", 1500, true),
+        ] {
+            db.execute(
+                "INSERT INTO sessions (task_id, started_at, ended_at, seconds, completed) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, start, end, secs, c],
+            )
+            .unwrap();
+        }
+        for (start, end) in [("2026-12-08T21:44", "2026-12-08T21:44"), ("2026-12-08T21:50", "2026-12-08T21:50")] {
+            db.execute(
+                "INSERT INTO sessions (task_id, started_at, ended_at, seconds, completed) \
+                 VALUES (NULL, ?1, ?2, 10, 1)",
+                params![start, end],
+            )
+            .unwrap();
+        }
+        assert_eq!(coalesce_history(&db).unwrap(), 2, "the 6 min pair and the 9+4 min chain");
+        let n: i64 = db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 5, "3 task stints + 2 untouched free-focus rows");
+        assert_eq!(coalesce_history(&db).unwrap(), 0, "idempotent");
+    }
+
+    #[test]
+    fn coalesce_history_stamps_completed_work() {
+        let db = open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        add_with(&db, "Done inside", "pomodoro", "", Some(today), None, None, None).unwrap();
+        let id = due_until(&db, today).unwrap()[0].id;
+        add_session(&db, Some(id), "2026-12-08T13:38", "2026-12-08T13:44", 368, false).unwrap();
+        db.execute(
+            "UPDATE tasks SET status = 'done', completed_at = '2026-12-08T13:44:29' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        assert_eq!(coalesce_history(&db).unwrap(), 0);
+        let c: bool = db.query_row("SELECT completed FROM sessions", [], |r| r.get(0)).unwrap();
+        assert!(c);
     }
 
 }

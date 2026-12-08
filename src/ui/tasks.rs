@@ -2850,23 +2850,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn delete_requires_confirmation_only_when_task_has_logged_sessions() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
-        let db = tasks::open_in_memory().unwrap();
+    /// Two tasks for the delete-confirmation tests: one with a logged session, one clean.
+    fn seed_delete_fixture(db: &Connection, today: NaiveDate) -> (tasks::Task, tasks::Task) {
         let t_with = tasks::add_with(
-            &db,
-            "With session",
-            "pomodoro",
-            "",
-            Some(today),
-            None,
-            None,
-            None,
+            db, "With session", "pomodoro", "", Some(today), None, None, None,
         )
         .unwrap();
         tasks::add_session(
-            &db,
+            db,
             Some(t_with.id),
             "2026-12-05T10:00:00",
             "2026-12-05T10:25:00",
@@ -2875,16 +2866,17 @@ mod tests {
         )
         .unwrap();
         let t_clean = tasks::add_with(
-            &db,
-            "No session",
-            "pomodoro",
-            "",
-            Some(today),
-            None,
-            None,
-            None,
+            db, "No session", "pomodoro", "", Some(today), None, None, None,
         )
         .unwrap();
+        (t_with, t_clean)
+    }
+
+    #[test]
+    fn deleting_a_task_with_logged_sessions_asks_first() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let (t_with, _t_clean) = seed_delete_fixture(&db, today);
 
         let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
         let ctx = egui::Context::default();
@@ -2895,53 +2887,34 @@ mod tests {
         tab.open(&t_with);
         let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
         let del_r = texts.iter().find(|(s, _)| s == "Delete").unwrap().1;
-        drop(run_tab(
-            &ctx,
-            wide,
-            &mut tab,
-            &db,
-            today,
-            None,
-            click_events(del_r.center()),
-        ));
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(del_r.center())));
         let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
         assert!(tab.is_editor_open());
-        assert!(texts
-            .iter()
-            .any(|(s, _)| s == "Delete task & logged sessions?"));
+        assert!(texts.iter().any(|(s, _)| s == "Delete task & logged sessions?"));
         let confirm_r = texts.iter().find(|(s, _)| s == "Confirm Delete").unwrap().1;
-        drop(run_tab(
-            &ctx,
-            wide,
-            &mut tab,
-            &db,
-            today,
-            None,
-            click_events(confirm_r.center()),
-        ));
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(confirm_r.center())));
         assert!(!tab.is_editor_open());
-        assert!(tasks::due_until(&db, today)
-            .unwrap()
-            .iter()
-            .all(|t| t.id != t_with.id));
+        assert!(tasks::due_until(&db, today).unwrap().iter().all(|t| t.id != t_with.id));
+    }
+
+    #[test]
+    fn deleting_a_sessionless_task_deletes_without_asking() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let (_t_with, t_clean) = seed_delete_fixture(&db, today);
+
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
 
         tab.open(&t_clean);
         let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
         let del_r = texts.iter().find(|(s, _)| s == "Delete").unwrap().1;
-        drop(run_tab(
-            &ctx,
-            wide,
-            &mut tab,
-            &db,
-            today,
-            None,
-            click_events(del_r.center()),
-        ));
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(del_r.center())));
         assert!(!tab.is_editor_open());
-        assert!(tasks::due_until(&db, today)
-            .unwrap()
-            .iter()
-            .all(|t| t.id != t_clean.id));
+        assert!(tasks::due_until(&db, today).unwrap().iter().all(|t| t.id != t_clean.id));
     }
 
     #[test]
@@ -3134,49 +3107,24 @@ mod tests {
     }
 
     #[test]
-    fn the_editor_saves_a_focus_plan_and_untouched_keeps_the_stored_value() {
+    fn the_editor_saves_a_focus_plan() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
         let db = tasks::open_in_memory().unwrap();
-        let t = tasks::add_with(
-            &db,
-            "Ship the release",
-            "pomodoro",
-            "",
-            Some(today),
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let t = tasks::add_with(&db, "Ship the release", "pomodoro", "", Some(today), None, None, None)
+            .unwrap();
         let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
         let ctx = egui::Context::default();
         crate::ui::apply_style(&ctx);
         ctx.style_mut(|s| s.animation_time = 0.0);
         let mut tab = TasksTab::new();
         let row = |id: i64| {
-            tasks::due_until(&db, today)
-                .unwrap()
-                .into_iter()
-                .find(|r| r.id == id)
-                .unwrap()
+            tasks::due_until(&db, today).unwrap().into_iter().find(|r| r.id == id).unwrap()
         };
         let open_editor = |tab: &mut TasksTab| {
             drop(run_tab(&ctx, wide, tab, &db, today, None, vec![]));
             let (texts, _) = run_tab(&ctx, wide, tab, &db, today, None, vec![]);
-            let title_r = texts
-                .iter()
-                .find(|(s, _)| s == "Ship the release")
-                .unwrap()
-                .1;
-            drop(run_tab(
-                &ctx,
-                wide,
-                tab,
-                &db,
-                today,
-                None,
-                click_events(title_r.center()),
-            ));
+            let title_r = texts.iter().find(|(s, _)| s == "Ship the release").unwrap().1;
+            drop(run_tab(&ctx, wide, tab, &db, today, None, click_events(title_r.center())));
         };
 
         // open the editor, click the Rounds stepper's +, save
@@ -3189,29 +3137,49 @@ mod tests {
             .map(|(_, r)| *r)
             .max_by(|a, b| a.left().total_cmp(&b.left()))
             .unwrap_or_else(|| panic!("editor Rounds stepper + not drawn"));
-        drop(run_tab(
-            &ctx,
-            wide,
-            &mut tab,
-            &db,
-            today,
-            None,
-            click_events(plus.center()),
-        ));
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(plus.center())));
         let save_r = texts.iter().find(|(s, _)| s == "Save").unwrap().1;
-        drop(run_tab(
-            &ctx,
-            wide,
-            &mut tab,
-            &db,
-            today,
-            None,
-            click_events(save_r.center()),
-        ));
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(save_r.center())));
         assert!(!tab.is_editor_open(), "save closes the editor");
         let saved = row(t.id);
         assert_eq!(saved.rounds, Some(5), "global rounds 4, one click up");
         assert_eq!(saved.break_secs, None, "untouched break stays NULL");
+    }
+
+    #[test]
+    fn reopening_the_editor_keeps_an_untouched_focus_plan() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let t = tasks::add_with(&db, "Ship the release", "pomodoro", "", Some(today), None, None, None)
+            .unwrap();
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
+        let row = |id: i64| {
+            tasks::due_until(&db, today).unwrap().into_iter().find(|r| r.id == id).unwrap()
+        };
+        let open_editor = |tab: &mut TasksTab| {
+            drop(run_tab(&ctx, wide, tab, &db, today, None, vec![]));
+            let (texts, _) = run_tab(&ctx, wide, tab, &db, today, None, vec![]);
+            let title_r = texts.iter().find(|(s, _)| s == "Ship the release").unwrap().1;
+            drop(run_tab(&ctx, wide, tab, &db, today, None, click_events(title_r.center())));
+        };
+
+        // first store an override: open, click the Rounds stepper's +, save
+        open_editor(&mut tab);
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let rounds_r = texts.iter().find(|(s, _)| s == "Rounds").unwrap().1;
+        let plus = texts
+            .iter()
+            .filter(|(s, r)| s == "+" && (r.center().y - rounds_r.center().y).abs() < 12.0)
+            .map(|(_, r)| *r)
+            .max_by(|a, b| a.left().total_cmp(&b.left()))
+            .unwrap_or_else(|| panic!("editor Rounds stepper + not drawn"));
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(plus.center())));
+        let save_r = texts.iter().find(|(s, _)| s == "Save").unwrap().1;
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(save_r.center())));
 
         // reopening shows the stored override, and saving without touching keeps it
         open_editor(&mut tab);
@@ -3222,15 +3190,7 @@ mod tests {
         );
         let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
         let save_r = texts.iter().find(|(s, _)| s == "Save").unwrap().1;
-        drop(run_tab(
-            &ctx,
-            wide,
-            &mut tab,
-            &db,
-            today,
-            None,
-            click_events(save_r.center()),
-        ));
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(save_r.center())));
         let saved = row(t.id);
         assert_eq!(
             (saved.rounds, saved.break_secs),

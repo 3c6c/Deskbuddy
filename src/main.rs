@@ -1294,6 +1294,7 @@ impl App {
                     }
                     self.data_epoch = self.data_epoch.wrapping_add(1);
                     if self.pomo.state() == State::Idle {
+                        self.apply_focus_plan();
                         let events = self.pomo.start();
                         self.handle(events);
                     } else if self.pomo.state() == State::Paused && active_id == Some(id) {
@@ -1862,6 +1863,18 @@ impl App {
         }
     }
 
+    /// Per-task focus plan: when starting from Idle, the active task's rounds and
+    /// break override the global settings; without overrides the globals apply.
+    /// Only ever called from Idle, right before `start`.
+    fn apply_focus_plan(&mut self) {
+        let global = tasks::load_pomo_settings(&self.db);
+        let (rounds, break_secs) = self
+            .active_task()
+            .map_or((None, None), |t| (t.rounds, t.break_secs));
+        self.pomo
+            .set_settings(pomodoro::effective_settings(global, rounds, break_secs));
+    }
+
     fn advance_clock(&mut self, ctx: &egui::Context) -> Vec<Event> {
         let now = Instant::now();
         let mut events = self.pomo.tick(now - self.last_tick);
@@ -1872,7 +1885,10 @@ impl App {
         self.reminders(ctx);
         if self.shared.start_pause.swap(false, Ordering::Relaxed) {
             events.extend(match self.pomo.state() {
-                State::Idle => self.pomo.start(),
+                State::Idle => {
+                    self.apply_focus_plan();
+                    self.pomo.start()
+                }
                 State::Running => {
                     self.pomo.pause();
                     Vec::new()
@@ -2789,6 +2805,50 @@ mod tests {
         let reset = app.pomo.reset();
         app.handle(reset);
         assert!(app.active_phase_started_at.is_none());
+    }
+
+    #[test]
+    fn a_focus_start_uses_the_active_tasks_plan() {
+        let mut app = test_app();
+        let today = tasks::today();
+        let t = tasks::add_with(
+            &app.db,
+            "Planned sprint",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            Some(6),
+            Some(600),
+        )
+        .unwrap();
+        tasks::set_active(&app.db, Some(t.id)).unwrap();
+
+        // the override arms rounds 6 and a 10 min break for this task's focus
+        app.apply_focus_plan();
+        let started = app.pomo.start();
+        app.handle(started);
+        assert_eq!(app.pomo.rounds(), 6);
+        assert_eq!(app.pomo.settings().short, Duration::from_secs(600));
+
+        // a task without a plan follows the globals
+        let plain = tasks::add_with(
+            &app.db,
+            "Plain task",
+            "pomodoro",
+            "",
+            Some(today),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        tasks::set_active(&app.db, Some(plain.id)).unwrap();
+        app.pomo.reset();
+        app.apply_focus_plan();
+        let global = tasks::load_pomo_settings(&app.db);
+        assert_eq!(app.pomo.rounds(), global.rounds);
+        assert_eq!(app.pomo.settings().short, global.short);
     }
 
     #[test]
