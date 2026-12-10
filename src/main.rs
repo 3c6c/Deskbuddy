@@ -111,6 +111,8 @@ struct App {
     /// The focus phase in progress: the task it is credited to, since when, and how many
     /// of its seconds were already logged to an earlier target (switched mid-focus).
     focus: Option<(Option<i64>, String, u32)>,
+    /// The focus minute last written to the crash checkpoint.
+    checkpoint_min: u32,
     /// Whether the focus phase that just ended completed; the next notification says so.
     focus_completed: bool,
     theme_id: ui::themes::ThemeId,
@@ -173,14 +175,7 @@ struct App {
 
 impl App {
     fn new(shared: Arc<Shared>, visible: bool) -> Result<App, String> {
-        let (db, db_error) = match tasks::open(&tasks::db_path()) {
-            Ok(db) => (db, None),
-            Err(e) => {
-                let db = tasks::open_in_memory()
-                    .map_err(|fallback| format!("{e}; and no in-memory fallback: {fallback}"))?;
-                (db, Some(format!("database unavailable: {e}")))
-            }
-        };
+        let (db, db_error) = open_db()?;
         let settings = tasks::load_pomo_settings(&db);
         let theme = ui::theme::ThemeTab::new(&db);
         let theme_id =
@@ -254,6 +249,7 @@ impl App {
             cached_active: None,
             dnd_enabled: true,
             ui_scale_pct: 100,
+            checkpoint_min: 0,
         })
     }
 
@@ -289,6 +285,7 @@ impl App {
                             self.log_session(task, &started, i64::from(seconds), completed);
                         }
                     }
+                    self.clear_focus_checkpoint();
                     if completed {
                         ask = self.open_wrap_up(focus_task);
                         let all_tasks_done =
@@ -1467,6 +1464,37 @@ impl App {
         self.apply_focus_plan();
     }
 
+    /// Once a focus minute: what a crash or logout would otherwise lose (`on_exit` doesn't
+    /// run on SIGTERM), so the next start can log it.
+    fn checkpoint_focus(&mut self) {
+        let Some((task, started, logged)) = &self.focus else {
+            return;
+        };
+        if self.pomo.state() == State::Idle || self.pomo.phase() != Phase::Focus {
+            return;
+        }
+        let elapsed = (self.pomo.total() - self.pomo.remaining()).as_secs() as u32;
+        if elapsed / 60 == self.checkpoint_min {
+            return;
+        }
+        self.checkpoint_min = elapsed / 60;
+        let task = task.map_or(String::new(), |t| t.to_string());
+        let value = format!("{task}|{started}|{}|{}", elapsed.saturating_sub(*logged), tasks::now());
+        if let Err(e) = tasks::set_setting(&self.db, FOCUS_CHECKPOINT_KEY, &value) {
+            self.db_error = Some(format!("focus checkpoint not saved: {e}"));
+        }
+    }
+
+    fn clear_focus_checkpoint(&mut self) {
+        if self.checkpoint_min == 0 {
+            return; // nothing was written for this focus
+        }
+        self.checkpoint_min = 0;
+        if let Err(e) = tasks::set_setting(&self.db, FOCUS_CHECKPOINT_KEY, "") {
+            self.db_error = Some(format!("focus checkpoint not cleared: {e}"));
+        }
+    }
+
     fn handle_tasks_action(&mut self, action: ui::tasks::TasksAction) {
         match action {
             ui::tasks::TasksAction::ToggleFocus(id) => {
@@ -1772,6 +1800,43 @@ fn render_db_error_banner(ctx: &egui::Context, palette: &Palette, err: &str) {
         ],
         egui::Stroke::new(1.0_f32, palette.red),
     );
+}
+
+/// Settings key of the in-progress focus: `task|started|seconds|written_at`.
+const FOCUS_CHECKPOINT_KEY: &str = "focus_checkpoint";
+
+/// The database, or an in-memory one with the banner text saying why; an unfinished
+/// focus from the last run is logged on the way.
+fn open_db() -> Result<(rusqlite::Connection, Option<String>), String> {
+    let (db, db_error) = match tasks::open(&tasks::db_path()) {
+        Ok(db) => (db, None),
+        Err(e) => {
+            let db = tasks::open_in_memory()
+                .map_err(|fallback| format!("{e}; and no in-memory fallback: {fallback}"))?;
+            (db, Some(format!("database unavailable: {e}")))
+        }
+    };
+    let db_error = match recover_focus_checkpoint(&db) {
+        Ok(()) => db_error,
+        Err(e) => db_error.or(Some(format!("unfinished focus not recovered: {e}"))),
+    };
+    Ok((db, db_error))
+}
+
+/// A focus the last run never got to log (killed, logged out, crashed) is logged now as
+/// stopped early, up to its last checkpoint, and the checkpoint cleared.
+fn recover_focus_checkpoint(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let Some(value) = tasks::get_setting(db, FOCUS_CHECKPOINT_KEY).filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    let parts: Vec<&str> = value.split('|').collect();
+    if let [task, started, secs, written] = parts[..] {
+        let secs: u32 = secs.parse().unwrap_or(0);
+        if pomodoro::loggable(false, secs) {
+            tasks::add_session(db, task.parse().ok(), started, written, i64::from(secs), false)?;
+        }
+    }
+    tasks::set_setting(db, FOCUS_CHECKPOINT_KEY, "")
 }
 
 const CHIME: &str = "/usr/share/sounds/freedesktop/stereo/complete.oga";
@@ -2322,6 +2387,7 @@ impl eframe::App for App {
         self.render_shell(ctx, &mut events);
         self.record_secrets();
         self.handle(events);
+        self.checkpoint_focus();
         self.reminder_actions();
         self.wrap_up_actions();
         self.away_check();
@@ -2892,6 +2958,7 @@ mod tests {
             cached_active: None,
             dnd_enabled: true,
             ui_scale_pct: 100,
+            checkpoint_min: 0,
         }
     }
 
@@ -3131,6 +3198,42 @@ mod tests {
         let reset = app.pomo.reset();
         app.handle(reset);
         assert!(app.active_phase_started_at.is_none());
+    }
+
+    #[test]
+    fn a_focus_cut_off_by_a_crash_is_logged_on_the_next_start() {
+        let mut app = test_app();
+        let a = tasks::add(&app.db, "A", "pomodoro").unwrap().id;
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(a));
+        let ev = app.pomo.tick(Duration::from_secs(7 * 60 + 5));
+        app.handle(ev);
+        app.checkpoint_focus();
+        // the process dies here: no FocusEnded, no on_exit
+        recover_focus_checkpoint(&app.db).unwrap();
+        let (secs, done): (i64, i64) = app
+            .db
+            .query_row("SELECT seconds, completed FROM sessions WHERE task_id = ?1", [a], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((secs, done), (425, 0));
+        assert_eq!(tasks::get_setting(&app.db, FOCUS_CHECKPOINT_KEY).as_deref(), Some(""));
+        recover_focus_checkpoint(&app.db).unwrap();
+        let n: i64 = app.db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "recovered once");
+    }
+
+    #[test]
+    fn a_focus_that_ends_normally_leaves_no_checkpoint() {
+        let mut app = test_app();
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(tasks::add(&app.db, "A", "pomodoro").unwrap().id));
+        let total = app.pomo.total();
+        let ev = app.pomo.tick(Duration::from_secs(120));
+        app.handle(ev);
+        app.checkpoint_focus();
+        let ev = app.pomo.tick(total);
+        app.handle(ev);
+        recover_focus_checkpoint(&app.db).unwrap();
+        let n: i64 = app.db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "only the real session, nothing recovered twice");
     }
 
     #[test]
