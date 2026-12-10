@@ -24,6 +24,8 @@ const FOCUS_GOAL_DEFAULT: i64 = 7200;
 pub enum OverviewAction {
     OpenFocus,
     OpenTasks,
+    /// "+1 round" on the timer card: one more round in the cycle under way.
+    ExtendRound,
 }
 
 /// Display mode for the "Your schedule" section (`ui_schedule_mode`).
@@ -181,6 +183,8 @@ pub struct OverviewContext<'a> {
     pub pomo_total: std::time::Duration,
     pub pomo_round: u32,
     pub pomo_rounds: u32,
+    /// A cycle is under way and below the rounds cap: the timer card offers "+1 round".
+    pub pomo_extendable: bool,
     pub active_task_title: Option<&'a str>,
     pub active_phase_started_at: Option<(Phase, NaiveDateTime)>,
     pub buddy_mood_line: Option<&'a str>,
@@ -1148,6 +1152,26 @@ fn render_timer_pill(
         icon_color,
         0.85,
     );
+    // on top of the card's own click area: the later widget wins the click
+    let extend = ctx.pomo_extendable.then(|| {
+        // on the clock's row, clear of the kicker above it
+        let btn = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 72.0, rect.bottom() - 17.0),
+            egui::vec2(70.0, 24.0),
+        );
+        ui.put(
+            btn,
+            egui::Button::new(egui::RichText::new("+1 round").font(fonts::sans(600, 12.0)).color(p.fg))
+                .fill(p.elevated)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .rounding(5.0),
+        )
+        .on_hover_text("One more round in this cycle; nothing starts by itself")
+        .clicked()
+    });
+    if extend == Some(true) {
+        return Some(OverviewAction::ExtendRound);
+    }
     resp.on_hover_text("Open Focus tab")
         .clicked()
         .then_some(OverviewAction::OpenFocus)
@@ -1263,7 +1287,7 @@ fn render_telemetry_streak_col(
     ui.label(fonts::kicker_job("TASK STREAK", p.muted));
     ui.add_space(2.0);
     ui.label(
-        egui::RichText::new(format!("{streak:02} days"))
+        egui::RichText::new(format!("{streak:02} {}", if streak == 1 { "day" } else { "days" }))
             .font(fonts::sans(700, digit_size))
             .color(p.fg),
     );
@@ -1291,7 +1315,7 @@ fn render_telemetry_streak_col(
     ui.add_space(2.0);
     ui.add(
         egui::Label::new(
-            egui::RichText::new(format!("Personal best: {longest} days"))
+            egui::RichText::new(format!("Personal best: {}", plural(longest, "day")))
                 .font(fonts::sans(400, 11.5))
                 .color(p.muted),
         )
@@ -2928,6 +2952,7 @@ mod tests {
             pomo_total: std::time::Duration::from_secs(1500),
             pomo_round: 1,
             pomo_rounds: 4,
+            pomo_extendable: false,
             active_task_title: None,
             active_phase_started_at: None,
             buddy_mood_line: None,
@@ -3112,6 +3137,7 @@ mod tests {
                     pomo_total: std::time::Duration::from_secs(1500),
                     pomo_round: 2,
                     pomo_rounds: 4,
+                    pomo_extendable: false,
                     active_task_title: Some("Write architecture notes"),
                     active_phase_started_at: Some((Phase::Focus, dt("2026-12-07T11:10"))),
                     buddy_mood_line: Some("Locked in."),
@@ -3160,6 +3186,7 @@ mod tests {
             pomo_total: std::time::Duration::from_secs(1500),
             pomo_round: 1,
             pomo_rounds: 4,
+            pomo_extendable: false,
             active_task_title: None,
             active_phase_started_at: None,
             buddy_mood_line: None,

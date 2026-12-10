@@ -812,14 +812,19 @@ impl TasksTab {
     ) {
         let mut close = false;
         let width = drawer_width(ui.ctx().screen_rect().width());
-        let confirm_del = self.draft.as_ref().is_some_and(|d| d.confirm_delete);
-        let reserved_h = if confirm_del { 184.0 } else { 148.0 };
         let panel = egui::SidePanel::right("task-editor-drawer")
             .resizable(false)
             .exact_width(width)
             .frame(egui::Frame::none().fill(p.surface).inner_margin(16.0))
             .show_inside(ui, |ui| {
-                close = self.render_editor_shell(ui, db, today, ui.available_height() - reserved_h, p);
+                // the whole drawer scrolls as one: a fixed-height field box hid Repeat
+                // below its label on a short window
+                egui::ScrollArea::vertical()
+                    .id_salt("task-editor-drawer-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        close = self.render_editor_shell(ui, db, today, f32::INFINITY, p);
+                    });
             });
         let rect = panel.response.rect;
         ui.painter().vline(
@@ -1096,6 +1101,9 @@ fn render_editor_actions(
     err_out: &mut Option<String>,
     p: &Palette,
 ) -> bool {
+    if d.confirm_delete {
+        return render_delete_confirm(ui, db, d, err_out, p);
+    }
     let mut close = false;
     ui.horizontal(|ui| {
         let label = if d.new { "Add task" } else { "Save" };
@@ -1137,47 +1145,54 @@ fn render_editor_actions(
         if render_secondary_btn(ui, "Cancel", 36.0, p).clicked() {
             close = true;
         }
-    });
-    if d.new {
-        return close; // nothing to delete yet
-    }
-    ui.add_space(10.0);
-    ui.painter().hline(
-        ui.available_rect_before_wrap().left()..=ui.available_rect_before_wrap().right(),
-        ui.cursor().top(),
-        egui::Stroke::new(1.0_f32, p.border_subtle),
-    );
-    ui.add_space(10.0);
-    if d.confirm_delete {
-        ui.label(
-            egui::RichText::new("Delete this task? Its focus time stays in your stats.")
-                .font(fonts::sans(500, 12.0))
-                .color(p.red),
-        );
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if render_danger_btn(ui, "Confirm Delete", 32.0, p).clicked() {
-                *err_out = None;
-                if let Err(e) = tasks::delete(db, d.id) {
-                    *err_out = Some(format!("cannot delete: {e}"));
+        // on the Save row, right-aligned: always in view without scrolling
+        if !d.new {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if render_secondary_btn(ui, "Delete", 36.0, p).clicked() {
+                    if tasks::focus_total(db, d.id) > 0 {
+                        d.confirm_delete = true;
+                    } else {
+                        *err_out = None;
+                        if let Err(e) = tasks::delete(db, d.id) {
+                            *err_out = Some(format!("cannot delete: {e}"));
+                        }
+                        close = true;
+                    }
                 }
-                close = true;
-            }
-            if render_secondary_btn(ui, "Back", 32.0, p).clicked() {
-                d.confirm_delete = false;
-            }
-        });
-    } else if render_secondary_btn(ui, "Delete", 32.0, p).clicked() {
-        if tasks::focus_total(db, d.id) > 0 {
-            d.confirm_delete = true;
-        } else {
+            });
+        }
+    });
+    close
+}
+
+/// Takes the place of the Save row while a delete waits for its answer: the buttons sit
+/// where Save was, in view, and the line under them says what is kept.
+fn render_delete_confirm(
+    ui: &mut egui::Ui,
+    db: &Connection,
+    d: &mut Draft,
+    err_out: &mut Option<String>,
+    p: &Palette,
+) -> bool {
+    let mut close = false;
+    ui.horizontal(|ui| {
+        if render_danger_btn(ui, "Confirm Delete", 36.0, p).clicked() {
             *err_out = None;
             if let Err(e) = tasks::delete(db, d.id) {
                 *err_out = Some(format!("cannot delete: {e}"));
             }
             close = true;
         }
-    }
+        if render_secondary_btn(ui, "Back", 36.0, p).clicked() {
+            d.confirm_delete = false;
+        }
+    });
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new("Delete this task? Its focus time stays in your stats.")
+            .font(fonts::sans(500, 12.0))
+            .color(p.red),
+    );
     close
 }
 
@@ -2763,8 +2778,8 @@ mod tests {
         drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(del_r.center())));
         let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
         assert!(tab.is_editor_open());
-        assert!(texts.iter().any(|(s, _)| s == "Delete this task? Its focus time stays in your stats."));
         let confirm_r = texts.iter().find(|(s, _)| s == "Confirm Delete").unwrap().1;
+        assert!(wide.contains_rect(confirm_r), "the answer is in view where Save was");
         drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(confirm_r.center())));
         assert!(!tab.is_editor_open());
         assert!(tasks::due_until(&db, today).unwrap().iter().all(|t| t.id != t_with.id));

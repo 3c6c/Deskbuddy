@@ -1090,7 +1090,7 @@ fn render_controls(
 }
 
 /// Extending makes sense while a cycle is under way: a fresh cycle just has a Start.
-fn can_extend(pomo: &Pomodoro) -> bool {
+pub fn can_extend(pomo: &Pomodoro) -> bool {
     (pomo.state() != State::Idle || pomo.round() > 1) && pomo.rounds() < crate::pomodoro::ROUNDS_MAX
 }
 

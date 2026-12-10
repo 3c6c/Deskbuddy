@@ -2327,6 +2327,7 @@ impl App {
             pomo_total: self.pomo.total(),
             pomo_round: self.pomo.round(),
             pomo_rounds: self.pomo.rounds(),
+            pomo_extendable: ui::pomodoro::can_extend(&self.pomo),
             active_task_title: active_title.as_deref(),
             active_phase_started_at: self.active_phase_started_at,
             buddy_mood_line: None,
@@ -2337,6 +2338,10 @@ impl App {
             match action {
                 ui::stats::OverviewAction::OpenFocus => self.tab = Tab::Pomodoro,
                 ui::stats::OverviewAction::OpenTasks => self.tab = Tab::Tasks,
+                ui::stats::OverviewAction::ExtendRound => {
+                    let task = self.active_task();
+                    ui::pomodoro::extend(&mut self.pomo, &self.db, task.as_ref());
+                }
             }
         }
     }
