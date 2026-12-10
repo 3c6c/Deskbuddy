@@ -137,7 +137,12 @@ fn render_timing_section(ui: &mut egui::Ui, db: &Connection, pomo: &mut Pomodoro
     ui.label(fonts::kicker_job("POMODORO TIMING", p.muted));
     ui.add_space(6.0);
 
-    let current = pomo.settings();
+    // the globals, not the timer's: those may carry the active task's own rounds and break
+    let current = tasks::load_pomo_settings(db);
+    let plan = tasks::active(db)
+        .ok()
+        .flatten()
+        .filter(|t| t.rounds.is_some() || t.break_secs.is_some());
     let mut focus = current.focus.as_secs();
     let mut short = current.short.as_secs();
     let mut long = current.long.as_secs();
@@ -155,6 +160,14 @@ fn render_timing_section(ui: &mut egui::Ui, db: &Connection, pomo: &mut Pomodoro
         ui.add_space(6.0);
         render_focus_goal_row(ui, db, p);
     });
+    if let Some(t) = &plan {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!("“{}” uses its own rounds and break; edit them on the task.", t.title))
+                .font(fonts::sans(400, 11.5))
+                .color(p.muted),
+        );
+    }
 
     let updated = Settings {
         focus: Duration::from_secs(focus),
@@ -163,8 +176,9 @@ fn render_timing_section(ui: &mut egui::Ui, db: &Connection, pomo: &mut Pomodoro
         rounds,
     };
     if updated != current {
-        pomo.set_settings(updated);
         save_pomo_settings(db, current, updated);
+        let (r, b) = plan.map_or((None, None), |t| (t.rounds, t.break_secs));
+        pomo.set_settings(crate::pomodoro::effective_settings(updated, r, b));
     }
 }
 
@@ -575,6 +589,38 @@ mod tests {
             tasks::get_int(&db, FOCUS_GOAL_KEY, FOCUS_GOAL_DEFAULT),
             9000
         );
+    }
+
+    #[test]
+    fn timing_shows_and_edits_the_globals_not_the_active_tasks_plan() {
+        let p = preset(ThemeId::SignalMatte, None);
+        let db = tasks::open_in_memory().unwrap();
+        let t = tasks::add(&db, "Essay", "pomodoro").unwrap();
+        tasks::set_focus_plan(&db, t.id, Some(7), None).unwrap();
+        tasks::set_active(&db, Some(t.id)).unwrap();
+        let mut pomo = Pomodoro::new(crate::pomodoro::effective_settings(Settings::default(), Some(7), None));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| render_timing_section(ui, &db, &mut pomo, &p));
+        });
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|s| s == "4"), "the global rounds show: {texts:?}");
+        assert!(!texts.iter().any(|s| s == "7"), "not the task's own");
+        assert!(texts.iter().any(|s| s.contains("uses its own rounds")));
+        assert_eq!(tasks::get_setting(&db, "pomo_rounds"), None, "nothing saved untouched");
+        assert_eq!(pomo.rounds(), 7, "the running plan is left alone");
     }
 
     #[test]

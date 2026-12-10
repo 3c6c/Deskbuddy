@@ -342,7 +342,7 @@ pub fn recap_text(done: i64, focus_secs: i64, streak: i64, open: i64) -> String 
         parts.push(format!("{} focus", hours(focus_secs)));
     }
     if streak > 0 {
-        parts.push(format!("{streak}-day streak"));
+        parts.push(format!("{streak}-day task streak"));
     }
     parts.push(if open == 0 {
         "all clear".into()
@@ -1260,7 +1260,7 @@ fn render_telemetry_streak_col(
     longest: i64,
     dots: &[(char, bool); 7],
 ) {
-    ui.label(fonts::kicker_job("CURRENT STREAK", p.muted));
+    ui.label(fonts::kicker_job("TASK STREAK", p.muted));
     ui.add_space(2.0);
     ui.label(
         egui::RichText::new(format!("{streak:02} days"))
@@ -2493,11 +2493,11 @@ mod tests {
     fn the_recap_reads_as_one_line() {
         assert_eq!(
             recap_text(4, 6000, 5, 2),
-            "4 tasks done · 1 h 40 m focus · 5-day streak · 2 still open"
+            "4 tasks done · 1 h 40 m focus · 5-day task streak · 2 still open"
         );
         assert_eq!(
             recap_text(1, 0, 1, 0),
-            "1 task done · 1-day streak · all clear"
+            "1 task done · 1-day task streak · all clear"
         );
         assert_eq!(
             recap_text(0, 1500, 0, 3),
@@ -3127,7 +3127,7 @@ mod tests {
                         "text {text:?} at {r:?} overflows {screen:?} horizontally at {size:?} ({sched_mode:?}, {ind:?})"
                     );
                 }
-                for label in ["TASKS COMPLETED", "FOCUSED TODAY", "CURRENT STREAK"] {
+                for label in ["TASKS COMPLETED", "FOCUSED TODAY", "TASK STREAK"] {
                     assert!(
                         texts.iter().any(|(t, _)| t == label),
                         "missing telemetry label {label} at {size:?}"

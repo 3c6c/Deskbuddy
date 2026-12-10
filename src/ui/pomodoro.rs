@@ -120,7 +120,7 @@ pub fn clock(time: Duration) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// "50 min focused today · 2 sessions · 3-day streak"
+/// "50 min focused today · 2 sessions · 3-day focus streak"
 pub fn stats_line(s: Stats) -> String {
     let sessions = if s.sessions == 1 {
         "1 session".to_string()
@@ -128,7 +128,7 @@ pub fn stats_line(s: Stats) -> String {
         format!("{} sessions", s.sessions)
     };
     format!(
-        "{} min focused today · {sessions} · {}-day streak",
+        "{} min focused today · {sessions} · {}-day focus streak",
         s.minutes, s.streak
     )
 }
@@ -1369,7 +1369,7 @@ mod tests {
                 sessions: 2,
                 streak: 3
             }),
-            "50 min focused today · 2 sessions · 3-day streak"
+            "50 min focused today · 2 sessions · 3-day focus streak"
         );
         assert_eq!(
             stats_line(Stats {
@@ -1377,7 +1377,7 @@ mod tests {
                 sessions: 1,
                 streak: 1
             }),
-            "25 min focused today · 1 session · 1-day streak"
+            "25 min focused today · 1 session · 1-day focus streak"
         );
     }
 

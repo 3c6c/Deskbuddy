@@ -51,6 +51,9 @@ pub struct Pomodoro {
     round: u32,
     remaining: Duration,
     total: Duration,
+    /// The last focus ran to zero: the break after it moves the cycle on. A skipped
+    /// focus still gets its break, but the round doesn't count toward the long one.
+    earned: bool,
 }
 
 impl Pomodoro {
@@ -63,6 +66,7 @@ impl Pomodoro {
             round: 1,
             remaining: settings.focus,
             total: settings.focus,
+            earned: false,
         }
     }
 
@@ -153,6 +157,7 @@ impl Pomodoro {
             State::Paused => match self.phase {
                 Phase::Focus => {
                     let mut events = vec![self.focus_ended(false)];
+                    self.earned = false;
                     self.state = State::Running;
                     events.extend(self.begin(phase));
                     events
@@ -222,7 +227,8 @@ impl Pomodoro {
         match self.phase {
             Phase::Focus => {
                 let mut events = vec![self.focus_ended(completed)];
-                let next = if self.settings.rounds > 1 && self.round >= self.settings.rounds {
+                self.earned = completed;
+                let next = if completed && self.settings.rounds > 1 && self.round >= self.settings.rounds {
                     Phase::LongBreak
                 } else {
                     Phase::ShortBreak
@@ -232,8 +238,15 @@ impl Pomodoro {
                 events
             }
             over @ (Phase::ShortBreak | Phase::LongBreak) => {
-                let cycle_done = over == Phase::LongBreak || self.round >= self.settings.rounds;
-                self.go_idle(if cycle_done { 1 } else { self.round + 1 });
+                let round = if over == Phase::LongBreak || (self.earned && self.round >= self.settings.rounds) {
+                    1
+                } else if self.earned {
+                    self.round + 1
+                } else {
+                    self.round // a skipped focus is done again, not counted
+                };
+                self.earned = false;
+                self.go_idle(round);
                 vec![Event::BreakEnded(over)]
             }
         }
@@ -469,6 +482,18 @@ mod tests {
         p.select_phase(Phase::ShortBreak);
         p.set_settings(Settings { focus: mins(50), ..Settings::default() });
         assert_eq!((p.phase(), p.remaining()), (Phase::ShortBreak, mins(5)));
+    }
+
+    #[test]
+    fn skipped_focuses_never_earn_a_long_break() {
+        let mut p = running();
+        for _ in 0..3 {
+            p.tick(mins(1));
+            assert_eq!(p.skip()[1], Event::PhaseStarted(Phase::ShortBreak));
+            p.skip();
+            assert_eq!((p.state(), p.round()), (State::Idle, 1), "the round is done again");
+            p.start();
+        }
     }
 
     #[test]
