@@ -108,8 +108,9 @@ struct App {
     /// Shown in a full-width semantic red banner across all tabs.
     db_error: Option<String>,
     pomo: Pomodoro,
-    /// The focus-target task and the start time of the focus phase in progress.
-    focus: Option<(Option<i64>, String)>,
+    /// The focus phase in progress: the task it is credited to, since when, and how many
+    /// of its seconds were already logged to an earlier target (switched mid-focus).
+    focus: Option<(Option<i64>, String, u32)>,
     /// Whether the focus phase that just ended completed; the next notification says so.
     focus_completed: bool,
     theme_id: ui::themes::ThemeId,
@@ -273,7 +274,7 @@ impl App {
                     // the Focus tab's Start button bypasses the plan; rounds are read at
                     // focus end and breaks start later, so applying it now still counts
                     self.apply_focus_plan();
-                    self.focus = Some((self.active_task().map(|t| t.id), tasks::now()));
+                    self.focus = Some((self.active_task().map(|t| t.id), tasks::now(), 0));
                     self.active_phase_started_at =
                         Some((Phase::Focus, chrono::Local::now().naive_local()));
                     self.buddy
@@ -281,8 +282,9 @@ impl App {
                 }
                 Event::FocusEnded { completed, seconds } => {
                     self.focus_completed = completed;
-                    let focus_task = self.focus.as_ref().and_then(|(task, _)| *task);
-                    if let Some((task, started)) = self.focus.take() {
+                    let focus_task = self.focus.as_ref().and_then(|(task, _, _)| *task);
+                    if let Some((task, started, logged)) = self.focus.take() {
+                        let seconds = seconds.saturating_sub(logged);
                         if pomodoro::loggable(completed, seconds) {
                             self.log_session(task, &started, i64::from(seconds), completed);
                         }
@@ -359,16 +361,23 @@ impl App {
                 self.db_error = Some(format!("reminders not checked: {e}"));
                 Vec::new()
             });
+            // one chime per batch: several missed reminders at startup ring once
+            if !due.is_empty() {
+                self.chime();
+            }
             for t in due {
                 let body = if t.notes.trim().is_empty() {
                     t.title.clone()
                 } else {
                     format!("{} — {}", t.title, t.notes.trim())
                 };
-                self.notify_reminder(t.id, reminder_head(t.remind_at(), self.started), &body);
+                let head = reminder_head(t.remind_at(), self.started);
+                if !self.notify_reminder(t.id, head, &body) {
+                    // no notification daemon tool: say it in the app rather than not at all
+                    self.toasts.push(format!("{head}: {body}"), ui::toast::ToastKind::Info, None);
+                }
                 self.buddy
                     .on_app_event(BuddyAppEvent::ReminderTriggered, Instant::now());
-                self.chime();
                 // unmarked, it would fire again every second
                 if let Err(e) = tasks::mark_reminded(&self.db, t.id) {
                     self.db_error = Some(format!("reminder not marked as fired: {e}"));
@@ -569,7 +578,8 @@ impl App {
     /// A reminder stays up (critical: dunst also shows it through Do Not Disturb) with
     /// Snooze and Done actions; the answer comes back through `Shared`, as it may come
     /// long after.
-    fn notify_reminder(&self, id: i64, head: &str, body: &str) {
+    /// False when the notification could not be shown.
+    fn notify_reminder(&self, id: i64, head: &str, body: &str) -> bool {
         let actions = ["snooze=Snooze 10 min", "done=Done"];
         self.notify_with_actions(head, body, actions, move |shared, _, key| {
             let snoozed = match key {
@@ -580,7 +590,8 @@ impl App {
             if let Ok(mut actions) = shared.reminder_actions.lock() {
                 actions.push((id, snoozed));
             }
-        });
+        })
+        .is_some()
     }
 
     /// The focus notice when a task's planned rounds ran out: Mark done or One more round.
@@ -1435,6 +1446,27 @@ impl App {
         }
     }
 
+    /// A new target picked mid-focus: the time so far goes to the old one, the rest to
+    /// `id`, and `id`'s own plan applies from the next phase on.
+    fn switch_focus_credit(&mut self, id: i64) {
+        if self.pomo.state() == State::Idle || self.pomo.phase() != Phase::Focus {
+            return;
+        }
+        let elapsed = (self.pomo.total() - self.pomo.remaining()).as_secs() as u32;
+        let Some((task, started, logged)) = self.focus.take() else {
+            return;
+        };
+        let part = elapsed.saturating_sub(logged);
+        if pomodoro::loggable(false, part) {
+            self.log_session(task, &started, i64::from(part), false);
+            self.focus = Some((Some(id), tasks::now(), elapsed));
+        } else {
+            // under a minute on the old target: not worth a row, the new one gets it
+            self.focus = Some((Some(id), started, logged));
+        }
+        self.apply_focus_plan();
+    }
+
     fn handle_tasks_action(&mut self, action: ui::tasks::TasksAction) {
         match action {
             ui::tasks::TasksAction::ToggleFocus(id) => {
@@ -1447,6 +1479,9 @@ impl App {
                         return;
                     }
                     self.data_epoch = self.data_epoch.wrapping_add(1);
+                    if active_id != Some(id) {
+                        self.switch_focus_credit(id);
+                    }
                     if self.pomo.state() == State::Idle {
                         self.apply_focus_plan();
                         let events = self.pomo.start();
@@ -3096,6 +3131,28 @@ mod tests {
         let reset = app.pomo.reset();
         app.handle(reset);
         assert!(app.active_phase_started_at.is_none());
+    }
+
+    #[test]
+    fn switching_the_target_mid_focus_splits_the_credit() {
+        let mut app = test_app();
+        let a = tasks::add(&app.db, "A", "pomodoro").unwrap().id;
+        let b = tasks::add(&app.db, "B", "pomodoro").unwrap().id;
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(a));
+        let total = app.pomo.total();
+        let ev = app.pomo.tick(Duration::from_secs(600));
+        app.handle(ev);
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(b));
+        assert_eq!(app.pomo.state(), State::Running, "the focus keeps running");
+        let ev = app.pomo.tick(total - Duration::from_secs(600));
+        app.handle(ev);
+        let secs = |id| -> i64 {
+            app.db
+                .query_row("SELECT COALESCE(SUM(seconds), 0) FROM sessions WHERE task_id = ?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!((secs(a), secs(b)), (600, total.as_secs() as i64 - 600));
+        assert_eq!(tasks::focus_total(&app.db, b), total.as_secs() as i64 - 600, "B's part completed");
     }
 
     #[test]

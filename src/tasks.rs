@@ -535,7 +535,7 @@ pub fn add_session(
             )
             .ok();
         if let Some((prev_id, prev_ended)) = prev {
-            if prev_ended.as_deref().is_some_and(|e| continues_stint(e, started_at)) {
+            if prev_ended.as_deref().is_some_and(|e| continues_stint(e, started_at, stint_gap_minutes(conn, id))) {
                 // completed when any round was: a stopped last round must not take back
                 // the credit of the finished ones
                 conn.execute(
@@ -554,10 +554,17 @@ pub fn add_session(
     Ok(())
 }
 
-/// Two rounds of the same task are one work stint when the second starts
-/// within this many minutes of the first ending — a short break, not a
-/// fresh start.
-const STINT_GAP_MINUTES: i64 = 10;
+/// Two rounds of the same task are one work stint when the second starts within the
+/// task's short break plus five minutes' grace (ten at least) of the first ending: a
+/// break, not a fresh start.
+fn stint_gap_minutes(conn: &Connection, task_id: i64) -> i64 {
+    let own: Option<i64> = conn
+        .query_row("SELECT break_sec FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
+        .ok()
+        .flatten();
+    let short = own.unwrap_or_else(|| get_int(conn, "pomo_short_sec", 300));
+    (short / 60 + 5).max(10)
+}
 
 fn parse_stamp(stamp: &str) -> Option<chrono::NaiveDateTime> {
     chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M:%S")
@@ -584,10 +591,10 @@ fn work_completed_during(started_at: &str, ended_at: &str, task_completed_at: Op
 
 /// True when `started_at` continues the previous session of the same task: a
 /// gap inside the short-break window, no overlap.
-fn continues_stint(prev_ended_at: &str, started_at: &str) -> bool {
+fn continues_stint(prev_ended_at: &str, started_at: &str, gap_minutes: i64) -> bool {
     match (parse_stamp(prev_ended_at), parse_stamp(started_at)) {
         (Some(prev), Some(start)) => {
-            start >= prev && (start - prev).num_minutes() <= STINT_GAP_MINUTES
+            start >= prev && (start - prev).num_minutes() <= gap_minutes
         }
         _ => false,
     }
@@ -612,6 +619,7 @@ fn coalesce_history_in(conn: &Connection) -> rusqlite::Result<usize> {
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for id in task_ids {
+        let gap = stint_gap_minutes(conn, id);
         let done_at: Option<String> = conn
             .query_row(
                 "SELECT completed_at FROM tasks WHERE id = ?1 AND status = 'done'",
@@ -635,7 +643,7 @@ fn coalesce_history_in(conn: &Connection) -> rusqlite::Result<usize> {
         for row in rows {
             match &mut acc {
                 None => acc = Some(row),
-                Some(a) if continues_stint(&a.2, &row.1) => {
+                Some(a) if continues_stint(&a.2, &row.1, gap) => {
                     conn.execute(
                         "UPDATE sessions SET ended_at = ?1, seconds = seconds + ?2, completed = MAX(completed, ?3) WHERE id = ?4",
                         params![row.2, row.3, row.4, a.0],
@@ -1819,12 +1827,23 @@ mod tests {
 
     #[test]
     fn continues_stint_merges_inside_the_short_break_window() {
-        let f = continues_stint;
+        let f = |a, b| continues_stint(a, b, 10);
         assert!(f("2026-12-08T00:40", "2026-12-08T00:50"), "10 min: a short break");
         assert!(f("2026-12-08T00:40", "2026-12-08T00:41"));
         assert!(!f("2026-12-08T00:40", "2026-12-08T00:52"), "12 min: a fresh start");
         assert!(!f("2026-12-08T00:40", "2026-12-08T00:39"), "overlap is not a continuation");
         assert!(!f("garbage", "2026-12-08T00:41"));
+    }
+
+    #[test]
+    fn the_stint_window_follows_the_break_length() {
+        let db = open_in_memory().unwrap();
+        let id = add(&db, "a", "pomodoro").unwrap().id;
+        assert_eq!(stint_gap_minutes(&db, id), 10, "5 min default break: the floor");
+        set_setting(&db, "pomo_short_sec", "900").unwrap();
+        assert_eq!(stint_gap_minutes(&db, id), 20, "a 15 min break plus grace");
+        set_focus_plan(&db, id, None, Some(1800)).unwrap();
+        assert_eq!(stint_gap_minutes(&db, id), 35, "the task's own break wins");
     }
 
     #[test]
