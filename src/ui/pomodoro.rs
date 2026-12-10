@@ -551,7 +551,8 @@ fn render_cycle_row(ui: &mut egui::Ui, pomo: &Pomodoro, p: &Palette) {
     let dots_w = dot_step * rounds as f32;
     let sep = 10.0_f32;
     let total_w = text_w + sep + dots_w;
-    let ended = if pomo.phase() == Phase::Focus {
+    // a break after a skipped focus doesn't fill its round: that round is done again
+    let ended = if pomo.phase() == Phase::Focus || !pomo.earned() {
         pomo.round().saturating_sub(1)
     } else {
         pomo.round()

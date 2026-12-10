@@ -97,6 +97,11 @@ impl Pomodoro {
         self.settings.rounds
     }
 
+    /// The last focus ran to zero, so the break under way moves the cycle on.
+    pub fn earned(&self) -> bool {
+        self.earned
+    }
+
     pub fn settings(&self) -> Settings {
         self.settings
     }
