@@ -51,6 +51,9 @@ pub struct Pomodoro {
     round: u32,
     remaining: Duration,
     total: Duration,
+    /// The last focus ran to zero: the break after it moves the cycle on. A skipped
+    /// focus still gets its break, but the round doesn't count toward the long one.
+    earned: bool,
 }
 
 impl Pomodoro {
@@ -63,6 +66,7 @@ impl Pomodoro {
             round: 1,
             remaining: settings.focus,
             total: settings.focus,
+            earned: false,
         }
     }
 
@@ -91,6 +95,11 @@ impl Pomodoro {
 
     pub fn rounds(&self) -> u32 {
         self.settings.rounds
+    }
+
+    /// The last focus ran to zero, so the break under way moves the cycle on.
+    pub fn earned(&self) -> bool {
+        self.earned
     }
 
     pub fn settings(&self) -> Settings {
@@ -153,6 +162,7 @@ impl Pomodoro {
             State::Paused => match self.phase {
                 Phase::Focus => {
                     let mut events = vec![self.focus_ended(false)];
+                    self.earned = false;
                     self.state = State::Running;
                     events.extend(self.begin(phase));
                     events
@@ -191,12 +201,18 @@ impl Pomodoro {
         events
     }
 
+    /// One more round in the cycle in progress, up to [`ROUNDS_MAX`]; nothing starts.
+    /// After a long break the cycle goes on to that round instead of starting over.
+    pub fn extend(&mut self) {
+        self.settings.rounds = (self.settings.rounds + 1).min(ROUNDS_MAX);
+    }
+
     /// Durations apply to phases started from now on; `rounds` is read when a focus ends.
     pub fn set_settings(&mut self, s: Settings) {
         self.settings = sane(s);
         if self.state == State::Idle {
-            self.remaining = self.settings.focus;
-            self.total = self.remaining;
+            // re-arm what is armed: an idle break picked by hand stays a break
+            self.arm(self.phase);
         }
     }
 
@@ -222,7 +238,8 @@ impl Pomodoro {
         match self.phase {
             Phase::Focus => {
                 let mut events = vec![self.focus_ended(completed)];
-                let next = if self.settings.rounds > 1 && self.round >= self.settings.rounds {
+                self.earned = completed;
+                let next = if completed && self.settings.rounds > 1 && self.round >= self.settings.rounds {
                     Phase::LongBreak
                 } else {
                     Phase::ShortBreak
@@ -232,7 +249,15 @@ impl Pomodoro {
                 events
             }
             over @ (Phase::ShortBreak | Phase::LongBreak) => {
-                self.go_idle(if over == Phase::LongBreak { 1 } else { self.round + 1 });
+                let round = if self.earned && self.round < self.settings.rounds {
+                    self.round + 1 // extended during a long break included
+                } else if self.earned || over == Phase::LongBreak {
+                    1
+                } else {
+                    self.round // a skipped focus is done again, not counted
+                };
+                self.earned = false;
+                self.go_idle(round);
                 vec![Event::BreakEnded(over)]
             }
         }
@@ -451,6 +476,55 @@ mod tests {
         p.tick(mins(25));
         assert_eq!(p.skip(), vec![Event::BreakEnded(Phase::ShortBreak)]);
         assert_eq!((p.state(), p.round()), (State::Idle, 2));
+    }
+
+    #[test]
+    fn a_single_round_plan_starts_over_at_round_one() {
+        let mut p = Pomodoro::new(Settings { rounds: 1, ..Settings::default() });
+        p.start();
+        p.tick(mins(25));
+        assert_eq!(p.skip(), vec![Event::BreakEnded(Phase::ShortBreak)]);
+        assert_eq!(p.round(), 1);
+    }
+
+    #[test]
+    fn new_settings_keep_an_idle_break_armed() {
+        let mut p = Pomodoro::new(Settings::default());
+        p.select_phase(Phase::ShortBreak);
+        p.set_settings(Settings { focus: mins(50), ..Settings::default() });
+        assert_eq!((p.phase(), p.remaining()), (Phase::ShortBreak, mins(5)));
+    }
+
+    #[test]
+    fn extending_during_the_long_break_goes_on_to_the_extra_round() {
+        let mut p = running();
+        p.tick(mins(25));
+        p.tick(mins(5));
+        p.start();
+        p.tick(mins(25));
+        assert_eq!(p.phase(), Phase::LongBreak);
+        p.extend();
+        assert!(p.tick(mins(15)).contains(&Event::BreakEnded(Phase::LongBreak)));
+        assert_eq!((p.state(), p.round(), p.rounds()), (State::Idle, 3, 3), "idle, not started");
+    }
+
+    #[test]
+    fn extending_stops_at_the_rounds_cap() {
+        let mut p = Pomodoro::new(Settings { rounds: ROUNDS_MAX, ..Settings::default() });
+        p.extend();
+        assert_eq!(p.rounds(), ROUNDS_MAX);
+    }
+
+    #[test]
+    fn skipped_focuses_never_earn_a_long_break() {
+        let mut p = running();
+        for _ in 0..3 {
+            p.tick(mins(1));
+            assert_eq!(p.skip()[1], Event::PhaseStarted(Phase::ShortBreak));
+            p.skip();
+            assert_eq!((p.state(), p.round()), (State::Idle, 1), "the round is done again");
+            p.start();
+        }
     }
 
     #[test]

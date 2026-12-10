@@ -120,7 +120,7 @@ pub fn clock(time: Duration) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// "50 min focused today · 2 sessions · 3-day streak"
+/// "50 min focused today · 2 sessions · 3-day focus streak"
 pub fn stats_line(s: Stats) -> String {
     let sessions = if s.sessions == 1 {
         "1 session".to_string()
@@ -128,7 +128,7 @@ pub fn stats_line(s: Stats) -> String {
         format!("{} sessions", s.sessions)
     };
     format!(
-        "{} min focused today · {sessions} · {}-day streak",
+        "{} min focused today · {sessions} · {}-day focus streak",
         s.minutes, s.streak
     )
 }
@@ -148,6 +148,16 @@ pub fn step(secs: u64, up: bool) -> u64 {
         secs.saturating_sub(10)
     };
     next.clamp(10, 7200)
+}
+
+/// The answer to "is the task done?" after its planned rounds ran out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WrapUp {
+    Done,
+    /// One more round on the task, after the break: nothing starts by itself.
+    OneMore,
+    /// Not now: leave the task open and stop asking.
+    Dismiss,
 }
 
 /// Focus tab state: lazily loads and caches the selected display mode.
@@ -203,6 +213,10 @@ impl PomodoroTab {
                 render_phase_pills(ui, pomo, palette, events);
                 ui.add_space(if compact { 4.0 } else { 6.0 });
                 render_cycle_row(ui, pomo, palette);
+                if pomo.state() == State::Idle && pomo.phase() == Phase::Focus {
+                    ui.add_space(gap);
+                    render_length_row(ui, pomo, db, palette);
+                }
                 ui.add_space(gap);
                 render_timer_hero(ui, pomo, palette, mode, view_h, compact);
                 ui.add_space(gap);
@@ -212,11 +226,60 @@ impl PomodoroTab {
                     render_target_picker(ui, db, open, active.as_ref(), palette);
                 }
                 ui.add_space(if compact { 6.0 } else { 12.0 });
-                render_controls(ui, pomo, palette, events);
+                let active = self.picker.as_ref().and_then(|(_, _, a)| a.as_ref());
+                render_controls(ui, pomo, db, active, palette, events);
                 ui.add_space(if compact { 5.0 } else { 8.0 });
                 render_stats_footer(ui, palette, stats);
             });
     }
+}
+
+/// "Rounds done for <task>. Finished?" with Mark done, One more round, and Not now.
+pub fn render_wrap_up(ui: &mut egui::Ui, p: &Palette, title: &str) -> Option<WrapUp> {
+    let mut pick = None;
+    egui::Frame::none()
+        .fill(p.surface.lerp_to_gamma(p.accent, 0.10))
+        .stroke(egui::Stroke::new(1.0_f32, p.accent))
+        .rounding(6.0)
+        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Rounds done for “{title}”. Finished?"))
+                        .font(fonts::sans(500, 12.5))
+                        .color(p.fg),
+                );
+                for (label, answer, primary) in [
+                    ("Mark done", WrapUp::Done, true),
+                    ("One more round", WrapUp::OneMore, false),
+                    ("Not now", WrapUp::Dismiss, false),
+                ] {
+                    let (fill, color) = if primary {
+                        (p.accent, p.on_accent)
+                    } else {
+                        (p.surface, p.fg)
+                    };
+                    let resp = ui.add(
+                        egui::Button::new(
+                            egui::RichText::new(label)
+                                .font(fonts::sans(600, 11.5))
+                                .color(color),
+                        )
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                        .rounding(5.0)
+                        .min_size(egui::vec2(0.0, 22.0)),
+                    );
+                    if resp.has_focus() {
+                        focus_ring(ui.painter(), resp.rect, 5.0, p.accent);
+                    }
+                    if resp.clicked() {
+                        pick = Some(answer);
+                    }
+                }
+            });
+        });
+    pick
 }
 
 fn save_mode(db: &Connection, mode: FocusDisplayMode) {
@@ -393,6 +456,92 @@ fn render_phase_pills(
     });
 }
 
+/// One-click focus lengths, in minutes, offered on the Focus tab.
+const FOCUS_PRESETS: [u64; 4] = [15, 25, 45, 60];
+
+/// The focus length picked from a preset chip (`Some(minutes)`) or the −/+ stepper
+/// (`None` with `up`): the new length in seconds.
+fn picked_length(current: u64, preset: Option<u64>, up: bool) -> u64 {
+    preset.map_or_else(|| step(current, up), |m| m * 60)
+}
+
+/// Focus length chips and a −/+ stepper, shown only while idle on Focus. The pick is
+/// saved as the global focus length: starting re-reads it from the database.
+fn render_length_row(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection, p: &Palette) {
+    let current = pomo.settings().focus.as_secs();
+    let mut items: Vec<(String, Option<u64>, bool, &str)> = FOCUS_PRESETS
+        .iter()
+        .map(|&m| {
+            (
+                format!("{m} min"),
+                Some(m),
+                current == m * 60,
+                "Focus for this long",
+            )
+        })
+        .collect();
+    items.push(("−".to_owned(), None, false, "Shorter focus"));
+    items.push(("+".to_owned(), None, true, "Longer focus"));
+    let font = fonts::sans(500, 11.5);
+    let (pad_x, gap) = (9.0_f32, 4.0_f32);
+    let widths: Vec<f32> = items
+        .iter()
+        .map(|(label, ..)| {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.clone(), font.clone(), p.fg);
+            galley.size().x + pad_x * 2.0
+        })
+        .collect();
+    let total_w = widths.iter().sum::<f32>() + gap * (items.len() as f32 - 1.0);
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.add_space(((ui.available_width() - total_w) * 0.5).max(0.0));
+        for ((label, preset, flag, tip), w) in items.into_iter().zip(widths) {
+            // for a preset `flag` means selected; for the stepper it means "up"
+            let selected = preset.is_some() && flag;
+            let (fill, stroke, color) = if selected {
+                (
+                    p.surface.lerp_to_gamma(p.accent, 0.16),
+                    egui::Stroke::new(1.0_f32, p.accent),
+                    p.fg,
+                )
+            } else {
+                (
+                    p.surface,
+                    egui::Stroke::new(1.0_f32, p.border_subtle),
+                    p.muted,
+                )
+            };
+            let resp = ui
+                .add(
+                    egui::Button::new(egui::RichText::new(label).font(font.clone()).color(color))
+                        .fill(fill)
+                        .stroke(stroke)
+                        .rounding(5.0)
+                        .min_size(egui::vec2(w, 22.0)),
+                )
+                .on_hover_text(tip);
+            if resp.has_focus() {
+                focus_ring(ui.painter(), resp.rect, 5.0, p.accent);
+            }
+            if resp.clicked() {
+                picked = Some(picked_length(current, preset, flag));
+            }
+        }
+    });
+    if let Some(secs) = picked.filter(|&s| s != current) {
+        pomo.set_settings(crate::pomodoro::Settings {
+            focus: Duration::from_secs(secs),
+            ..pomo.settings()
+        });
+        if let Err(err) = tasks::set_setting(db, "pomo_focus_sec", &secs.to_string()) {
+            eprintln!("deskbuddy: failed to save setting pomo_focus_sec: {err}");
+        }
+    }
+}
+
 fn render_cycle_row(ui: &mut egui::Ui, pomo: &Pomodoro, p: &Palette) {
     let label = format!("ROUND {} OF {}", pomo.round(), pomo.rounds());
     let galley = ui.painter().layout_job(fonts::kicker_job(&label, p.muted));
@@ -402,7 +551,8 @@ fn render_cycle_row(ui: &mut egui::Ui, pomo: &Pomodoro, p: &Palette) {
     let dots_w = dot_step * rounds as f32;
     let sep = 10.0_f32;
     let total_w = text_w + sep + dots_w;
-    let ended = if pomo.phase() == Phase::Focus {
+    // a break after a skipped focus doesn't fill its round: that round is done again
+    let ended = if pomo.phase() == Phase::Focus || !pomo.earned() {
         pomo.round().saturating_sub(1)
     } else {
         pomo.round()
@@ -787,7 +937,7 @@ fn render_progress_meter(ui: &mut egui::Ui, pomo: &Pomodoro, p: &Palette) {
     };
     let left_pad = ((avail - meter_w) * 0.5).max(0.0);
     let kicker = fonts::kicker_job(
-        &format!("TIME REMAINING · {}%", metrics.remaining_pct),
+        &format!("ELAPSED · {}%", 100 - metrics.remaining_pct), // the bars fill as time passes
         p.muted,
     );
 
@@ -843,7 +993,7 @@ fn render_target_picker(
 ) {
     let selected_text = match active {
         Some(t) => format!("Working on: {}", t.title),
-        None => "Free focus (no task)".to_owned(),
+        None => "Free focus (no task) — pick a task".to_owned(),
     };
     let avail = ui.available_width();
     let picker_w = avail.clamp(220.0, 380.0).min(avail);
@@ -884,16 +1034,27 @@ fn set_active_task(db: &Connection, id: Option<i64>) {
     }
 }
 
-fn render_controls(ui: &mut egui::Ui, pomo: &mut Pomodoro, p: &Palette, events: &mut Vec<Event>) {
+fn render_controls(
+    ui: &mut egui::Ui,
+    pomo: &mut Pomodoro,
+    db: &Connection,
+    active: Option<&tasks::Task>,
+    p: &Palette,
+    events: &mut Vec<Event>,
+) {
     let idle = pomo.state() == State::Idle;
+    let extendable = can_extend(pomo);
     let cta_w = 136.0_f32;
     let sec_w = 76.0_f32;
     let gap = 8.0_f32;
-    let total_w = if idle {
+    let mut total_w = if idle {
         cta_w
     } else {
         cta_w + gap * 2.0 + sec_w * 2.0
     };
+    if extendable {
+        total_w += gap + sec_w;
+    }
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -923,7 +1084,26 @@ fn render_controls(ui: &mut egui::Ui, pomo: &mut Pomodoro, p: &Palette, events: 
                 events.extend(pomo.reset());
             }
         }
+        if extendable && render_secondary_button(ui, p, "+1 round", sec_w).clicked() {
+            extend(pomo, db, active);
+        }
     });
+}
+
+/// Extending makes sense while a cycle is under way: a fresh cycle just has a Start.
+pub fn can_extend(pomo: &Pomodoro) -> bool {
+    (pomo.state() != State::Idle || pomo.round() > 1) && pomo.rounds() < crate::pomodoro::ROUNDS_MAX
+}
+
+/// One more round for the cycle in progress; on a task, its plan keeps the extra round
+/// so the app re-applying the plan doesn't take it back. Nothing starts by itself.
+pub fn extend(pomo: &mut Pomodoro, db: &Connection, active: Option<&tasks::Task>) {
+    pomo.extend();
+    if let Some(t) = active {
+        if let Err(err) = tasks::set_focus_plan(db, t.id, Some(pomo.rounds()), t.break_secs) {
+            eprintln!("deskbuddy: failed to save the extra round: {err}");
+        }
+    }
 }
 
 fn render_cta_button(ui: &mut egui::Ui, p: &Palette, label: &str, width: f32) -> egui::Response {
@@ -1186,6 +1366,13 @@ mod tests {
     }
 
     #[test]
+    fn length_row_picks_presets_and_steps_by_a_minute() {
+        assert_eq!(picked_length(1500, Some(45), false), 2700);
+        assert_eq!(picked_length(1500, None, true), 1560);
+        assert_eq!(picked_length(1500, None, false), 1440);
+    }
+
+    #[test]
     fn clock_shows_minutes_and_zero_padded_seconds() {
         assert_eq!(clock(Duration::ZERO), "0:00");
         assert_eq!(clock(Duration::from_secs(59)), "0:59");
@@ -1214,7 +1401,7 @@ mod tests {
                 sessions: 2,
                 streak: 3
             }),
-            "50 min focused today · 2 sessions · 3-day streak"
+            "50 min focused today · 2 sessions · 3-day focus streak"
         );
         assert_eq!(
             stats_line(Stats {
@@ -1222,7 +1409,7 @@ mod tests {
                 sessions: 1,
                 streak: 1
             }),
-            "25 min focused today · 1 session · 1-day streak"
+            "25 min focused today · 1 session · 1-day focus streak"
         );
     }
 

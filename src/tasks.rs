@@ -119,7 +119,8 @@ CREATE TABLE IF NOT EXISTS tasks(
     break_sec INTEGER,
     created_at TEXT,
     completed_at TEXT,
-    sort_order INTEGER DEFAULT 0);
+    sort_order INTEGER DEFAULT 0,
+    spawned_from INTEGER);
 CREATE TABLE IF NOT EXISTS sessions(
     id INTEGER PRIMARY KEY,
     task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
@@ -148,6 +149,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         ("repeat", "repeat TEXT"),
         ("rounds", "rounds INTEGER"),
         ("break_sec", "break_sec INTEGER"),
+        ("spawned_from", "spawned_from INTEGER"),
     ] {
         if !columns.iter().any(|c| c == name) {
             conn.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {ddl};"))?;
@@ -335,28 +337,41 @@ pub fn set_done(conn: &Connection, id: i64, done: bool) -> rusqlite::Result<()> 
     set_done_on(conn, id, done, today())
 }
 
-/// Done or reopened; finishing a repeating task also makes the next one — unless an open
-/// one like it is already there (finishing, reopening and finishing again).
+/// Done or reopened, in one transaction. Finishing a repeating task also makes the next
+/// one, unless the one it made before is still open (finishing, reopening and finishing
+/// again). Reopening takes that next one back while it is untouched (still planned, no
+/// focus logged on it), so an undo leaves no duplicate behind.
 pub fn set_done_on(conn: &Connection, id: i64, done: bool, today: NaiveDate) -> rusqlite::Result<()> {
-    let sql = if done {
-        "UPDATE tasks SET status = 'done', completed_at = ?1 WHERE id = ?2"
+    let tx = conn.unchecked_transaction()?;
+    if done {
+        tx.execute("UPDATE tasks SET status = 'done', completed_at = ?1 WHERE id = ?2", params![now(), id])?;
+        spawn_next(&tx, id, today)?;
     } else {
-        "UPDATE tasks SET status = 'planned', completed_at = NULL WHERE id = ?2"
-    };
-    conn.execute(sql, params![now(), id])?;
-    if !done {
-        return Ok(());
+        tx.execute("UPDATE tasks SET status = 'planned', completed_at = NULL WHERE id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM tasks WHERE spawned_from = ?1 AND status = 'planned'
+             AND NOT EXISTS (SELECT 1 FROM sessions WHERE task_id = tasks.id)",
+            params![id],
+        )?;
     }
+    tx.commit()
+}
+
+/// The next one of a repeating task `id`, linked to it by `spawned_from`.
+fn spawn_next(conn: &Connection, id: i64, today: NaiveDate) -> rusqlite::Result<()> {
     let t = conn.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"), params![id], task_row)?;
     let Some(repeat) = t.repeat else { return Ok(()) };
-    let open_twin: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE title = ?1 AND repeat = ?2 AND status != 'done')",
-        params![t.title, repeat.as_str()],
+    let open_next: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE spawned_from = ?1 AND status != 'done')",
+        params![id],
         |r| r.get(0),
     )?;
-    if !open_twin {
+    if !open_next {
         let next = add_with(conn, &t.title, &t.kind, &t.notes, Some(repeat.next(t.due.unwrap_or(today), today)), t.remind_time, t.rounds, t.break_secs)?;
-        set_repeat(conn, next.id, Some(repeat))?;
+        conn.execute(
+            "UPDATE tasks SET repeat = ?1, spawned_from = ?2 WHERE id = ?3",
+            params![repeat.as_str(), id, next.id],
+        )?;
     }
     Ok(())
 }
@@ -520,9 +535,11 @@ pub fn add_session(
             )
             .ok();
         if let Some((prev_id, prev_ended)) = prev {
-            if prev_ended.as_deref().is_some_and(|e| continues_stint(e, started_at)) {
+            if prev_ended.as_deref().is_some_and(|e| continues_stint(e, started_at, stint_gap_minutes(conn, id))) {
+                // completed when any round was: a stopped last round must not take back
+                // the credit of the finished ones
                 conn.execute(
-                    "UPDATE sessions SET ended_at = ?1, seconds = seconds + ?2, completed = ?3 WHERE id = ?4",
+                    "UPDATE sessions SET ended_at = ?1, seconds = seconds + ?2, completed = MAX(completed, ?3) WHERE id = ?4",
                     params![ended_at, seconds, completed, prev_id],
                 )?;
                 return Ok(());
@@ -537,10 +554,17 @@ pub fn add_session(
     Ok(())
 }
 
-/// Two rounds of the same task are one work stint when the second starts
-/// within this many minutes of the first ending — a short break, not a
-/// fresh start.
-const STINT_GAP_MINUTES: i64 = 10;
+/// Two rounds of the same task are one work stint when the second starts within the
+/// task's short break plus five minutes' grace (ten at least) of the first ending: a
+/// break, not a fresh start.
+fn stint_gap_minutes(conn: &Connection, task_id: i64) -> i64 {
+    let own: Option<i64> = conn
+        .query_row("SELECT break_sec FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
+        .ok()
+        .flatten();
+    let short = own.unwrap_or_else(|| get_int(conn, "pomo_short_sec", 300));
+    (short / 60 + 5).max(10)
+}
 
 fn parse_stamp(stamp: &str) -> Option<chrono::NaiveDateTime> {
     chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M:%S")
@@ -557,20 +581,21 @@ fn work_completed_during(started_at: &str, ended_at: &str, task_completed_at: Op
         return false;
     };
     let secs = |t: chrono::NaiveDateTime| t.and_utc().timestamp();
-    // stamps carry minute precision: compare the task's completion minute
-    let done = secs(done) - secs(done) % 60;
+    let minute = |t: chrono::NaiveDateTime| secs(t) - secs(t) % 60;
+    // older stamps carry minute precision: compare whole minutes at the start, so a
+    // task finished in the minute the session started still counts
     match (parse_stamp(started_at), parse_stamp(ended_at)) {
-        (Some(start), Some(end)) => secs(start) <= done && done <= secs(end),
+        (Some(start), Some(end)) => minute(start) <= minute(done) && minute(done) <= secs(end),
         _ => false,
     }
 }
 
 /// True when `started_at` continues the previous session of the same task: a
 /// gap inside the short-break window, no overlap.
-fn continues_stint(prev_ended_at: &str, started_at: &str) -> bool {
+fn continues_stint(prev_ended_at: &str, started_at: &str, gap_minutes: i64) -> bool {
     match (parse_stamp(prev_ended_at), parse_stamp(started_at)) {
         (Some(prev), Some(start)) => {
-            start >= prev && (start - prev).num_minutes() <= STINT_GAP_MINUTES
+            start >= prev && (start - prev).num_minutes() <= gap_minutes
         }
         _ => false,
     }
@@ -581,12 +606,21 @@ fn continues_stint(prev_ended_at: &str, started_at: &str) -> bool {
 /// time, latest round's flag), and a task finished inside a session's window
 /// marks that session completed. Free-focus rows are untouched. Idempotent.
 pub fn coalesce_history(conn: &Connection) -> rusqlite::Result<usize> {
+    // all or nothing: a merge half-done (seconds added, row not deleted) would count twice
+    let tx = conn.unchecked_transaction()?;
+    let merged = coalesce_history_in(&tx)?;
+    tx.commit()?;
+    Ok(merged)
+}
+
+fn coalesce_history_in(conn: &Connection) -> rusqlite::Result<usize> {
     let mut merged = 0;
     let task_ids: Vec<i64> = conn
         .prepare("SELECT DISTINCT task_id FROM sessions WHERE task_id IS NOT NULL")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for id in task_ids {
+        let gap = stint_gap_minutes(conn, id);
         let done_at: Option<String> = conn
             .query_row(
                 "SELECT completed_at FROM tasks WHERE id = ?1 AND status = 'done'",
@@ -610,15 +644,15 @@ pub fn coalesce_history(conn: &Connection) -> rusqlite::Result<usize> {
         for row in rows {
             match &mut acc {
                 None => acc = Some(row),
-                Some(a) if continues_stint(&a.2, &row.1) => {
+                Some(a) if continues_stint(&a.2, &row.1, gap) => {
                     conn.execute(
-                        "UPDATE sessions SET ended_at = ?1, seconds = seconds + ?2, completed = ?3 WHERE id = ?4",
+                        "UPDATE sessions SET ended_at = ?1, seconds = seconds + ?2, completed = MAX(completed, ?3) WHERE id = ?4",
                         params![row.2, row.3, row.4, a.0],
                     )?;
                     conn.execute("DELETE FROM sessions WHERE id = ?1", params![row.0])?;
                     a.2 = row.2;
                     a.3 += row.3;
-                    a.4 = row.4;
+                    a.4 |= row.4;
                     merged += 1;
                 }
                 Some(_) => acc = Some(row),
@@ -811,10 +845,11 @@ fn group_by_day(sessions: Vec<Session>) -> Vec<Day> {
     days
 }
 
-/// Deleting a task removes its focus sessions with it: no orphaned stamps left in the
-/// history. (Sessions logged with no task selected keep their own rows.)
+/// Delete a task. Its focus sessions stay, unlinked (`ON DELETE SET NULL`): that time was
+/// really focused, so stats, streaks and the heatmap don't change after the fact.
 pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM sessions WHERE task_id = ?1", params![id])?;
+    // ids can be reused: a link to a deleted task must not attach to its successor
+    conn.execute("UPDATE tasks SET spawned_from = NULL WHERE spawned_from = ?1", params![id])?;
     conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
     Ok(())
 }
@@ -1261,7 +1296,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_task_removes_its_focus_sessions_too() {
+    fn deleting_a_task_keeps_its_focus_time_in_the_stats() {
         let conn = db();
         let id = add(&conn, "a", "pomodoro").unwrap().id;
         let other = add(&conn, "keep", "pomodoro").unwrap().id;
@@ -1269,13 +1304,76 @@ mod tests {
         add_session(&conn, Some(other), "2026-12-04T11:00:00", "2026-12-04T11:25:00", 1500, true).unwrap();
         delete(&conn, id).unwrap();
         assert_eq!(titles(&open_tasks(&conn).unwrap()), vec!["keep"]);
-        // only the other task's session survives
-        let (left, orphans): (i64, i64) = conn.query_row(
+        let (left, unlinked): (i64, i64) = conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(task_id IS NULL), 0) FROM sessions",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         ).unwrap();
-        assert_eq!((left, orphans), (1, 0), "only the other session, no orphaned stamps");
+        assert_eq!((left, unlinked), (2, 1), "the deleted task's session stays, unlinked");
+        assert_eq!(stats(&conn, day("2026-12-04")).unwrap().minutes, 50);
+    }
+
+    #[test]
+    fn a_stopped_last_round_keeps_the_stints_credit() {
+        let conn = db();
+        let id = add(&conn, "a", "pomodoro").unwrap().id;
+        add_session(&conn, Some(id), "2026-12-04T10:00:00", "2026-12-04T10:25:00", 1500, true).unwrap();
+        add_session(&conn, Some(id), "2026-12-04T10:30:00", "2026-12-04T10:35:00", 300, false).unwrap();
+        assert_eq!(focus_total(&conn, id), 1800);
+        assert_eq!(stats(&conn, day("2026-12-04")).unwrap().sessions, 1);
+    }
+
+    #[test]
+    fn coalescing_old_history_keeps_the_stints_credit() {
+        let conn = db();
+        let id = add(&conn, "a", "pomodoro").unwrap().id;
+        for (start, end, secs, done) in [
+            ("2026-12-04T10:00:00", "2026-12-04T10:25:00", 1500, 1),
+            ("2026-12-04T10:30:00", "2026-12-04T10:35:00", 300, 0),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (task_id, started_at, ended_at, seconds, completed) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, start, end, secs, done],
+            ).unwrap();
+        }
+        assert_eq!(coalesce_history(&conn).unwrap(), 1);
+        assert_eq!(focus_total(&conn, id), 1800);
+    }
+
+    #[test]
+    fn undoing_a_repeating_task_takes_back_its_untouched_next_one() {
+        let conn = db();
+        let t = add_with(&conn, "Stretch", "pomodoro", "", Some(day("2026-12-05")), None, None, None).unwrap();
+        set_repeat(&conn, t.id, Some(Repeat::Daily)).unwrap();
+        set_done_on(&conn, t.id, true, day("2026-12-05")).unwrap();
+        set_done_on(&conn, t.id, false, day("2026-12-05")).unwrap();
+        let open: Vec<_> = due_until(&conn, day("2026-12-06")).unwrap();
+        assert_eq!(open.iter().map(|t| t.id).collect::<Vec<_>>(), vec![t.id], "no duplicate left");
+    }
+
+    #[test]
+    fn a_next_one_already_worked_on_survives_the_undo() {
+        let conn = db();
+        let t = add_with(&conn, "Stretch", "pomodoro", "", Some(day("2026-12-05")), None, None, None).unwrap();
+        set_repeat(&conn, t.id, Some(Repeat::Daily)).unwrap();
+        set_done_on(&conn, t.id, true, day("2026-12-05")).unwrap();
+        let next = upcoming(&conn, day("2026-12-05")).unwrap()[0].id;
+        add_session(&conn, Some(next), "2026-12-05T10:00:00", "2026-12-05T10:25:00", 1500, true).unwrap();
+        set_done_on(&conn, t.id, false, day("2026-12-05")).unwrap();
+        assert!(task_exists(&conn, next).unwrap());
+    }
+
+    #[test]
+    fn two_repeating_tasks_with_one_title_each_make_their_next_one() {
+        let conn = db();
+        let a = add_with(&conn, "Water", "pomodoro", "", Some(day("2026-12-05")), None, None, None).unwrap();
+        let b = add_with(&conn, "Water", "pomodoro", "", Some(day("2026-12-05")), None, None, None).unwrap();
+        for t in [&a, &b] {
+            set_repeat(&conn, t.id, Some(Repeat::Daily)).unwrap();
+        }
+        set_done_on(&conn, a.id, true, day("2026-12-05")).unwrap();
+        set_done_on(&conn, b.id, true, day("2026-12-05")).unwrap();
+        assert_eq!(upcoming(&conn, day("2026-12-05")).unwrap().len(), 2);
     }
 
     #[test]
@@ -1730,12 +1828,23 @@ mod tests {
 
     #[test]
     fn continues_stint_merges_inside_the_short_break_window() {
-        let f = continues_stint;
+        let f = |a, b| continues_stint(a, b, 10);
         assert!(f("2026-12-08T00:40", "2026-12-08T00:50"), "10 min: a short break");
         assert!(f("2026-12-08T00:40", "2026-12-08T00:41"));
         assert!(!f("2026-12-08T00:40", "2026-12-08T00:52"), "12 min: a fresh start");
         assert!(!f("2026-12-08T00:40", "2026-12-08T00:39"), "overlap is not a continuation");
         assert!(!f("garbage", "2026-12-08T00:41"));
+    }
+
+    #[test]
+    fn the_stint_window_follows_the_break_length() {
+        let db = open_in_memory().unwrap();
+        let id = add(&db, "a", "pomodoro").unwrap().id;
+        assert_eq!(stint_gap_minutes(&db, id), 10, "5 min default break: the floor");
+        set_setting(&db, "pomo_short_sec", "900").unwrap();
+        assert_eq!(stint_gap_minutes(&db, id), 20, "a 15 min break plus grace");
+        set_focus_plan(&db, id, None, Some(1800)).unwrap();
+        assert_eq!(stint_gap_minutes(&db, id), 35, "the task's own break wins");
     }
 
     #[test]

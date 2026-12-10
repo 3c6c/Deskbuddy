@@ -23,12 +23,21 @@ use ui::Palette;
 /// Shared between the UI thread and the tray thread.
 struct Shared {
     toggle: AtomicBool,
+    /// The window was just asked to show: the heartbeat thread moves it to the current
+    /// workspace, since a WM ignores a map request for a window it already manages.
+    summon: AtomicBool,
+    /// Another launch asked this one to show itself (see [`listen_for_launches`]).
+    show: AtomicBool,
     start_pause: AtomicBool,
     quit: AtomicBool,
     /// Where the tray icon was right-clicked, in screen pixels: open the menu there.
     menu_at: Mutex<Option<(i16, i16)>>,
     /// Reminder notifications answered with an action: (task id, snoozed — else done).
     reminder_actions: Mutex<Vec<(i64, bool)>>,
+    /// "Is the task done?" notifications answered with an action: (task id, answer).
+    wrap_up_actions: Mutex<Vec<(i64, ui::pomodoro::WrapUp)>>,
+    /// The `notify-send` still showing the "is the task done?" notification.
+    wrap_up_notice: Mutex<Option<u32>>,
     /// `tray::IDLE`, `tray::FOCUS` or `tray::BREAK`
     phase: AtomicU8,
     ctx: Mutex<Option<egui::Context>>,
@@ -92,13 +101,18 @@ enum EscapeLevel {
 struct App {
     shared: Arc<Shared>,
     visible: bool,
+    /// Started without `--show`: hide the window the first time it maps.
+    start_hidden: bool,
     tab: Tab,
     db: rusqlite::Connection,
     /// Shown in a full-width semantic red banner across all tabs.
     db_error: Option<String>,
     pomo: Pomodoro,
-    /// The focus-target task and the start time of the focus phase in progress.
-    focus: Option<(Option<i64>, String)>,
+    /// The focus phase in progress: the task it is credited to, since when, and how many
+    /// of its seconds were already logged to an earlier target (switched mid-focus).
+    focus: Option<(Option<i64>, String, u32)>,
+    /// The focus minute last written to the crash checkpoint.
+    checkpoint_min: u32,
     /// Whether the focus phase that just ended completed; the next notification says so.
     focus_completed: bool,
     theme_id: ui::themes::ThemeId,
@@ -131,6 +145,8 @@ struct App {
     /// The running focus was auto-paused because the user was away; cleared on resume,
     /// skip, reset, or once the welcome-back notice has been shown.
     away_paused: bool,
+    /// The task whose planned rounds just ran out, awaiting "done or one more round?".
+    wrap_up: Option<(i64, String)>,
     /// Living mascot personality engine and expression arbitrator.
     buddy: BuddyEngine,
     /// Previous frame's wordmark hover state for dwell detection.
@@ -159,14 +175,7 @@ struct App {
 
 impl App {
     fn new(shared: Arc<Shared>, visible: bool) -> Result<App, String> {
-        let (db, db_error) = match tasks::open(&tasks::db_path()) {
-            Ok(db) => (db, None),
-            Err(e) => {
-                let db = tasks::open_in_memory()
-                    .map_err(|fallback| format!("{e}; and no in-memory fallback: {fallback}"))?;
-                (db, Some(format!("database unavailable: {e}")))
-            }
-        };
+        let (db, db_error) = open_db()?;
         let settings = tasks::load_pomo_settings(&db);
         let theme = ui::theme::ThemeTab::new(&db);
         let theme_id =
@@ -192,6 +201,7 @@ impl App {
         Ok(App {
             shared,
             visible,
+            start_hidden: !visible,
             tab: Tab::Stats,
             db,
             db_error,
@@ -225,6 +235,7 @@ impl App {
             }),
             idle_check: now,
             away_paused: false,
+            wrap_up: None,
             buddy,
             wordmark_hovered: false,
             prev_pomo_state: State::Idle,
@@ -238,6 +249,7 @@ impl App {
             cached_active: None,
             dnd_enabled: true,
             ui_scale_pct: 100,
+            checkpoint_min: 0,
         })
     }
 
@@ -248,10 +260,17 @@ impl App {
 
     /// Turn the machine's events into side effects: session rows, notifications, tray colour.
     fn handle(&mut self, events: Vec<Event>) {
+        // the focus that just ended finished its task's plan: its break notice asks
+        let mut ask = false;
         for event in events {
             match event {
                 Event::PhaseStarted(Phase::Focus) => {
-                    self.focus = Some((self.active_task().map(|t| t.id), tasks::now()));
+                    self.wrap_up = None;
+                    self.close_wrap_up_notice();
+                    // the Focus tab's Start button bypasses the plan; rounds are read at
+                    // focus end and breaks start later, so applying it now still counts
+                    self.apply_focus_plan();
+                    self.focus = Some((self.active_task().map(|t| t.id), tasks::now(), 0));
                     self.active_phase_started_at =
                         Some((Phase::Focus, chrono::Local::now().naive_local()));
                     self.buddy
@@ -259,12 +278,16 @@ impl App {
                 }
                 Event::FocusEnded { completed, seconds } => {
                     self.focus_completed = completed;
-                    if let Some((task, started)) = self.focus.take() {
+                    let focus_task = self.focus.as_ref().and_then(|(task, _, _)| *task);
+                    if let Some((task, started, logged)) = self.focus.take() {
+                        let seconds = seconds.saturating_sub(logged);
                         if pomodoro::loggable(completed, seconds) {
                             self.log_session(task, &started, i64::from(seconds), completed);
                         }
                     }
+                    self.clear_focus_checkpoint();
                     if completed {
+                        ask = self.open_wrap_up(focus_task);
                         let all_tasks_done =
                             tasks::counts(&self.db, tasks::today()).is_ok_and(|c| c.open == 0);
                         self.buddy.on_app_event(
@@ -290,7 +313,10 @@ impl App {
                         Some(t) => format!("{body} · {}\n{}", t.title, care::break_line()),
                         None => format!("{body}\n{}", care::break_line()),
                     };
-                    Self::notify(&head, &notify_body);
+                    match self.wrap_up.as_ref().filter(|_| ask) {
+                        Some((id, _)) => self.notify_wrap_up(*id, &head, &notify_body),
+                        None => Self::notify(&head, &notify_body),
+                    }
                     if self.focus_completed {
                         self.toasts.push(
                             format!("{head} — {body}"),
@@ -332,16 +358,23 @@ impl App {
                 self.db_error = Some(format!("reminders not checked: {e}"));
                 Vec::new()
             });
+            // one chime per batch: several missed reminders at startup ring once
+            if !due.is_empty() {
+                self.chime();
+            }
             for t in due {
                 let body = if t.notes.trim().is_empty() {
                     t.title.clone()
                 } else {
                     format!("{} — {}", t.title, t.notes.trim())
                 };
-                self.notify_reminder(t.id, reminder_head(t.remind_at(), self.started), &body);
+                let head = reminder_head(t.remind_at(), self.started);
+                if !self.notify_reminder(t.id, head, &body) {
+                    // no notification daemon tool: say it in the app rather than not at all
+                    self.toasts.push(format!("{head}: {body}"), ui::toast::ToastKind::Info, None);
+                }
                 self.buddy
                     .on_app_event(BuddyAppEvent::ReminderTriggered, Instant::now());
-                self.chime();
                 // unmarked, it would fire again every second
                 if let Err(e) = tasks::mark_reminded(&self.db, t.id) {
                     self.db_error = Some(format!("reminder not marked as fired: {e}"));
@@ -483,6 +516,11 @@ impl App {
         }
         self.db_seen = Some(rev);
         self.cached_active = self.active_task();
+        self.follow_focus_target();
+        // the picked task's own rounds and break show before Start, not only after
+        if self.pomo.state() == State::Idle {
+            self.apply_focus_plan();
+        }
         self.dnd_enabled = tasks::get_setting(&self.db, "dnd").as_deref() != Some("off");
         self.ui_scale_pct = ui::settings::ui_scale_pct(&self.db);
     }
@@ -538,7 +576,67 @@ impl App {
     /// A reminder stays up (critical: dunst also shows it through Do Not Disturb) with
     /// Snooze and Done actions; the answer comes back through `Shared`, as it may come
     /// long after.
-    fn notify_reminder(&self, id: i64, head: &str, body: &str) {
+    /// False when the notification could not be shown.
+    fn notify_reminder(&self, id: i64, head: &str, body: &str) -> bool {
+        let actions = ["snooze=Snooze 10 min", "done=Done"];
+        self.notify_with_actions(head, body, actions, move |shared, _, key| {
+            let snoozed = match key {
+                "snooze" => true,
+                "done" => false,
+                _ => return, // dismissed or expired
+            };
+            if let Ok(mut actions) = shared.reminder_actions.lock() {
+                actions.push((id, snoozed));
+            }
+        })
+        .is_some()
+    }
+
+    /// The focus notice when a task's planned rounds ran out: Mark done or One more round.
+    fn notify_wrap_up(&self, id: i64, head: &str, body: &str) {
+        let actions = ["done=Mark done", "more=One more round"];
+        self.close_wrap_up_notice();
+        let pid = self.notify_with_actions(head, body, actions, move |shared, pid, key| {
+            if let Ok(mut notice) = shared.wrap_up_notice.lock() {
+                if *notice == Some(pid) {
+                    *notice = None;
+                }
+            }
+            let pick = match key {
+                "done" => ui::pomodoro::WrapUp::Done,
+                "more" => ui::pomodoro::WrapUp::OneMore,
+                _ => return, // dismissed or expired: the Focus tab still asks
+            };
+            if let Ok(mut actions) = shared.wrap_up_actions.lock() {
+                actions.push((id, pick));
+            }
+        });
+        if let Ok(mut notice) = self.shared.wrap_up_notice.lock() {
+            *notice = pid;
+        }
+    }
+
+    /// Take down the "is the task done?" notification once the app has its answer or
+    /// the question is moot: interrupted, `notify-send` closes what it showed.
+    fn close_wrap_up_notice(&self) {
+        let pid = self.shared.wrap_up_notice.lock().ok().and_then(|mut g| g.take());
+        if let Some(pid) = pid {
+            if !spawn_reaped("kill", &["-INT", &pid.to_string()]) {
+                eprintln!("desk-buddy: kill not found, notification left up");
+            }
+        }
+    }
+
+    /// A critical notification with two `key=Label` actions. A thread waits for the answer
+    /// and hands its pid and the picked key (empty when dismissed) to `on_pick`, then wakes
+    /// the UI. Returns the pid of the waiting `notify-send`.
+    fn notify_with_actions(
+        &self,
+        head: &str,
+        body: &str,
+        [first, second]: [&str; 2],
+        on_pick: impl FnOnce(&Shared, u32, &str) + Send + 'static,
+    ) -> Option<u32> {
         let child = Command::new("notify-send")
             .args([
                 "-a",
@@ -546,9 +644,9 @@ impl App {
                 "-u",
                 "critical",
                 "-A",
-                "snooze=Snooze 10 min",
+                first,
                 "-A",
-                "done=Done",
+                second,
                 head,
                 body,
             ])
@@ -558,23 +656,85 @@ impl App {
             .spawn();
         let Ok(child) = child else {
             eprintln!("desk-buddy: notify-send not found, skipped");
-            return;
+            return None;
         };
+        let pid = child.id();
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let Ok(out) = child.wait_with_output() else {
                 return;
             };
-            let snoozed = match String::from_utf8_lossy(&out.stdout).trim() {
-                "snooze" => true,
-                "done" => false,
-                _ => return, // dismissed or expired
-            };
-            if let Ok(mut actions) = shared.reminder_actions.lock() {
-                actions.push((id, snoozed));
-            }
+            on_pick(&shared, pid, String::from_utf8_lossy(&out.stdout).trim());
             shared.repaint();
         });
+        Some(pid)
+    }
+
+    /// After a completed focus on `focus_task`: open the "is it done?" question when
+    /// the task's plan has run out. True when it opened.
+    fn open_wrap_up(&mut self, focus_task: Option<i64>) -> bool {
+        let (round, rounds) = (self.pomo.round(), self.pomo.rounds());
+        let due = self
+            .active_task()
+            .filter(|t| Some(t.id) == focus_task && wrap_up_due(t.rounds.is_some(), round, rounds));
+        match due {
+            Some(t) => {
+                self.wrap_up = Some((t.id, t.title));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Apply what was picked on "is the task done?" notifications.
+    fn wrap_up_actions(&mut self) {
+        let actions = self
+            .shared
+            .wrap_up_actions
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for (id, pick) in actions {
+            self.answer_wrap_up(id, pick);
+        }
+    }
+
+    /// Answer the open "is the task done?" question for task `id`. A late answer to a
+    /// question already answered (in the app, or superseded by a new focus) is ignored.
+    fn answer_wrap_up(&mut self, id: i64, pick: ui::pomodoro::WrapUp) {
+        let Some((asked, title)) = self.wrap_up.take() else {
+            return;
+        };
+        self.close_wrap_up_notice();
+        if asked != id {
+            self.wrap_up = Some((asked, title));
+            return;
+        }
+        // another target was picked, or the task was closed, since: the question is moot
+        if self.active_task().map(|t| t.id) != Some(id) {
+            return;
+        }
+        match pick {
+            ui::pomodoro::WrapUp::Dismiss => {}
+            ui::pomodoro::WrapUp::Done => match tasks::set_done(&self.db, id, true) {
+                Err(e) => self.db_error = Some(format!("task not marked done: {e}")),
+                Ok(()) => self.handle_tasks_action(ui::tasks::TasksAction::TaskToggledDone {
+                    task_id: id,
+                    was_done: false,
+                    title,
+                }),
+            },
+            // the break stays: the extra round is there to start when the user is ready
+            ui::pomodoro::WrapUp::OneMore => {
+                let task = self.active_task();
+                ui::pomodoro::extend(&mut self.pomo, &self.db, task.as_ref());
+                self.toasts.push(
+                    format!("One more round for {title} — start it after your break"),
+                    ui::toast::ToastKind::Info,
+                    None,
+                );
+            }
+        }
     }
 
     /// Care nudges after a stretch of activity. Critical, so they show through Do Not
@@ -1281,6 +1441,69 @@ impl App {
         }
     }
 
+    /// The focus target changed mid-focus, by any path (Tasks tab, Focus tab picker,
+    /// the task finished or deleted): the time so far goes to the old target, the rest
+    /// to the new one.
+    fn follow_focus_target(&mut self) {
+        let new = self.cached_active.as_ref().map(|t| t.id);
+        let Some(old) = self.focus.as_ref().map(|f| f.0) else {
+            return;
+        };
+        if old == new || self.pomo.state() == State::Idle || self.pomo.phase() != Phase::Focus {
+            return;
+        }
+        self.switch_focus_credit(new);
+    }
+
+    /// The time so far goes to the current target, the rest to `id`, whose own plan
+    /// applies from the next phase on.
+    fn switch_focus_credit(&mut self, id: Option<i64>) {
+        let elapsed = (self.pomo.total() - self.pomo.remaining()).as_secs() as u32;
+        let Some((task, started, logged)) = self.focus.take() else {
+            return;
+        };
+        let part = elapsed.saturating_sub(logged);
+        if pomodoro::loggable(false, part) {
+            self.log_session(task, &started, i64::from(part), false);
+            self.focus = Some((id, tasks::now(), elapsed));
+        } else {
+            // under a minute on the old target: not worth a row, the new one gets it
+            self.focus = Some((id, started, logged));
+        }
+        self.apply_focus_plan();
+    }
+
+    /// Once a focus minute: what a crash or logout would otherwise lose (`on_exit` doesn't
+    /// run on SIGTERM), so the next start can log it.
+    fn checkpoint_focus(&mut self) {
+        let Some((task, started, logged)) = &self.focus else {
+            return;
+        };
+        if self.pomo.state() == State::Idle || self.pomo.phase() != Phase::Focus {
+            return;
+        }
+        let elapsed = (self.pomo.total() - self.pomo.remaining()).as_secs() as u32;
+        if elapsed / 60 == self.checkpoint_min {
+            return;
+        }
+        self.checkpoint_min = elapsed / 60;
+        let task = task.map_or(String::new(), |t| t.to_string());
+        let value = format!("{task}|{started}|{}|{}", elapsed.saturating_sub(*logged), tasks::now());
+        if let Err(e) = tasks::set_setting(&self.db, FOCUS_CHECKPOINT_KEY, &value) {
+            self.db_error = Some(format!("focus checkpoint not saved: {e}"));
+        }
+    }
+
+    fn clear_focus_checkpoint(&mut self) {
+        if self.checkpoint_min == 0 {
+            return; // nothing was written for this focus
+        }
+        self.checkpoint_min = 0;
+        if let Err(e) = tasks::set_setting(&self.db, FOCUS_CHECKPOINT_KEY, "") {
+            self.db_error = Some(format!("focus checkpoint not cleared: {e}"));
+        }
+    }
+
     fn handle_tasks_action(&mut self, action: ui::tasks::TasksAction) {
         match action {
             ui::tasks::TasksAction::ToggleFocus(id) => {
@@ -1316,8 +1539,17 @@ impl App {
                     self.buddy
                         .on_app_event(BuddyAppEvent::TaskCompleted { all_done }, Instant::now());
                 }
+                let focusing_it = self.pomo.state() != State::Idle
+                    && self.pomo.phase() == Phase::Focus
+                    && self.focus.as_ref().is_some_and(|f| f.0 == Some(task_id));
                 let (msg, kind) = if was_done {
                     (format!("{title} reopened"), ui::toast::ToastKind::Info)
+                } else if focusing_it {
+                    // one toast, not two stacked over the timer's buttons
+                    (
+                        format!("{title} completed — its time is logged; the timer goes on as free focus"),
+                        ui::toast::ToastKind::Success,
+                    )
                 } else {
                     (format!("{title} completed"), ui::toast::ToastKind::Success)
                 };
@@ -1585,6 +1817,43 @@ fn render_db_error_banner(ctx: &egui::Context, palette: &Palette, err: &str) {
     );
 }
 
+/// Settings key of the in-progress focus: `task|started|seconds|written_at`.
+const FOCUS_CHECKPOINT_KEY: &str = "focus_checkpoint";
+
+/// The database, or an in-memory one with the banner text saying why; an unfinished
+/// focus from the last run is logged on the way.
+fn open_db() -> Result<(rusqlite::Connection, Option<String>), String> {
+    let (db, db_error) = match tasks::open(&tasks::db_path()) {
+        Ok(db) => (db, None),
+        Err(e) => {
+            let db = tasks::open_in_memory()
+                .map_err(|fallback| format!("{e}; and no in-memory fallback: {fallback}"))?;
+            (db, Some(format!("database unavailable: {e}")))
+        }
+    };
+    let db_error = match recover_focus_checkpoint(&db) {
+        Ok(()) => db_error,
+        Err(e) => db_error.or(Some(format!("unfinished focus not recovered: {e}"))),
+    };
+    Ok((db, db_error))
+}
+
+/// A focus the last run never got to log (killed, logged out, crashed) is logged now as
+/// stopped early, up to its last checkpoint, and the checkpoint cleared.
+fn recover_focus_checkpoint(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let Some(value) = tasks::get_setting(db, FOCUS_CHECKPOINT_KEY).filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    let parts: Vec<&str> = value.split('|').collect();
+    if let [task, started, secs, written] = parts[..] {
+        let secs: u32 = secs.parse().unwrap_or(0);
+        if pomodoro::loggable(false, secs) {
+            tasks::add_session(db, task.parse().ok(), started, written, i64::from(secs), false)?;
+        }
+    }
+    tasks::set_setting(db, FOCUS_CHECKPOINT_KEY, "")
+}
+
 const CHIME: &str = "/usr/share/sounds/freedesktop/stereo/complete.oga";
 
 /// Fire-and-forget with null stdio — a pipe could be held open forever — but reaped:
@@ -1769,6 +2038,12 @@ fn menu_pos((x, y): (i16, i16), pixels_per_point: f32) -> egui::Pos2 {
     egui::pos2((x - MENU_WIDTH).max(0.0), y + 12.0)
 }
 
+/// After a completed focus, ask whether the task is done: once its planned rounds
+/// have run, or after every round when the task has no plan of its own.
+fn wrap_up_due(planned: bool, round: u32, rounds: u32) -> bool {
+    !planned || round >= rounds
+}
+
 /// The tray menu's items, worded for what clicking them will do now.
 fn menu_labels(visible: bool, state: State) -> [&'static str; 3] {
     let window = if visible {
@@ -1847,13 +2122,25 @@ impl App {
             }
         }
         self.visible = self.shared.mapped.load(Ordering::Relaxed);
+        // eframe shows every window after its first frame, `with_visible(false)` or not:
+        // hide it on the second, so it only flashes for one frame
+        if self.start_hidden {
+            if ctx.cumulative_pass_nr() == 0 {
+                ctx.request_repaint();
+            } else {
+                self.start_hidden = false;
+                self.hide(ctx);
+            }
+        }
         self.tray_menu(ctx);
         if self.shared.quit.load(Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.shared.toggle.swap(false, Ordering::Relaxed) {
-            self.visible = !self.visible;
+        let show = self.shared.show.swap(false, Ordering::Relaxed);
+        if self.shared.toggle.swap(false, Ordering::Relaxed) || show {
+            self.visible = show || !self.visible;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.visible));
+            self.shared.summon.store(self.visible, Ordering::Relaxed);
         }
         if !self.shared.quit.load(Ordering::Relaxed)
             && ctx.input(|i| i.viewport().close_requested())
@@ -1865,7 +2152,7 @@ impl App {
 
     /// Per-task focus plan: when starting from Idle, the active task's rounds and
     /// break override the global settings; without overrides the globals apply.
-    /// Only ever called from Idle, right before `start`.
+    /// Called right before `start`, and again once a focus starts by any other path.
     fn apply_focus_plan(&mut self) {
         let global = tasks::load_pomo_settings(&self.db);
         let (rounds, break_secs) = self
@@ -1995,8 +2282,16 @@ impl App {
                     }
                 };
                 let palette = self.current_palette();
+                let pick = self.wrap_up.as_ref().and_then(|(id, title)| {
+                    let pick = ui::pomodoro::render_wrap_up(ui, &palette, title);
+                    ui.add_space(8.0);
+                    pick.map(|p| (*id, p))
+                });
                 self.pomodoro_tab
                     .show(ui, &mut self.pomo, &self.db, &palette, stats, events);
+                if let Some((id, pick)) = pick {
+                    self.answer_wrap_up(id, pick);
+                }
             }
             Tab::Tasks => {
                 let palette = self.current_palette();
@@ -2032,6 +2327,7 @@ impl App {
             pomo_total: self.pomo.total(),
             pomo_round: self.pomo.round(),
             pomo_rounds: self.pomo.rounds(),
+            pomo_extendable: ui::pomodoro::can_extend(&self.pomo),
             active_task_title: active_title.as_deref(),
             active_phase_started_at: self.active_phase_started_at,
             buddy_mood_line: None,
@@ -2042,6 +2338,10 @@ impl App {
             match action {
                 ui::stats::OverviewAction::OpenFocus => self.tab = Tab::Pomodoro,
                 ui::stats::OverviewAction::OpenTasks => self.tab = Tab::Tasks,
+                ui::stats::OverviewAction::ExtendRound => {
+                    let task = self.active_task();
+                    ui::pomodoro::extend(&mut self.pomo, &self.db, task.as_ref());
+                }
             }
         }
     }
@@ -2107,7 +2407,9 @@ impl eframe::App for App {
         self.render_shell(ctx, &mut events);
         self.record_secrets();
         self.handle(events);
+        self.checkpoint_focus();
         self.reminder_actions();
+        self.wrap_up_actions();
         self.away_check();
         self.sync_pomo_pause_events(Instant::now());
         self.refresh_db_cache();
@@ -2123,6 +2425,7 @@ impl eframe::App for App {
         let events = self.pomo.reset();
         self.handle(events);
         self.do_not_disturb();
+        self.close_wrap_up_notice();
         self.buddy
             .on_app_event(BuddyAppEvent::AppClosing, Instant::now());
     }
@@ -2163,6 +2466,85 @@ fn is_deskbuddy_window(conn: &x11rb::rust_connection::RustConnection, w: u32) ->
         == Some(b"DeskBuddy".as_slice())
 }
 
+/// Move `w` to the current workspace and focus it, via the EWMH requests a pager sends.
+/// shortcut: needs an EWMH window manager (xmonad with `ewmh`); without one this is a no-op.
+fn summon_here(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+    w: u32,
+) -> Result<(), String> {
+    use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt, EventMask};
+    let atom = |name: &[u8]| -> Result<u32, String> {
+        conn.intern_atom(false, name)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map(|r| r.atom)
+            .map_err(|e| e.to_string())
+    };
+    let desktop = conn
+        .get_property(
+            false,
+            root,
+            atom(b"_NET_CURRENT_DESKTOP")?,
+            AtomEnum::CARDINAL,
+            0,
+            1,
+        )
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map_err(|e| e.to_string())?
+        .value32()
+        .and_then(|mut v| v.next())
+        .ok_or("no _NET_CURRENT_DESKTOP")?;
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    // source indication 2 (pager): the user asked for it, so focus-stealing rules don't apply
+    for (kind, data) in [
+        (b"_NET_WM_DESKTOP".as_slice(), [desktop, 2, 0, 0, 0]),
+        (
+            b"_NET_ACTIVE_WINDOW".as_slice(),
+            [2, x11rb::CURRENT_TIME, 0, 0, 0],
+        ),
+    ] {
+        let msg = ClientMessageEvent::new(32, w, atom(kind)?, data);
+        conn.send_event(false, root, mask, msg)
+            .map_err(|e| e.to_string())?;
+    }
+    x11rb::connection::Connection::flush(conn).map_err(|e| e.to_string())
+}
+
+/// Where a running DeskBuddy listens for later launches, one per X display.
+fn launch_socket() -> std::path::PathBuf {
+    let display = std::env::var("DISPLAY").unwrap_or_default().replace('/', "_");
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+        .join(format!("desk-buddy{display}.sock"))
+}
+
+/// Each connection to `path` is a later launch: show the window, as a tray click would.
+fn listen_for_launches(path: &std::path::Path, shared: Arc<Shared>) {
+    // nothing answered on it (checked in main): a crashed run left it behind
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("desk-buddy: stale {} not removed: {e}", path.display());
+        }
+    }
+    let listener = match std::os::unix::net::UnixListener::bind(path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("desk-buddy: {} not bound, relaunching won't show this one: {e}", path.display());
+            return;
+        }
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stream.is_ok() {
+                shared.show.store(true, Ordering::Relaxed);
+                shared.repaint();
+            }
+        }
+    });
+}
+
 /// (mapped, window position, pointer position), as the heartbeat thread last saw them.
 type HeartbeatSeen = (bool, Option<(i16, i16)>, Option<(i16, i16)>);
 
@@ -2195,6 +2577,11 @@ fn spawn_heartbeat(heartbeat: Arc<Shared>) {
                 }
             }
             let Some(w) = xwin else { continue };
+            if heartbeat.summon.swap(false, Ordering::Relaxed) {
+                if let Err(e) = summon_here(&conn, root, w) {
+                    eprintln!("desk-buddy: bring window to this workspace failed: {e}");
+                }
+            }
             let mapped = conn
                 .get_window_attributes(w)
                 .ok()
@@ -2240,12 +2627,22 @@ fn spawn_heartbeat(heartbeat: Arc<Shared>) {
 
 fn main() -> Result<(), String> {
     let show = std::env::args().any(|a| a == "--show");
+    let socket = launch_socket();
+    // one DeskBuddy per display: two would both fire reminders, log sessions and dock icons
+    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        eprintln!("desk-buddy: already running, asked it to show itself");
+        return Ok(());
+    }
     let shared = Arc::new(Shared {
         toggle: AtomicBool::new(false),
+        summon: AtomicBool::new(false),
+        show: AtomicBool::new(false),
         start_pause: AtomicBool::new(false),
         quit: AtomicBool::new(false),
         menu_at: Mutex::new(None),
         reminder_actions: Mutex::new(Vec::new()),
+        wrap_up_actions: Mutex::new(Vec::new()),
+        wrap_up_notice: Mutex::new(None),
         phase: AtomicU8::new(tray::IDLE),
         ctx: Mutex::new(None),
         mapped: AtomicBool::new(false),
@@ -2253,6 +2650,7 @@ fn main() -> Result<(), String> {
         pointer_pos: Mutex::new(None),
     });
     spawn_heartbeat(Arc::clone(&shared));
+    listen_for_launches(&socket, Arc::clone(&shared));
     tray::start(shared.clone());
     let native = eframe::NativeOptions {
         viewport: viewport(show),
@@ -2282,6 +2680,14 @@ fn main() -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::pomodoro::Settings;
+
+    #[test]
+    fn wrap_up_asks_after_the_last_planned_round_or_every_unplanned_one() {
+        assert!(wrap_up_due(false, 1, 4));
+        assert!(!wrap_up_due(true, 3, 4));
+        assert!(wrap_up_due(true, 4, 4));
+        assert!(wrap_up_due(true, 1, 1));
+    }
 
     #[test]
     fn a_finished_focus_announces_the_break_that_follows() {
@@ -2506,10 +2912,14 @@ mod tests {
         let db = tasks::open_in_memory().unwrap();
         let shared = Arc::new(Shared {
             toggle: AtomicBool::new(false),
+        summon: AtomicBool::new(false),
+        show: AtomicBool::new(false),
             start_pause: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             menu_at: Mutex::new(None),
             reminder_actions: Mutex::new(Vec::new()),
+        wrap_up_actions: Mutex::new(Vec::new()),
+        wrap_up_notice: Mutex::new(None),
             phase: AtomicU8::new(tray::IDLE),
             ctx: Mutex::new(None),
             mapped: AtomicBool::new(true),
@@ -2524,6 +2934,7 @@ mod tests {
         App {
             shared,
             visible: true,
+            start_hidden: false,
             tab: Tab::Stats,
             theme: ui::theme::ThemeTab::new(&db),
             db,
@@ -2553,6 +2964,7 @@ mod tests {
             x: None,
             idle_check: Instant::now(),
             away_paused: false,
+            wrap_up: None,
             buddy: BuddyEngine::new(Instant::now()),
             wordmark_hovered: false,
             prev_pomo_state: State::Idle,
@@ -2566,6 +2978,7 @@ mod tests {
             cached_active: None,
             dnd_enabled: true,
             ui_scale_pct: 100,
+            checkpoint_min: 0,
         }
     }
 
@@ -2634,10 +3047,10 @@ mod tests {
         ui::apply_style(&ctx);
         let mut app = test_app();
         app.tab = Tab::Tasks;
+        app.tasks_tab.open_test_editor();
         app.tasks_tab.open_test_calendar();
         app.tasks_tab.request_capture_focus();
         app.settings_open = true;
-        app.tasks_tab.open_test_editor();
         app.toasts.push("Done", ui::toast::ToastKind::Info, None);
 
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
@@ -2805,6 +3218,128 @@ mod tests {
         let reset = app.pomo.reset();
         app.handle(reset);
         assert!(app.active_phase_started_at.is_none());
+    }
+
+    #[test]
+    fn a_focus_cut_off_by_a_crash_is_logged_on_the_next_start() {
+        let mut app = test_app();
+        let a = tasks::add(&app.db, "A", "pomodoro").unwrap().id;
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(a));
+        let ev = app.pomo.tick(Duration::from_secs(7 * 60 + 5));
+        app.handle(ev);
+        app.checkpoint_focus();
+        // the process dies here: no FocusEnded, no on_exit
+        recover_focus_checkpoint(&app.db).unwrap();
+        let (secs, done): (i64, i64) = app
+            .db
+            .query_row("SELECT seconds, completed FROM sessions WHERE task_id = ?1", [a], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((secs, done), (425, 0));
+        assert_eq!(tasks::get_setting(&app.db, FOCUS_CHECKPOINT_KEY).as_deref(), Some(""));
+        recover_focus_checkpoint(&app.db).unwrap();
+        let n: i64 = app.db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "recovered once");
+    }
+
+    #[test]
+    fn a_focus_that_ends_normally_leaves_no_checkpoint() {
+        let mut app = test_app();
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(tasks::add(&app.db, "A", "pomodoro").unwrap().id));
+        let total = app.pomo.total();
+        let ev = app.pomo.tick(Duration::from_secs(120));
+        app.handle(ev);
+        app.checkpoint_focus();
+        let ev = app.pomo.tick(total);
+        app.handle(ev);
+        recover_focus_checkpoint(&app.db).unwrap();
+        let n: i64 = app.db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "only the real session, nothing recovered twice");
+    }
+
+    fn secs_on(app: &App, id: i64) -> (i64, i64) {
+        app.db
+            .query_row(
+                "SELECT COALESCE(SUM(seconds), 0), COALESCE(MAX(completed), 0) FROM sessions WHERE task_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn finishing_the_target_mid_focus_logs_it_and_keeps_the_timer_going() {
+        let mut app = test_app();
+        let a = tasks::add(&app.db, "Report", "pomodoro").unwrap().id;
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(a));
+        app.refresh_db_cache();
+        let ev = app.pomo.tick(Duration::from_secs(300));
+        app.handle(ev);
+        let toasts = app.toasts.len();
+        tasks::set_done(&app.db, a, true).unwrap();
+        app.refresh_db_cache();
+        assert_eq!(secs_on(&app, a), (300, 1), "credited, and counted as completed work");
+        assert_eq!(app.pomo.state(), State::Running);
+        assert_eq!(app.focus.as_ref().map(|f| f.0), Some(None), "free focus from here");
+        assert_eq!(app.toasts.len(), toasts, "the completion toast says it; no second one");
+    }
+
+    #[test]
+    fn picking_a_task_on_the_focus_tab_mid_focus_splits_the_credit() {
+        let mut app = test_app();
+        let a = tasks::add(&app.db, "A", "pomodoro").unwrap().id;
+        let b = tasks::add(&app.db, "B", "pomodoro").unwrap().id;
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(a));
+        app.refresh_db_cache();
+        let ev = app.pomo.tick(Duration::from_secs(240));
+        app.handle(ev);
+        tasks::set_active(&app.db, Some(b)).unwrap(); // what the picker does
+        app.refresh_db_cache();
+        assert_eq!(secs_on(&app, a).0, 240);
+        assert_eq!(app.focus.as_ref().map(|f| f.0), Some(Some(b)));
+    }
+
+    #[test]
+    fn one_more_round_adds_a_round_without_starting_anything() {
+        let mut app = test_app();
+        let t = tasks::add(&app.db, "Essay", "pomodoro").unwrap();
+        tasks::set_focus_plan(&app.db, t.id, Some(1), None).unwrap();
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(t.id));
+        app.refresh_db_cache();
+        let total = app.pomo.total();
+        let ev = app.pomo.tick(total);
+        app.handle(ev);
+        assert!(app.wrap_up.is_some(), "the plan ran out: it asks");
+        let phase = app.pomo.phase();
+        app.answer_wrap_up(t.id, ui::pomodoro::WrapUp::OneMore);
+        assert_eq!((app.pomo.phase(), app.pomo.rounds()), (phase, 2), "the break goes on");
+        let plan = tasks::active(&app.db).unwrap().unwrap().rounds;
+        assert_eq!(plan, Some(2), "the task keeps the extra round");
+        let ev = app.pomo.tick(app.pomo.remaining());
+        app.handle(ev);
+        assert_eq!((app.pomo.state(), app.pomo.round()), (State::Idle, 2), "waits for Start");
+    }
+
+    #[test]
+    fn switching_the_target_mid_focus_splits_the_credit() {
+        let mut app = test_app();
+        let a = tasks::add(&app.db, "A", "pomodoro").unwrap().id;
+        let b = tasks::add(&app.db, "B", "pomodoro").unwrap().id;
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(a));
+        let total = app.pomo.total();
+        let ev = app.pomo.tick(Duration::from_secs(600));
+        app.handle(ev);
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(b));
+        app.refresh_db_cache();
+        assert_eq!(app.pomo.state(), State::Running, "the focus keeps running");
+        let ev = app.pomo.tick(total - Duration::from_secs(600));
+        app.handle(ev);
+        let secs = |id| -> i64 {
+            app.db
+                .query_row("SELECT COALESCE(SUM(seconds), 0) FROM sessions WHERE task_id = ?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!((secs(a), secs(b)), (600, total.as_secs() as i64 - 600));
+        assert_eq!(tasks::focus_total(&app.db, b), total.as_secs() as i64 - 600, "B's part completed");
     }
 
     #[test]
