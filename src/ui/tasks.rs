@@ -63,7 +63,12 @@ struct Pick {
 /// The contextual editor's draft: edits reach the database only on Save.
 #[derive(Clone)]
 struct Draft {
+    /// The task being edited; for a new task, 0 until Add saves it.
     id: i64,
+    /// A task not yet in the database: the floating New task form.
+    new: bool,
+    /// Put the cursor in the title on the first frame.
+    focus_title: bool,
     title: String,
     notes: String,
     due: Option<NaiveDate>,
@@ -104,22 +109,9 @@ struct RowMeta {
 #[derive(Default)]
 pub struct TasksTab {
     pub view: View,
+    /// The one-line quick add: a title, Enter, done. Everything else is in the
+    /// floating New task form.
     add: String,
-    /// The kind the add row creates: `pomodoro` (focusable) or `reminder`.
-    add_kind: String,
-    add_notes: String,
-    add_due: Option<NaiveDate>,
-    /// The time of a new reminder.
-    add_time: TimeInput,
-    /// Index into REPEATS.
-    add_repeat: usize,
-    /// Touched Rounds stepper for a new timer; None stores NULL — follow the globals.
-    add_rounds: Option<u32>,
-    /// Touched Break stepper (seconds) for a new timer; None stores NULL.
-    add_break_secs: Option<u64>,
-    add_pick: Pick,
-    /// The options row stays open after `+ New task` or while `Reminder` is selected.
-    expanded: bool,
     /// Where the last added task went, e.g. "Added to Upcoming · Dec 9".
     added: Option<String>,
     /// Inline quick-capture validation message.
@@ -209,7 +201,9 @@ impl TasksTab {
         active_focus: Option<(Option<i64>, bool)>,
     ) -> Option<TasksAction> {
         self.refresh_cache(db, today);
-        self.render_header_bar(ui, p);
+        if self.render_header_bar(ui, p) {
+            self.open_new(today);
+        }
         // the header may have switched the view: reload before the body reads the cache
         self.refresh_cache(db, today);
         ui.add_space(10.0);
@@ -223,25 +217,19 @@ impl TasksTab {
             ui.add_space(6.0);
         }
 
-        let wide = ctx.screen_rect().width() >= DRAWER_MIN_SCREEN_W;
-        if wide && self.draft.is_some() {
+        // editing a task docks beside the list when there is room; a new task floats
+        let floating = ctx.screen_rect().width() < DRAWER_MIN_SCREEN_W
+            || self.draft.as_ref().is_some_and(|d| d.new);
+        if !floating && self.draft.is_some() {
             self.render_drawer_editor(ui, db, today, p);
         }
 
         let action = self.render_main_body(ui, db, today, p, active_focus);
 
-        if !wide && self.draft.is_some() {
+        if floating && self.draft.is_some() {
             self.render_modal_editor(ctx, db, today, p);
         }
 
-        calendar(
-            ctx,
-            "add-calendar",
-            today,
-            &mut self.add_pick,
-            &mut self.add_due,
-            p,
-        );
         if let Some(d) = self.draft.as_mut() {
             calendar(ctx, "calendar", today, &mut d.pick, &mut d.due, p);
         }
@@ -283,13 +271,17 @@ impl TasksTab {
 
     #[cfg(test)]
     pub fn open_test_calendar(&mut self) {
-        self.add_pick.month = Some((2026, 12));
+        if let Some(d) = self.draft.as_mut() {
+            d.pick.month = Some((2026, 12));
+        }
     }
 
     #[cfg(test)]
     pub fn open_test_editor(&mut self) {
         self.draft = Some(Draft {
             id: 1,
+            new: false,
+            focus_title: false,
             title: "Test task".into(),
             notes: String::new(),
             due: None,
@@ -307,9 +299,6 @@ impl TasksTab {
 
     /// Closes any open date-picker calendar popover, returning `true` if one closed.
     pub fn escape_calendar(&mut self) -> bool {
-        if self.add_pick.month.take().is_some() {
-            return true;
-        }
         if let Some(d) = self.draft.as_mut() {
             if d.pick.month.take().is_some() {
                 return true;
@@ -329,7 +318,9 @@ impl TasksTab {
         self.escape_calendar() || self.escape_editor()
     }
 
-    fn render_header_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// The sub-tabs and `+ New task`; true when that was clicked.
+    fn render_header_bar(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
+        let mut new_task = false;
         let (today_n, upcoming_n) = self
             .cache
             .as_ref()
@@ -362,12 +353,48 @@ impl TasksTab {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let btn_text = if compact { "+ New" } else { "+ New task" };
-                if render_primary_btn(ui, btn_text, 36.0, 0.0, p).clicked() {
-                    self.expanded = true;
-                    self.request_capture_focus();
-                }
+                new_task = render_primary_btn(ui, btn_text, 36.0, 0.0, p).clicked();
             });
         });
+        new_task
+    }
+
+    /// The floating New task form, carrying whatever was typed in the quick add.
+    /// It lands where it was opened: on Today it is due today.
+    fn open_new(&mut self, today: NaiveDate) {
+        self.err = None;
+        self.validation_err = None;
+        self.draft = Some(Draft {
+            id: 0,
+            new: true,
+            focus_title: true,
+            title: std::mem::take(&mut self.add),
+            notes: String::new(),
+            due: (self.view == View::Today).then_some(today),
+            reminder: false,
+            original_reminder: false,
+            time: TimeInput::from(default_reminder(chrono::Local::now().naive_local()).1),
+            repeat: 0,
+            rounds: None,
+            break_secs: None,
+            pick: Pick::default(),
+            confirm_delete: false,
+            validation_err: None,
+        });
+    }
+
+    /// After the editor closed: a task the New task form added shows where it went.
+    fn editor_closed(&mut self, d: Draft, today: NaiveDate) {
+        if d.new && d.id != 0 {
+            self.view = landing(d.due, today);
+            let place = if self.view == View::Today { "Today" } else { "Upcoming" };
+            let time = d.time.value().filter(|_| d.reminder);
+            let when = d
+                .due
+                .map(|day| format!(" · {}", chip_text(day, time, false, repeat_at(d.repeat), today)))
+                .unwrap_or_default();
+            self.added = Some(format!("Added {} to {place}{when}", d.title.trim()));
+        }
     }
 
     fn render_main_body(
@@ -419,20 +446,7 @@ impl TasksTab {
         today: NaiveDate,
         p: &Palette,
     ) {
-        let reminder = self.add_kind == "reminder";
-        let expanded = !self.add.trim().is_empty() || self.expanded || reminder;
-        if !expanded {
-            self.add_notes.clear();
-            self.add_repeat = 0;
-            self.add_due = None;
-            self.add_rounds = None;
-            self.add_break_secs = None;
-        }
-
-        let mut submit = false;
         let title_err = self.validation_err.as_deref() == Some(EMPTY_TITLE_ERR);
-        let reminder_err = self.validation_err.as_deref() == Some(INVALID_REMINDER_ERR);
-
         egui::Frame::none()
             .fill(p.surface)
             .stroke(egui::Stroke::new(1.0_f32, p.border))
@@ -440,54 +454,22 @@ impl TasksTab {
             .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                submit = self.render_capture_row_one(ui, reminder, title_err, p);
-                if expanded {
-                    ui.add_space(8.0);
-                    self.render_capture_options(ui, db, today, reminder, reminder_err, p);
-                }
+                let input_w = (ui.available_width() - 72.0).max(120.0);
+                let submit = ui
+                    .horizontal(|ui| {
+                        let (field, enter) = self.render_capture_input(ui, input_w, title_err, p);
+                        let submit = enter || render_primary_btn(ui, "Add", 36.0, 56.0, p).clicked();
+                        if submit {
+                            field.request_focus();
+                        }
+                        submit
+                    })
+                    .inner;
                 if submit {
                     self.submit_quick_capture(db, today);
                 }
                 self.render_capture_feedback(ui, p);
             });
-    }
-
-    fn render_capture_row_one(
-        &mut self,
-        ui: &mut egui::Ui,
-        reminder: bool,
-        title_err: bool,
-        p: &Palette,
-    ) -> bool {
-        let avail = ui.available_width();
-        let single_row = avail >= 360.0;
-        let input_w = if single_row {
-            (avail - 212.0).max(120.0)
-        } else {
-            avail.max(120.0)
-        };
-        let mut submit = false;
-        if single_row {
-            ui.horizontal(|ui| {
-                let (field, enter) = self.render_capture_input(ui, input_w, title_err, p);
-                submit |= enter;
-                submit |= self.render_capture_controls(ui, reminder, p);
-                if submit {
-                    field.request_focus();
-                }
-            });
-        } else {
-            let (field, enter) = self.render_capture_input(ui, input_w, title_err, p);
-            submit |= enter;
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                submit |= self.render_capture_controls(ui, reminder, p);
-            });
-            if submit {
-                field.request_focus();
-            }
-        }
-        submit
     }
 
     fn render_capture_input(
@@ -506,6 +488,11 @@ impl TasksTab {
         } else {
             p.border
         };
+        let hint = if self.view == View::Today {
+            "Add a task for today… (Enter)"
+        } else {
+            "Add a task… (Enter)"
+        };
         let field = egui::Frame::none()
             .fill(p.bg)
             .stroke(egui::Stroke::new(1.0_f32, border))
@@ -513,7 +500,7 @@ impl TasksTab {
             .inner_margin(egui::Margin::symmetric(10.0, 0.0))
             .show(ui, |ui| {
                 ui.allocate_ui_with_layout(
-                    egui::vec2((width - 20.0).max(80.0), 40.0),
+                    egui::vec2((width - 20.0).max(80.0), 36.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.add(
@@ -522,7 +509,7 @@ impl TasksTab {
                                 .frame(false)
                                 .desired_width(ui.available_width())
                                 .font(fonts::sans(400, 13.5))
-                                .hint_text("Add a task…"),
+                                .hint_text(hint),
                         )
                     },
                 )
@@ -542,124 +529,17 @@ impl TasksTab {
         (field, enter)
     }
 
-    fn render_capture_controls(&mut self, ui: &mut egui::Ui, reminder: bool, p: &Palette) -> bool {
-        if let Some(i) = render_kind_switch(ui, reminder, p) {
-            self.add_kind = (if i == 1 { "reminder" } else { "pomodoro" }).into();
-            if i == 1 {
-                self.expanded = true;
-                let (date, time) = default_reminder(chrono::Local::now().naive_local());
-                self.add_due = Some(date);
-                self.add_time = TimeInput::from(time);
-            } else if self.validation_err.as_deref() == Some(INVALID_REMINDER_ERR) {
-                self.validation_err = None;
-            }
-        }
-        render_primary_btn(ui, "Add", 36.0, 56.0, p).clicked()
-    }
-
-    fn render_capture_options(
-        &mut self,
-        ui: &mut egui::Ui,
-        db: &Connection,
-        today: NaiveDate,
-        reminder: bool,
-        reminder_err: bool,
-        p: &Palette,
-    ) {
-        let field_label = |ui: &mut egui::Ui, label: &str| {
-            ui.label(
-                egui::RichText::new(label)
-                    .font(fonts::sans(500, 12.0))
-                    .color(p.text_secondary),
-            );
-        };
-        ui.horizontal_wrapped(|ui| {
-            field_label(ui, "Date");
-            let date_bad = reminder_err && self.add_due.is_none();
-            date_button(
-                ui,
-                today,
-                &mut self.add_due,
-                &mut self.add_pick,
-                !reminder,
-                date_bad,
-                p,
-            );
-            if reminder {
-                field_label(ui, "Time");
-                let time_bad = reminder_err && self.add_time.value().is_none();
-                render_time_box(ui, &mut self.add_time, time_bad, p);
-            }
-            // the focus plan is a timer thing: reminders never get steppers, and an
-            // untouched stepper stores NULL — the new task follows the global settings
-            if !reminder {
-                let global = self.pomo_settings(db);
-                field_label(ui, "Rounds");
-                let rounds = self.add_rounds.unwrap_or(global.rounds);
-                if let Some(up) = render_stepper(
-                    ui,
-                    p,
-                    &rounds.to_string(),
-                    rounds > pomodoro::ROUNDS_MIN,
-                    rounds < pomodoro::ROUNDS_MAX,
-                ) {
-                    self.add_rounds = Some(if up { rounds + 1 } else { rounds - 1 });
-                }
-                field_label(ui, "Break");
-                let break_secs = self.add_break_secs.unwrap_or(global.short.as_secs());
-                if let Some(up) = render_stepper(
-                    ui,
-                    p,
-                    &format_duration(break_secs),
-                    break_secs > pomodoro::BREAK_SECS_MIN,
-                    break_secs < pomodoro::BREAK_SECS_MAX,
-                ) {
-                    self.add_break_secs = Some(step(break_secs, up));
-                }
-            }
-            field_label(ui, "Repeat");
-            repeat_input(ui, &mut self.add_repeat, &mut self.add_due, today);
-        });
-        if self.validation_err.as_deref() == Some(INVALID_REMINDER_ERR)
-            && (!reminder || (self.add_due.is_some() && self.add_time.value().is_some()))
-        {
-            self.validation_err = None;
-        }
-        ui.add_space(6.0);
-        egui::Frame::none()
-            .fill(p.bg)
-            .stroke(egui::Stroke::new(1.0_f32, p.border))
-            .rounding(5.0)
-            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.add_notes)
-                        .frame(false)
-                        .font(fonts::sans(400, 12.5))
-                        .hint_text("Notes (optional)")
-                        .desired_width(ui.available_width()),
-                );
-            });
-    }
-
     fn render_capture_feedback(&self, ui: &mut egui::Ui, p: &Palette) {
-        if let Some(err_msg) = &self.validation_err {
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(err_msg)
-                    .font(fonts::sans(500, 11.5))
-                    .color(p.red),
-            );
-        } else if let Some(added) = &self.added {
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(added)
-                    .font(fonts::sans(400, 11.5))
-                    .color(p.muted),
-            );
-        }
+        let (text, color) = match (&self.validation_err, &self.added) {
+            (Some(e), _) => (e.as_str(), p.red),
+            (None, Some(a)) => (a.as_str(), p.muted),
+            (None, None) => ("Need a date, reminder or repeat? Use + New task.", p.muted),
+        };
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(text).font(fonts::sans(400, 11.5)).color(color));
     }
 
+    /// The quick add: a timer task, due today when added on Today, else undated.
     fn submit_quick_capture(&mut self, db: &Connection, today: NaiveDate) {
         self.err = None;
         self.validation_err = None;
@@ -667,63 +547,15 @@ impl TasksTab {
             self.validation_err = Some(EMPTY_TITLE_ERR.into());
             return;
         }
-        let reminder = self.add_kind == "reminder";
-        let time = match (reminder, self.add_due, self.add_time.value()) {
-            (false, _, _) => None,
-            (true, Some(_), Some(t)) => Some(t),
-            (true, _, _) => {
-                self.validation_err = Some(INVALID_REMINDER_ERR.into());
-                return;
+        let due = (self.view == View::Today).then_some(today);
+        match tasks::add_with(db, &self.add, "pomodoro", "", due, None, None, None) {
+            Ok(t) => {
+                self.view = landing(t.due, today);
+                let place = if self.view == View::Today { "Today" } else { "Upcoming" };
+                self.added = Some(format!("Added {} to {place}", t.title));
+                self.add.clear();
             }
-        };
-        let repeat = repeat_at(self.add_repeat);
-        // one transaction: a failed repeat write must not leave a one-off task behind
-        let added = db.unchecked_transaction().and_then(|tx| {
-            let mut t = tasks::add_with(
-                &tx,
-                &self.add,
-                &self.add_kind,
-                &self.add_notes,
-                self.add_due,
-                time,
-                self.add_rounds,
-                self.add_break_secs,
-            )?;
-            if repeat.is_some() {
-                tasks::set_repeat(&tx, t.id, repeat)?;
-                t.repeat = repeat;
-            }
-            tx.commit()?;
-            Ok(t)
-        });
-        match added {
-            Ok(t) => self.finish_quick_capture(&t, reminder, today),
             Err(e) => self.err = Some(format!("cannot add: {e}")),
-        }
-    }
-
-    fn finish_quick_capture(&mut self, t: &Task, reminder: bool, today: NaiveDate) {
-        self.view = landing(t.due, today);
-        let place = if self.view == View::Today {
-            "Today"
-        } else {
-            "Upcoming"
-        };
-        let when = t
-            .due
-            .map(|d| format!(" · {}", chip_text(d, t.remind_time, false, t.repeat, today)))
-            .unwrap_or_default();
-        self.added = Some(format!("Added to {place}{when}"));
-        self.add.clear();
-        self.add_notes.clear();
-        self.add_repeat = 0;
-        self.expanded = false;
-        if reminder {
-            let (date, time) = default_reminder(chrono::Local::now().naive_local());
-            self.add_due = Some(date);
-            self.add_time = TimeInput::from(time);
-        } else {
-            self.add_due = None;
         }
     }
 
@@ -954,6 +786,8 @@ impl TasksTab {
         let reminder = t.kind == "reminder";
         self.draft = Some(Draft {
             id: t.id,
+            new: false,
+            focus_title: false,
             title: t.title.clone(),
             notes: t.notes.clone(),
             due: t.due,
@@ -994,7 +828,9 @@ impl TasksTab {
             egui::Stroke::new(1.0_f32, p.border),
         );
         if close {
-            self.draft = None;
+            if let Some(d) = self.draft.take() {
+                self.editor_closed(d, today);
+            }
         }
     }
 
@@ -1022,11 +858,16 @@ impl TasksTab {
 
         let modal_w = (screen.width() - 48.0).clamp(280.0, 420.0);
         let fields_max_h = (screen.height() - 180.0).max(120.0);
-        let mut close = backdrop_clicked && !cal_open;
+        // a click beside the New task form must not throw away what was typed
+        let new = self.draft.as_ref().is_some_and(|d| d.new);
+        let mut close = backdrop_clicked && !cal_open && !new;
 
+        // pinned from the top: switching Focus/Reminder changes the height, and a
+        // centred form would jump under the pointer
+        let top = ((screen.height() - 540.0) / 2.0).max(16.0);
         egui::Area::new(egui::Id::new("task-editor-modal"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top))
             .fade_in(false)
             .constrain(true)
             .show(ctx, |ui| {
@@ -1044,7 +885,9 @@ impl TasksTab {
             });
 
         if close {
-            self.draft = None;
+            if let Some(d) = self.draft.take() {
+                self.editor_closed(d, today);
+            }
         }
     }
 
@@ -1087,7 +930,7 @@ impl TasksTab {
 fn render_editor_header(ui: &mut egui::Ui, d: &mut Draft, today: NaiveDate, p: &Palette) {
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("Edit task")
+            egui::RichText::new(if d.new { "New task" } else { "Edit task" })
                 .font(fonts::sans(600, 15.0))
                 .color(p.fg),
         );
@@ -1215,10 +1058,14 @@ fn render_editor_title_notes(ui: &mut egui::Ui, d: &mut Draft, title_err: bool, 
                 egui::TextEdit::singleline(&mut d.title)
                     .frame(false)
                     .font(fonts::sans(400, 13.5))
+                    .hint_text("What needs doing?")
                     .desired_width(ui.available_width()),
             )
         })
         .inner;
+    if std::mem::take(&mut d.focus_title) {
+        title_resp.request_focus();
+    }
     if title_resp.changed() && !d.title.trim().is_empty() && title_err {
         d.validation_err = None;
     }
@@ -1251,7 +1098,8 @@ fn render_editor_actions(
 ) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
-        if render_primary_btn(ui, "Save", 36.0, 72.0, p).clicked() {
+        let label = if d.new { "Add task" } else { "Save" };
+        if render_primary_btn(ui, label, 36.0, 72.0, p).clicked() {
             if d.title.trim().is_empty() {
                 d.validation_err = Some(EMPTY_TITLE_ERR.into());
             } else if d.reminder && (d.due.is_none() || d.time.value().is_none()) {
@@ -1267,7 +1115,10 @@ fn render_editor_actions(
                 // update() runs, keeping its own re-arm rule authoritative.
                 let original = if d.original_reminder { "reminder" } else { "pomodoro" };
                 // one transaction: a failing step must not leave the row half-saved
-                let saved = db.unchecked_transaction().and_then(|tx| {
+                let saved = if d.new {
+                    add_draft(db, d, kind, time)
+                } else {
+                    db.unchecked_transaction().and_then(|tx| {
                     if kind != original {
                         tasks::set_kind(&tx, d.id, kind, time)?;
                     }
@@ -1275,7 +1126,8 @@ fn render_editor_actions(
                     tasks::set_repeat(&tx, d.id, repeat_at(d.repeat))?;
                     tasks::set_focus_plan(&tx, d.id, d.rounds, d.break_secs)?;
                     tx.commit()
-                });
+                    })
+                };
                 match saved {
                     Ok(()) => close = true,
                     Err(e) => *err_out = Some(format!("cannot save: {e}")),
@@ -1286,6 +1138,9 @@ fn render_editor_actions(
             close = true;
         }
     });
+    if d.new {
+        return close; // nothing to delete yet
+    }
     ui.add_space(10.0);
     ui.painter().hline(
         ui.available_rect_before_wrap().left()..=ui.available_rect_before_wrap().right(),
@@ -1324,6 +1179,19 @@ fn render_editor_actions(
         }
     }
     close
+}
+
+/// The New task form's Add: the whole task in one transaction. On success the draft
+/// carries the new id, which tells the tab it was added.
+fn add_draft(db: &Connection, d: &mut Draft, kind: &str, time: Option<NaiveTime>) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let t = tasks::add_with(&tx, &d.title, kind, &d.notes, d.due, time, d.rounds, d.break_secs)?;
+    if let Some(r) = repeat_at(d.repeat) {
+        tasks::set_repeat(&tx, t.id, Some(r))?;
+    }
+    tx.commit()?;
+    d.id = t.id;
+    Ok(())
 }
 
 fn render_underline_tab(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) -> bool {
@@ -1371,7 +1239,12 @@ fn render_kind_switch(ui: &mut egui::Ui, reminder: bool, p: &Palette) -> Option<
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for (idx, label) in ["Focus", "Reminder"].into_iter().enumerate() {
+                let mut kinds: Vec<_> = ["Focus", "Reminder"].into_iter().enumerate().collect();
+                // a right-aligned row lays out back to front: keep Focus on the left
+                if ui.layout().prefer_right_to_left() {
+                    kinds.reverse();
+                }
+                for (idx, label) in kinds {
                     let selected = idx == usize::from(reminder);
                     let fill = if selected {
                         p.accent
@@ -2393,7 +2266,7 @@ mod tests {
             let mut tab = TasksTab::new();
             let (texts, _) = run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]);
             let find = |text: &str| texts.iter().find(|(s, _)| s == text).map(|(_, r)| *r);
-            for what in ["+ New task", "Add a task…", "Add", "Ship the release"] {
+            for what in ["+ New task", "Add a task for today… (Enter)", "Add", "Ship the release"] {
                 let r = find(what).unwrap_or_else(|| panic!("{what} is not drawn at {size:?}"));
                 assert!(
                     screen.contains_rect(r),
@@ -2982,12 +2855,6 @@ mod tests {
             break_secs: None,
             repeat: None,
         };
-        tab.add_pick.month = Some((2026, 12));
-        assert!(tab.escape());
-        assert!(
-            tab.add_pick.month.is_none(),
-            "the add row's calendar closes first"
-        );
         tab.open(&task);
         tab.draft.as_mut().unwrap().pick.month = Some((2026, 12));
         assert!(tab.escape());
@@ -3001,7 +2868,7 @@ mod tests {
     }
 
     #[test]
-    fn the_composer_offers_rounds_and_break_steppers_for_timers_only() {
+    fn the_new_task_form_offers_rounds_and_break_for_timers_only() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
         let db = tasks::open_in_memory().unwrap();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(778.0, 568.0));
@@ -3009,8 +2876,9 @@ mod tests {
         crate::ui::apply_style(&ctx);
         ctx.style_mut(|s| s.animation_time = 0.0);
         let mut tab = TasksTab::new();
-        tab.expanded = true;
+        tab.open_new(today);
 
+        drop(run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]));
         let (texts, _) = run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]);
         assert!(
             texts.iter().any(|(s, _)| s == "Rounds"),
@@ -3022,7 +2890,7 @@ mod tests {
         );
 
         // reminders are alerts, not focus targets: no plan steppers
-        tab.add_kind = "reminder".into();
+        tab.draft.as_mut().unwrap().reminder = true;
         let (texts, _) = run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]);
         assert!(
             !texts.iter().any(|(s, _)| s == "Rounds"),
@@ -3035,7 +2903,7 @@ mod tests {
     }
 
     #[test]
-    fn the_composer_stores_touched_steppers_and_null_when_untouched() {
+    fn the_new_task_form_stores_touched_steppers_and_null_when_untouched() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
         let db = tasks::open_in_memory().unwrap();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(778.0, 568.0));
@@ -3043,7 +2911,6 @@ mod tests {
         crate::ui::apply_style(&ctx);
         ctx.style_mut(|s| s.animation_time = 0.0);
         let mut tab = TasksTab::new();
-        tab.expanded = true;
         let find = |texts: &[(String, egui::Rect)], s: &str| {
             texts.iter().find(|(t, _)| t == s).map(|(_, r)| *r)
         };
@@ -3055,9 +2922,13 @@ mod tests {
                 .unwrap()
         };
         let click_add = |tab: &mut TasksTab, title: &str| {
-            tab.add = title.into();
+            if tab.draft.is_none() {
+                tab.open_new(today);
+            }
+            tab.draft.as_mut().unwrap().title = title.into();
+            drop(run_tab(&ctx, screen, tab, &db, today, None, vec![]));
             let (texts, _) = run_tab(&ctx, screen, tab, &db, today, None, vec![]);
-            let add_r = find(&texts, "Add").unwrap();
+            let add_r = find(&texts, "Add task").unwrap();
             drop(run_tab(
                 &ctx,
                 screen,
@@ -3078,8 +2949,10 @@ mod tests {
             "untouched steppers store NULL"
         );
 
+        assert!(tab.draft.is_none(), "Add task closes the form");
         // touching the Rounds stepper stores the explicit value
-        tab.add = "Planned".into();
+        tab.open_new(today);
+        drop(run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]));
         let (texts, _) = run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]);
         let rounds_r = find(&texts, "Rounds").unwrap();
         let plus = texts
@@ -3219,19 +3092,6 @@ mod tests {
         crate::ui::apply_style(&ctx);
         ctx.style_mut(|s| s.animation_time = 0.0);
         let mut tab = TasksTab::new();
-        tab.expanded = true;
-
-        // the undated add button reads "No date", the editor's (due today) reads
-        // "today"; the drawer's own widgets sit right of the drawer's left edge
-        let button_in = |texts: &[(String, egui::Rect)], label: &str| {
-            texts
-                .iter()
-                .find(|(s, r)| {
-                    s == label && (r.left() >= wide.width() - DRAWER_WIDTH) == (label == "today")
-                })
-                .unwrap_or_else(|| panic!("{label} date button not drawn"))
-                .1
-        };
         let click = |tab: &mut TasksTab, at: egui::Pos2| {
             drop(run_tab(&ctx, wide, tab, &db, today, None, click_events(at)));
         };
@@ -3245,29 +3105,16 @@ mod tests {
             .1;
         click(&mut tab, title_r.center());
         let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
-        let add = button_in(&texts, "No date").center();
-        let editor = button_in(&texts, "today").center();
-
-        click(&mut tab, add);
-        assert!(tab.add_pick.month.is_some(), "the click opens the calendar");
-
-        // clicking the button that owns the open calendar closes it again
-        click(&mut tab, add);
-        assert!(tab.add_pick.month.is_none(), "a second click closes it");
-
-        // opening again keeps it open past its own frame, then clicking the editor's
-        // date button moves the popover: that click is an outside click for the add
-        // row's calendar, and the editor's opens under its own button
-        click(&mut tab, add);
-        assert!(tab.add_pick.month.is_some());
+        let editor = texts
+            .iter()
+            .find(|(s, r)| s == "today" && r.left() >= wide.width() - DRAWER_WIDTH)
+            .unwrap_or_else(|| panic!("the editor's date button not drawn"))
+            .1
+            .center();
         click(&mut tab, editor);
         assert!(
             tab.draft.as_ref().is_some_and(|d| d.pick.month.is_some()),
             "the editor's calendar opens"
-        );
-        assert!(
-            tab.add_pick.month.is_none(),
-            "the add row's was an outside click"
         );
 
         // a second click on the same button closes only the calendar it owns
@@ -3287,7 +3134,6 @@ mod tests {
         crate::ui::apply_style(&ctx);
         ctx.style_mut(|s| s.animation_time = 0.0);
         let mut tab = TasksTab::new();
-        tab.expanded = true;
         tab.add = "Untouched".into();
         let (texts, _) = run_tab(&ctx, screen, &mut tab, &db, today, None, vec![]);
         println!(
@@ -3308,6 +3154,78 @@ mod tests {
             "EDITOR TEXTS: {:?}",
             texts2.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn the_quick_add_lands_in_the_tab_it_was_typed_in() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let mut tab = TasksTab::new();
+        tab.add = "Today thing".into();
+        tab.submit_quick_capture(&db, today);
+        tab.view = View::Upcoming;
+        tab.add = "Someday thing".into();
+        tab.submit_quick_capture(&db, today);
+        let due = |title: &str| {
+            tasks::open_tasks(&db).unwrap().into_iter().find(|t| t.title == title).unwrap().due
+        };
+        assert_eq!((due("Today thing"), due("Someday thing")), (Some(today), None));
+        assert_eq!(tab.view, View::Upcoming, "the view stays where the user is");
+    }
+
+    #[test]
+    fn new_task_floats_carries_the_typed_title_and_adds_a_reminder() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut tab = TasksTab::new();
+        tab.add = "Call mum".into();
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let new_r = texts.iter().find(|(s, _)| s == "+ New task").unwrap().1;
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(new_r.center())));
+        let d = tab.draft.as_mut().expect("the form opens");
+        assert!(d.new && d.title == "Call mum" && d.due == Some(today));
+        d.reminder = true;
+        d.time = TimeInput::from(NaiveTime::from_hms_opt(18, 30, 0).unwrap());
+        d.repeat = 1;
+        let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
+        let form = ctx.memory(|m| m.area_rect(egui::Id::new("task-editor-modal"))).unwrap();
+        assert!(wide.contains_rect(form), "floats inside the window, even when wide");
+        for label in ["New task", "TITLE", "NOTES", "DATE", "TIME", "REPEAT", "Add task", "Cancel", "Weekdays"] {
+            let r = texts
+                .iter()
+                .find(|(s, r)| s == label && form.intersects(*r))
+                .unwrap_or_else(|| panic!("{label} is not in the form"))
+                .1;
+            assert!(form.contains_rect(r), "{label} at {r:?} spills out of the form {form:?}");
+        }
+        let add_r = texts.iter().find(|(s, _)| s == "Add task").unwrap().1;
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(add_r.center())));
+        assert!(tab.draft.is_none(), "closes on add");
+        let t = tasks::due_until(&db, today).unwrap().pop().unwrap();
+        assert_eq!(
+            (t.title.as_str(), t.kind.as_str(), t.remind_time, t.repeat),
+            ("Call mum", "reminder", NaiveTime::from_hms_opt(18, 30, 0), Some(Repeat::Daily))
+        );
+        assert!(tab.added.as_deref().is_some_and(|a| a.starts_with("Added Call mum to Today")));
+    }
+
+    #[test]
+    fn a_click_beside_the_new_task_form_keeps_what_was_typed() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let db = tasks::open_in_memory().unwrap();
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let ctx = egui::Context::default();
+        crate::ui::apply_style(&ctx);
+        let mut tab = TasksTab::new();
+        tab.open_new(today);
+        tab.draft.as_mut().unwrap().title = "Half typed".into();
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]));
+        drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(egui::pos2(10.0, 590.0))));
+        assert_eq!(tab.draft.as_ref().map(|d| d.title.as_str()), Some("Half typed"));
     }
 
     #[test]

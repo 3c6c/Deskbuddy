@@ -936,7 +936,7 @@ fn render_progress_meter(ui: &mut egui::Ui, pomo: &Pomodoro, p: &Palette) {
     };
     let left_pad = ((avail - meter_w) * 0.5).max(0.0);
     let kicker = fonts::kicker_job(
-        &format!("TIME REMAINING · {}%", metrics.remaining_pct),
+        &format!("ELAPSED · {}%", 100 - metrics.remaining_pct), // the bars fill as time passes
         p.muted,
     );
 
@@ -992,7 +992,7 @@ fn render_target_picker(
 ) {
     let selected_text = match active {
         Some(t) => format!("Working on: {}", t.title),
-        None => "Free focus (no task)".to_owned(),
+        None => "Free focus (no task) — pick a task".to_owned(),
     };
     let avail = ui.available_width();
     let picker_w = avail.clamp(220.0, 380.0).min(avail);

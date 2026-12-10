@@ -1443,7 +1443,7 @@ impl App {
 
     /// The focus target changed mid-focus, by any path (Tasks tab, Focus tab picker,
     /// the task finished or deleted): the time so far goes to the old target, the rest
-    /// to the new one. A target finished mid-focus says what happens next.
+    /// to the new one.
     fn follow_focus_target(&mut self) {
         let new = self.cached_active.as_ref().map(|t| t.id);
         let Some(old) = self.focus.as_ref().map(|f| f.0) else {
@@ -1453,16 +1453,6 @@ impl App {
             return;
         }
         self.switch_focus_credit(new);
-        let finished = old
-            .and_then(|id| tasks::done(&self.db).ok()?.into_iter().find(|t| t.id == id))
-            .filter(|_| new.is_none());
-        if let Some(t) = finished {
-            self.toasts.push(
-                format!("{} done — its time is logged. The timer keeps going; pick the next task below.", t.title),
-                ui::toast::ToastKind::Success,
-                None,
-            );
-        }
     }
 
     /// The time so far goes to the current target, the rest to `id`, whose own plan
@@ -1549,8 +1539,17 @@ impl App {
                     self.buddy
                         .on_app_event(BuddyAppEvent::TaskCompleted { all_done }, Instant::now());
                 }
+                let focusing_it = self.pomo.state() != State::Idle
+                    && self.pomo.phase() == Phase::Focus
+                    && self.focus.as_ref().is_some_and(|f| f.0 == Some(task_id));
                 let (msg, kind) = if was_done {
                     (format!("{title} reopened"), ui::toast::ToastKind::Info)
+                } else if focusing_it {
+                    // one toast, not two stacked over the timer's buttons
+                    (
+                        format!("{title} completed — its time is logged; the timer goes on as free focus"),
+                        ui::toast::ToastKind::Success,
+                    )
                 } else {
                     (format!("{title} completed"), ui::toast::ToastKind::Success)
                 };
@@ -3043,10 +3042,10 @@ mod tests {
         ui::apply_style(&ctx);
         let mut app = test_app();
         app.tab = Tab::Tasks;
+        app.tasks_tab.open_test_editor();
         app.tasks_tab.open_test_calendar();
         app.tasks_tab.request_capture_focus();
         app.settings_open = true;
-        app.tasks_tab.open_test_editor();
         app.toasts.push("Done", ui::toast::ToastKind::Info, None);
 
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
@@ -3276,7 +3275,7 @@ mod tests {
         assert_eq!(secs_on(&app, a), (300, 1), "credited, and counted as completed work");
         assert_eq!(app.pomo.state(), State::Running);
         assert_eq!(app.focus.as_ref().map(|f| f.0), Some(None), "free focus from here");
-        assert_eq!(app.toasts.len(), toasts + 1, "says what happens next");
+        assert_eq!(app.toasts.len(), toasts, "the completion toast says it; no second one");
     }
 
     #[test]
