@@ -677,21 +677,23 @@ impl TasksTab {
             }
         };
         let repeat = repeat_at(self.add_repeat);
-        let added = tasks::add_with(
-            db,
-            &self.add,
-            &self.add_kind,
-            &self.add_notes,
-            self.add_due,
-            time,
-            self.add_rounds,
-            self.add_break_secs,
-        )
-        .and_then(|mut t| {
+        // one transaction: a failed repeat write must not leave a one-off task behind
+        let added = db.unchecked_transaction().and_then(|tx| {
+            let mut t = tasks::add_with(
+                &tx,
+                &self.add,
+                &self.add_kind,
+                &self.add_notes,
+                self.add_due,
+                time,
+                self.add_rounds,
+                self.add_break_secs,
+            )?;
             if repeat.is_some() {
-                tasks::set_repeat(db, t.id, repeat)?;
+                tasks::set_repeat(&tx, t.id, repeat)?;
                 t.repeat = repeat;
             }
+            tx.commit()?;
             Ok(t)
         });
         match added {
@@ -1263,19 +1265,17 @@ fn render_editor_actions(
                 // so update()'s kind-conditional remind_time CASE then writes on
                 // top of the settled row instead of fighting it. Same kind: only
                 // update() runs, keeping its own re-arm rule authoritative.
-                let saved = if kind
-                    != if d.original_reminder {
-                        "reminder"
-                    } else {
-                        "pomodoro"
-                    } {
-                    tasks::set_kind(db, d.id, kind, time)
-                        .and_then(|()| tasks::update(db, d.id, &d.title, &d.notes, d.due, time))
-                } else {
-                    tasks::update(db, d.id, &d.title, &d.notes, d.due, time)
-                }
-                .and_then(|()| tasks::set_repeat(db, d.id, repeat_at(d.repeat)))
-                .and_then(|()| tasks::set_focus_plan(db, d.id, d.rounds, d.break_secs));
+                let original = if d.original_reminder { "reminder" } else { "pomodoro" };
+                // one transaction: a failing step must not leave the row half-saved
+                let saved = db.unchecked_transaction().and_then(|tx| {
+                    if kind != original {
+                        tasks::set_kind(&tx, d.id, kind, time)?;
+                    }
+                    tasks::update(&tx, d.id, &d.title, &d.notes, d.due, time)?;
+                    tasks::set_repeat(&tx, d.id, repeat_at(d.repeat))?;
+                    tasks::set_focus_plan(&tx, d.id, d.rounds, d.break_secs)?;
+                    tx.commit()
+                });
                 match saved {
                     Ok(()) => close = true,
                     Err(e) => *err_out = Some(format!("cannot save: {e}")),
@@ -1295,7 +1295,7 @@ fn render_editor_actions(
     ui.add_space(10.0);
     if d.confirm_delete {
         ui.label(
-            egui::RichText::new("Delete task & logged sessions?")
+            egui::RichText::new("Delete this task? Its focus time stays in your stats.")
                 .font(fonts::sans(500, 12.0))
                 .color(p.red),
         );
@@ -2890,7 +2890,7 @@ mod tests {
         drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(del_r.center())));
         let (texts, _) = run_tab(&ctx, wide, &mut tab, &db, today, None, vec![]);
         assert!(tab.is_editor_open());
-        assert!(texts.iter().any(|(s, _)| s == "Delete task & logged sessions?"));
+        assert!(texts.iter().any(|(s, _)| s == "Delete this task? Its focus time stays in your stats."));
         let confirm_r = texts.iter().find(|(s, _)| s == "Confirm Delete").unwrap().1;
         drop(run_tab(&ctx, wide, &mut tab, &db, today, None, click_events(confirm_r.center())));
         assert!(!tab.is_editor_open());
