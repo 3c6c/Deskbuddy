@@ -195,8 +195,8 @@ impl Pomodoro {
     pub fn set_settings(&mut self, s: Settings) {
         self.settings = sane(s);
         if self.state == State::Idle {
-            self.remaining = self.settings.focus;
-            self.total = self.remaining;
+            // re-arm what is armed: an idle break picked by hand stays a break
+            self.arm(self.phase);
         }
     }
 
@@ -232,7 +232,8 @@ impl Pomodoro {
                 events
             }
             over @ (Phase::ShortBreak | Phase::LongBreak) => {
-                self.go_idle(if over == Phase::LongBreak { 1 } else { self.round + 1 });
+                let cycle_done = over == Phase::LongBreak || self.round >= self.settings.rounds;
+                self.go_idle(if cycle_done { 1 } else { self.round + 1 });
                 vec![Event::BreakEnded(over)]
             }
         }
@@ -451,6 +452,23 @@ mod tests {
         p.tick(mins(25));
         assert_eq!(p.skip(), vec![Event::BreakEnded(Phase::ShortBreak)]);
         assert_eq!((p.state(), p.round()), (State::Idle, 2));
+    }
+
+    #[test]
+    fn a_single_round_plan_starts_over_at_round_one() {
+        let mut p = Pomodoro::new(Settings { rounds: 1, ..Settings::default() });
+        p.start();
+        p.tick(mins(25));
+        assert_eq!(p.skip(), vec![Event::BreakEnded(Phase::ShortBreak)]);
+        assert_eq!(p.round(), 1);
+    }
+
+    #[test]
+    fn new_settings_keep_an_idle_break_armed() {
+        let mut p = Pomodoro::new(Settings::default());
+        p.select_phase(Phase::ShortBreak);
+        p.set_settings(Settings { focus: mins(50), ..Settings::default() });
+        assert_eq!((p.phase(), p.remaining()), (Phase::ShortBreak, mins(5)));
     }
 
     #[test]

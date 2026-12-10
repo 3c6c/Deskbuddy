@@ -150,6 +150,16 @@ pub fn step(secs: u64, up: bool) -> u64 {
     next.clamp(10, 7200)
 }
 
+/// The answer to "is the task done?" after its planned rounds ran out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WrapUp {
+    Done,
+    /// Skip what is left of the break and focus on the task again now.
+    OneMore,
+    /// Not now: leave the task open and stop asking.
+    Dismiss,
+}
+
 /// Focus tab state: lazily loads and caches the selected display mode.
 #[derive(Debug, Default)]
 pub struct PomodoroTab {
@@ -203,6 +213,10 @@ impl PomodoroTab {
                 render_phase_pills(ui, pomo, palette, events);
                 ui.add_space(if compact { 4.0 } else { 6.0 });
                 render_cycle_row(ui, pomo, palette);
+                if pomo.state() == State::Idle && pomo.phase() == Phase::Focus {
+                    ui.add_space(gap);
+                    render_length_row(ui, pomo, db, palette);
+                }
                 ui.add_space(gap);
                 render_timer_hero(ui, pomo, palette, mode, view_h, compact);
                 ui.add_space(gap);
@@ -217,6 +231,54 @@ impl PomodoroTab {
                 render_stats_footer(ui, palette, stats);
             });
     }
+}
+
+/// "Rounds done for <task>. Finished?" with Mark done, One more round, and Not now.
+pub fn render_wrap_up(ui: &mut egui::Ui, p: &Palette, title: &str) -> Option<WrapUp> {
+    let mut pick = None;
+    egui::Frame::none()
+        .fill(p.surface.lerp_to_gamma(p.accent, 0.10))
+        .stroke(egui::Stroke::new(1.0_f32, p.accent))
+        .rounding(6.0)
+        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Rounds done for “{title}”. Finished?"))
+                        .font(fonts::sans(500, 12.5))
+                        .color(p.fg),
+                );
+                for (label, answer, primary) in [
+                    ("Mark done", WrapUp::Done, true),
+                    ("One more round", WrapUp::OneMore, false),
+                    ("Not now", WrapUp::Dismiss, false),
+                ] {
+                    let (fill, color) = if primary {
+                        (p.accent, p.on_accent)
+                    } else {
+                        (p.surface, p.fg)
+                    };
+                    let resp = ui.add(
+                        egui::Button::new(
+                            egui::RichText::new(label)
+                                .font(fonts::sans(600, 11.5))
+                                .color(color),
+                        )
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                        .rounding(5.0)
+                        .min_size(egui::vec2(0.0, 22.0)),
+                    );
+                    if resp.has_focus() {
+                        focus_ring(ui.painter(), resp.rect, 5.0, p.accent);
+                    }
+                    if resp.clicked() {
+                        pick = Some(answer);
+                    }
+                }
+            });
+        });
+    pick
 }
 
 fn save_mode(db: &Connection, mode: FocusDisplayMode) {
@@ -391,6 +453,92 @@ fn render_phase_pills(
             }
         }
     });
+}
+
+/// One-click focus lengths, in minutes, offered on the Focus tab.
+const FOCUS_PRESETS: [u64; 4] = [15, 25, 45, 60];
+
+/// The focus length picked from a preset chip (`Some(minutes)`) or the −/+ stepper
+/// (`None` with `up`): the new length in seconds.
+fn picked_length(current: u64, preset: Option<u64>, up: bool) -> u64 {
+    preset.map_or_else(|| step(current, up), |m| m * 60)
+}
+
+/// Focus length chips and a −/+ stepper, shown only while idle on Focus. The pick is
+/// saved as the global focus length: starting re-reads it from the database.
+fn render_length_row(ui: &mut egui::Ui, pomo: &mut Pomodoro, db: &Connection, p: &Palette) {
+    let current = pomo.settings().focus.as_secs();
+    let mut items: Vec<(String, Option<u64>, bool, &str)> = FOCUS_PRESETS
+        .iter()
+        .map(|&m| {
+            (
+                format!("{m} min"),
+                Some(m),
+                current == m * 60,
+                "Focus for this long",
+            )
+        })
+        .collect();
+    items.push(("−".to_owned(), None, false, "Shorter focus"));
+    items.push(("+".to_owned(), None, true, "Longer focus"));
+    let font = fonts::sans(500, 11.5);
+    let (pad_x, gap) = (9.0_f32, 4.0_f32);
+    let widths: Vec<f32> = items
+        .iter()
+        .map(|(label, ..)| {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.clone(), font.clone(), p.fg);
+            galley.size().x + pad_x * 2.0
+        })
+        .collect();
+    let total_w = widths.iter().sum::<f32>() + gap * (items.len() as f32 - 1.0);
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.add_space(((ui.available_width() - total_w) * 0.5).max(0.0));
+        for ((label, preset, flag, tip), w) in items.into_iter().zip(widths) {
+            // for a preset `flag` means selected; for the stepper it means "up"
+            let selected = preset.is_some() && flag;
+            let (fill, stroke, color) = if selected {
+                (
+                    p.surface.lerp_to_gamma(p.accent, 0.16),
+                    egui::Stroke::new(1.0_f32, p.accent),
+                    p.fg,
+                )
+            } else {
+                (
+                    p.surface,
+                    egui::Stroke::new(1.0_f32, p.border_subtle),
+                    p.muted,
+                )
+            };
+            let resp = ui
+                .add(
+                    egui::Button::new(egui::RichText::new(label).font(font.clone()).color(color))
+                        .fill(fill)
+                        .stroke(stroke)
+                        .rounding(5.0)
+                        .min_size(egui::vec2(w, 22.0)),
+                )
+                .on_hover_text(tip);
+            if resp.has_focus() {
+                focus_ring(ui.painter(), resp.rect, 5.0, p.accent);
+            }
+            if resp.clicked() {
+                picked = Some(picked_length(current, preset, flag));
+            }
+        }
+    });
+    if let Some(secs) = picked.filter(|&s| s != current) {
+        pomo.set_settings(crate::pomodoro::Settings {
+            focus: Duration::from_secs(secs),
+            ..pomo.settings()
+        });
+        if let Err(err) = tasks::set_setting(db, "pomo_focus_sec", &secs.to_string()) {
+            eprintln!("deskbuddy: failed to save setting pomo_focus_sec: {err}");
+        }
+    }
 }
 
 fn render_cycle_row(ui: &mut egui::Ui, pomo: &Pomodoro, p: &Palette) {
@@ -1183,6 +1331,13 @@ mod tests {
             "a running phase is left alone"
         );
         assert!(events.is_empty(), "no mid-focus reconfiguration");
+    }
+
+    #[test]
+    fn length_row_picks_presets_and_steps_by_a_minute() {
+        assert_eq!(picked_length(1500, Some(45), false), 2700);
+        assert_eq!(picked_length(1500, None, true), 1560);
+        assert_eq!(picked_length(1500, None, false), 1440);
     }
 
     #[test]

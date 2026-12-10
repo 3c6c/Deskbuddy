@@ -23,12 +23,21 @@ use ui::Palette;
 /// Shared between the UI thread and the tray thread.
 struct Shared {
     toggle: AtomicBool,
+    /// The window was just asked to show: the heartbeat thread moves it to the current
+    /// workspace, since a WM ignores a map request for a window it already manages.
+    summon: AtomicBool,
+    /// Another launch asked this one to show itself (see [`listen_for_launches`]).
+    show: AtomicBool,
     start_pause: AtomicBool,
     quit: AtomicBool,
     /// Where the tray icon was right-clicked, in screen pixels: open the menu there.
     menu_at: Mutex<Option<(i16, i16)>>,
     /// Reminder notifications answered with an action: (task id, snoozed — else done).
     reminder_actions: Mutex<Vec<(i64, bool)>>,
+    /// "Is the task done?" notifications answered with an action: (task id, answer).
+    wrap_up_actions: Mutex<Vec<(i64, ui::pomodoro::WrapUp)>>,
+    /// The `notify-send` still showing the "is the task done?" notification.
+    wrap_up_notice: Mutex<Option<u32>>,
     /// `tray::IDLE`, `tray::FOCUS` or `tray::BREAK`
     phase: AtomicU8,
     ctx: Mutex<Option<egui::Context>>,
@@ -92,6 +101,8 @@ enum EscapeLevel {
 struct App {
     shared: Arc<Shared>,
     visible: bool,
+    /// Started without `--show`: hide the window the first time it maps.
+    start_hidden: bool,
     tab: Tab,
     db: rusqlite::Connection,
     /// Shown in a full-width semantic red banner across all tabs.
@@ -131,6 +142,8 @@ struct App {
     /// The running focus was auto-paused because the user was away; cleared on resume,
     /// skip, reset, or once the welcome-back notice has been shown.
     away_paused: bool,
+    /// The task whose planned rounds just ran out, awaiting "done or one more round?".
+    wrap_up: Option<(i64, String)>,
     /// Living mascot personality engine and expression arbitrator.
     buddy: BuddyEngine,
     /// Previous frame's wordmark hover state for dwell detection.
@@ -192,6 +205,7 @@ impl App {
         Ok(App {
             shared,
             visible,
+            start_hidden: !visible,
             tab: Tab::Stats,
             db,
             db_error,
@@ -225,6 +239,7 @@ impl App {
             }),
             idle_check: now,
             away_paused: false,
+            wrap_up: None,
             buddy,
             wordmark_hovered: false,
             prev_pomo_state: State::Idle,
@@ -248,9 +263,16 @@ impl App {
 
     /// Turn the machine's events into side effects: session rows, notifications, tray colour.
     fn handle(&mut self, events: Vec<Event>) {
+        // the focus that just ended finished its task's plan: its break notice asks
+        let mut ask = false;
         for event in events {
             match event {
                 Event::PhaseStarted(Phase::Focus) => {
+                    self.wrap_up = None;
+                    self.close_wrap_up_notice();
+                    // the Focus tab's Start button bypasses the plan; rounds are read at
+                    // focus end and breaks start later, so applying it now still counts
+                    self.apply_focus_plan();
                     self.focus = Some((self.active_task().map(|t| t.id), tasks::now()));
                     self.active_phase_started_at =
                         Some((Phase::Focus, chrono::Local::now().naive_local()));
@@ -259,12 +281,14 @@ impl App {
                 }
                 Event::FocusEnded { completed, seconds } => {
                     self.focus_completed = completed;
+                    let focus_task = self.focus.as_ref().and_then(|(task, _)| *task);
                     if let Some((task, started)) = self.focus.take() {
                         if pomodoro::loggable(completed, seconds) {
                             self.log_session(task, &started, i64::from(seconds), completed);
                         }
                     }
                     if completed {
+                        ask = self.open_wrap_up(focus_task);
                         let all_tasks_done =
                             tasks::counts(&self.db, tasks::today()).is_ok_and(|c| c.open == 0);
                         self.buddy.on_app_event(
@@ -290,7 +314,10 @@ impl App {
                         Some(t) => format!("{body} · {}\n{}", t.title, care::break_line()),
                         None => format!("{body}\n{}", care::break_line()),
                     };
-                    Self::notify(&head, &notify_body);
+                    match self.wrap_up.as_ref().filter(|_| ask) {
+                        Some((id, _)) => self.notify_wrap_up(*id, &head, &notify_body),
+                        None => Self::notify(&head, &notify_body),
+                    }
                     if self.focus_completed {
                         self.toasts.push(
                             format!("{head} — {body}"),
@@ -483,6 +510,10 @@ impl App {
         }
         self.db_seen = Some(rev);
         self.cached_active = self.active_task();
+        // the picked task's own rounds and break show before Start, not only after
+        if self.pomo.state() == State::Idle {
+            self.apply_focus_plan();
+        }
         self.dnd_enabled = tasks::get_setting(&self.db, "dnd").as_deref() != Some("off");
         self.ui_scale_pct = ui::settings::ui_scale_pct(&self.db);
     }
@@ -539,6 +570,64 @@ impl App {
     /// Snooze and Done actions; the answer comes back through `Shared`, as it may come
     /// long after.
     fn notify_reminder(&self, id: i64, head: &str, body: &str) {
+        let actions = ["snooze=Snooze 10 min", "done=Done"];
+        self.notify_with_actions(head, body, actions, move |shared, _, key| {
+            let snoozed = match key {
+                "snooze" => true,
+                "done" => false,
+                _ => return, // dismissed or expired
+            };
+            if let Ok(mut actions) = shared.reminder_actions.lock() {
+                actions.push((id, snoozed));
+            }
+        });
+    }
+
+    /// The focus notice when a task's planned rounds ran out: Mark done or One more round.
+    fn notify_wrap_up(&self, id: i64, head: &str, body: &str) {
+        let actions = ["done=Mark done", "more=One more round"];
+        self.close_wrap_up_notice();
+        let pid = self.notify_with_actions(head, body, actions, move |shared, pid, key| {
+            if let Ok(mut notice) = shared.wrap_up_notice.lock() {
+                if *notice == Some(pid) {
+                    *notice = None;
+                }
+            }
+            let pick = match key {
+                "done" => ui::pomodoro::WrapUp::Done,
+                "more" => ui::pomodoro::WrapUp::OneMore,
+                _ => return, // dismissed or expired: the Focus tab still asks
+            };
+            if let Ok(mut actions) = shared.wrap_up_actions.lock() {
+                actions.push((id, pick));
+            }
+        });
+        if let Ok(mut notice) = self.shared.wrap_up_notice.lock() {
+            *notice = pid;
+        }
+    }
+
+    /// Take down the "is the task done?" notification once the app has its answer or
+    /// the question is moot: interrupted, `notify-send` closes what it showed.
+    fn close_wrap_up_notice(&self) {
+        let pid = self.shared.wrap_up_notice.lock().ok().and_then(|mut g| g.take());
+        if let Some(pid) = pid {
+            if !spawn_reaped("kill", &["-INT", &pid.to_string()]) {
+                eprintln!("desk-buddy: kill not found, notification left up");
+            }
+        }
+    }
+
+    /// A critical notification with two `key=Label` actions. A thread waits for the answer
+    /// and hands its pid and the picked key (empty when dismissed) to `on_pick`, then wakes
+    /// the UI. Returns the pid of the waiting `notify-send`.
+    fn notify_with_actions(
+        &self,
+        head: &str,
+        body: &str,
+        [first, second]: [&str; 2],
+        on_pick: impl FnOnce(&Shared, u32, &str) + Send + 'static,
+    ) -> Option<u32> {
         let child = Command::new("notify-send")
             .args([
                 "-a",
@@ -546,9 +635,9 @@ impl App {
                 "-u",
                 "critical",
                 "-A",
-                "snooze=Snooze 10 min",
+                first,
                 "-A",
-                "done=Done",
+                second,
                 head,
                 body,
             ])
@@ -558,23 +647,88 @@ impl App {
             .spawn();
         let Ok(child) = child else {
             eprintln!("desk-buddy: notify-send not found, skipped");
-            return;
+            return None;
         };
+        let pid = child.id();
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let Ok(out) = child.wait_with_output() else {
                 return;
             };
-            let snoozed = match String::from_utf8_lossy(&out.stdout).trim() {
-                "snooze" => true,
-                "done" => false,
-                _ => return, // dismissed or expired
-            };
-            if let Ok(mut actions) = shared.reminder_actions.lock() {
-                actions.push((id, snoozed));
-            }
+            on_pick(&shared, pid, String::from_utf8_lossy(&out.stdout).trim());
             shared.repaint();
         });
+        Some(pid)
+    }
+
+    /// After a completed focus on `focus_task`: open the "is it done?" question when
+    /// the task's plan has run out. True when it opened.
+    fn open_wrap_up(&mut self, focus_task: Option<i64>) -> bool {
+        let (round, rounds) = (self.pomo.round(), self.pomo.rounds());
+        let due = self
+            .active_task()
+            .filter(|t| Some(t.id) == focus_task && wrap_up_due(t.rounds.is_some(), round, rounds));
+        match due {
+            Some(t) => {
+                self.wrap_up = Some((t.id, t.title));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Apply what was picked on "is the task done?" notifications.
+    fn wrap_up_actions(&mut self) {
+        let actions = self
+            .shared
+            .wrap_up_actions
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for (id, pick) in actions {
+            self.answer_wrap_up(id, pick);
+        }
+    }
+
+    /// Answer the open "is the task done?" question for task `id`. A late answer to a
+    /// question already answered (in the app, or superseded by a new focus) is ignored.
+    fn answer_wrap_up(&mut self, id: i64, pick: ui::pomodoro::WrapUp) {
+        let Some((asked, title)) = self.wrap_up.take() else {
+            return;
+        };
+        self.close_wrap_up_notice();
+        if asked != id {
+            self.wrap_up = Some((asked, title));
+            return;
+        }
+        // another target was picked, or the task was closed, since: the question is moot
+        if self.active_task().map(|t| t.id) != Some(id) {
+            return;
+        }
+        match pick {
+            ui::pomodoro::WrapUp::Dismiss => {}
+            ui::pomodoro::WrapUp::Done => match tasks::set_done(&self.db, id, true) {
+                Err(e) => self.db_error = Some(format!("task not marked done: {e}")),
+                Ok(()) => self.handle_tasks_action(ui::tasks::TasksAction::TaskToggledDone {
+                    task_id: id,
+                    was_done: false,
+                    title,
+                }),
+            },
+            // the break is given up for focus now: the user asked to keep going
+            ui::pomodoro::WrapUp::OneMore => {
+                let mut events = Vec::new();
+                if self.pomo.state() != State::Idle && self.pomo.phase() != Phase::Focus {
+                    events = self.pomo.skip();
+                    events.retain(|e| !matches!(e, Event::BreakEnded(_)));
+                }
+                if self.pomo.state() == State::Idle {
+                    self.apply_focus_plan();
+                    events.extend(self.pomo.start());
+                }
+                self.handle(events);
+            }
+        }
     }
 
     /// Care nudges after a stretch of activity. Critical, so they show through Do Not
@@ -1769,6 +1923,12 @@ fn menu_pos((x, y): (i16, i16), pixels_per_point: f32) -> egui::Pos2 {
     egui::pos2((x - MENU_WIDTH).max(0.0), y + 12.0)
 }
 
+/// After a completed focus, ask whether the task is done: once its planned rounds
+/// have run, or after every round when the task has no plan of its own.
+fn wrap_up_due(planned: bool, round: u32, rounds: u32) -> bool {
+    !planned || round >= rounds
+}
+
 /// The tray menu's items, worded for what clicking them will do now.
 fn menu_labels(visible: bool, state: State) -> [&'static str; 3] {
     let window = if visible {
@@ -1847,13 +2007,25 @@ impl App {
             }
         }
         self.visible = self.shared.mapped.load(Ordering::Relaxed);
+        // eframe shows every window after its first frame, `with_visible(false)` or not:
+        // hide it on the second, so it only flashes for one frame
+        if self.start_hidden {
+            if ctx.cumulative_pass_nr() == 0 {
+                ctx.request_repaint();
+            } else {
+                self.start_hidden = false;
+                self.hide(ctx);
+            }
+        }
         self.tray_menu(ctx);
         if self.shared.quit.load(Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.shared.toggle.swap(false, Ordering::Relaxed) {
-            self.visible = !self.visible;
+        let show = self.shared.show.swap(false, Ordering::Relaxed);
+        if self.shared.toggle.swap(false, Ordering::Relaxed) || show {
+            self.visible = show || !self.visible;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.visible));
+            self.shared.summon.store(self.visible, Ordering::Relaxed);
         }
         if !self.shared.quit.load(Ordering::Relaxed)
             && ctx.input(|i| i.viewport().close_requested())
@@ -1865,7 +2037,7 @@ impl App {
 
     /// Per-task focus plan: when starting from Idle, the active task's rounds and
     /// break override the global settings; without overrides the globals apply.
-    /// Only ever called from Idle, right before `start`.
+    /// Called right before `start`, and again once a focus starts by any other path.
     fn apply_focus_plan(&mut self) {
         let global = tasks::load_pomo_settings(&self.db);
         let (rounds, break_secs) = self
@@ -1995,8 +2167,16 @@ impl App {
                     }
                 };
                 let palette = self.current_palette();
+                let pick = self.wrap_up.as_ref().and_then(|(id, title)| {
+                    let pick = ui::pomodoro::render_wrap_up(ui, &palette, title);
+                    ui.add_space(8.0);
+                    pick.map(|p| (*id, p))
+                });
                 self.pomodoro_tab
                     .show(ui, &mut self.pomo, &self.db, &palette, stats, events);
+                if let Some((id, pick)) = pick {
+                    self.answer_wrap_up(id, pick);
+                }
             }
             Tab::Tasks => {
                 let palette = self.current_palette();
@@ -2108,6 +2288,7 @@ impl eframe::App for App {
         self.record_secrets();
         self.handle(events);
         self.reminder_actions();
+        self.wrap_up_actions();
         self.away_check();
         self.sync_pomo_pause_events(Instant::now());
         self.refresh_db_cache();
@@ -2123,6 +2304,7 @@ impl eframe::App for App {
         let events = self.pomo.reset();
         self.handle(events);
         self.do_not_disturb();
+        self.close_wrap_up_notice();
         self.buddy
             .on_app_event(BuddyAppEvent::AppClosing, Instant::now());
     }
@@ -2163,6 +2345,85 @@ fn is_deskbuddy_window(conn: &x11rb::rust_connection::RustConnection, w: u32) ->
         == Some(b"DeskBuddy".as_slice())
 }
 
+/// Move `w` to the current workspace and focus it, via the EWMH requests a pager sends.
+/// shortcut: needs an EWMH window manager (xmonad with `ewmh`); without one this is a no-op.
+fn summon_here(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+    w: u32,
+) -> Result<(), String> {
+    use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt, EventMask};
+    let atom = |name: &[u8]| -> Result<u32, String> {
+        conn.intern_atom(false, name)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map(|r| r.atom)
+            .map_err(|e| e.to_string())
+    };
+    let desktop = conn
+        .get_property(
+            false,
+            root,
+            atom(b"_NET_CURRENT_DESKTOP")?,
+            AtomEnum::CARDINAL,
+            0,
+            1,
+        )
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map_err(|e| e.to_string())?
+        .value32()
+        .and_then(|mut v| v.next())
+        .ok_or("no _NET_CURRENT_DESKTOP")?;
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    // source indication 2 (pager): the user asked for it, so focus-stealing rules don't apply
+    for (kind, data) in [
+        (b"_NET_WM_DESKTOP".as_slice(), [desktop, 2, 0, 0, 0]),
+        (
+            b"_NET_ACTIVE_WINDOW".as_slice(),
+            [2, x11rb::CURRENT_TIME, 0, 0, 0],
+        ),
+    ] {
+        let msg = ClientMessageEvent::new(32, w, atom(kind)?, data);
+        conn.send_event(false, root, mask, msg)
+            .map_err(|e| e.to_string())?;
+    }
+    x11rb::connection::Connection::flush(conn).map_err(|e| e.to_string())
+}
+
+/// Where a running DeskBuddy listens for later launches, one per X display.
+fn launch_socket() -> std::path::PathBuf {
+    let display = std::env::var("DISPLAY").unwrap_or_default().replace('/', "_");
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+        .join(format!("desk-buddy{display}.sock"))
+}
+
+/// Each connection to `path` is a later launch: show the window, as a tray click would.
+fn listen_for_launches(path: &std::path::Path, shared: Arc<Shared>) {
+    // nothing answered on it (checked in main): a crashed run left it behind
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("desk-buddy: stale {} not removed: {e}", path.display());
+        }
+    }
+    let listener = match std::os::unix::net::UnixListener::bind(path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("desk-buddy: {} not bound, relaunching won't show this one: {e}", path.display());
+            return;
+        }
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stream.is_ok() {
+                shared.show.store(true, Ordering::Relaxed);
+                shared.repaint();
+            }
+        }
+    });
+}
+
 /// (mapped, window position, pointer position), as the heartbeat thread last saw them.
 type HeartbeatSeen = (bool, Option<(i16, i16)>, Option<(i16, i16)>);
 
@@ -2195,6 +2456,11 @@ fn spawn_heartbeat(heartbeat: Arc<Shared>) {
                 }
             }
             let Some(w) = xwin else { continue };
+            if heartbeat.summon.swap(false, Ordering::Relaxed) {
+                if let Err(e) = summon_here(&conn, root, w) {
+                    eprintln!("desk-buddy: bring window to this workspace failed: {e}");
+                }
+            }
             let mapped = conn
                 .get_window_attributes(w)
                 .ok()
@@ -2240,12 +2506,22 @@ fn spawn_heartbeat(heartbeat: Arc<Shared>) {
 
 fn main() -> Result<(), String> {
     let show = std::env::args().any(|a| a == "--show");
+    let socket = launch_socket();
+    // one DeskBuddy per display: two would both fire reminders, log sessions and dock icons
+    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        eprintln!("desk-buddy: already running, asked it to show itself");
+        return Ok(());
+    }
     let shared = Arc::new(Shared {
         toggle: AtomicBool::new(false),
+        summon: AtomicBool::new(false),
+        show: AtomicBool::new(false),
         start_pause: AtomicBool::new(false),
         quit: AtomicBool::new(false),
         menu_at: Mutex::new(None),
         reminder_actions: Mutex::new(Vec::new()),
+        wrap_up_actions: Mutex::new(Vec::new()),
+        wrap_up_notice: Mutex::new(None),
         phase: AtomicU8::new(tray::IDLE),
         ctx: Mutex::new(None),
         mapped: AtomicBool::new(false),
@@ -2253,6 +2529,7 @@ fn main() -> Result<(), String> {
         pointer_pos: Mutex::new(None),
     });
     spawn_heartbeat(Arc::clone(&shared));
+    listen_for_launches(&socket, Arc::clone(&shared));
     tray::start(shared.clone());
     let native = eframe::NativeOptions {
         viewport: viewport(show),
@@ -2282,6 +2559,14 @@ fn main() -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::pomodoro::Settings;
+
+    #[test]
+    fn wrap_up_asks_after_the_last_planned_round_or_every_unplanned_one() {
+        assert!(wrap_up_due(false, 1, 4));
+        assert!(!wrap_up_due(true, 3, 4));
+        assert!(wrap_up_due(true, 4, 4));
+        assert!(wrap_up_due(true, 1, 1));
+    }
 
     #[test]
     fn a_finished_focus_announces_the_break_that_follows() {
@@ -2506,10 +2791,14 @@ mod tests {
         let db = tasks::open_in_memory().unwrap();
         let shared = Arc::new(Shared {
             toggle: AtomicBool::new(false),
+        summon: AtomicBool::new(false),
+        show: AtomicBool::new(false),
             start_pause: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             menu_at: Mutex::new(None),
             reminder_actions: Mutex::new(Vec::new()),
+        wrap_up_actions: Mutex::new(Vec::new()),
+        wrap_up_notice: Mutex::new(None),
             phase: AtomicU8::new(tray::IDLE),
             ctx: Mutex::new(None),
             mapped: AtomicBool::new(true),
@@ -2524,6 +2813,7 @@ mod tests {
         App {
             shared,
             visible: true,
+            start_hidden: false,
             tab: Tab::Stats,
             theme: ui::theme::ThemeTab::new(&db),
             db,
@@ -2553,6 +2843,7 @@ mod tests {
             x: None,
             idle_check: Instant::now(),
             away_paused: false,
+            wrap_up: None,
             buddy: BuddyEngine::new(Instant::now()),
             wordmark_hovered: false,
             prev_pomo_state: State::Idle,

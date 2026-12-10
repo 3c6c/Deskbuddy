@@ -164,7 +164,7 @@ fn render_timing_section(ui: &mut egui::Ui, db: &Connection, pomo: &mut Pomodoro
     };
     if updated != current {
         pomo.set_settings(updated);
-        save_pomo_settings(db, updated);
+        save_pomo_settings(db, current, updated);
     }
 }
 
@@ -534,15 +534,19 @@ fn save_setting(db: &Connection, key: &str, value: &str) {
     }
 }
 
-fn save_pomo_settings(db: &Connection, s: Settings) {
-    for (key, value) in [
-        ("pomo_focus_sec", s.focus.as_secs()),
-        ("pomo_short_sec", s.short.as_secs()),
-        ("pomo_long_sec", s.long.as_secs()),
+/// Save only what was edited: `old` may carry the active task's own rounds and break,
+/// which must not leak into the global defaults.
+fn save_pomo_settings(db: &Connection, old: Settings, new: Settings) {
+    for (key, was, now) in [
+        ("pomo_focus_sec", old.focus.as_secs(), new.focus.as_secs()),
+        ("pomo_short_sec", old.short.as_secs(), new.short.as_secs()),
+        ("pomo_long_sec", old.long.as_secs(), new.long.as_secs()),
+        ("pomo_rounds", old.rounds.into(), new.rounds.into()),
     ] {
-        save_setting(db, key, &value.to_string());
+        if was != now {
+            save_setting(db, key, &now.to_string());
+        }
     }
-    save_setting(db, "pomo_rounds", &s.rounds.to_string());
 }
 
 #[cfg(test)]
