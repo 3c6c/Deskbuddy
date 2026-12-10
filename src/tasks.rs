@@ -581,10 +581,11 @@ fn work_completed_during(started_at: &str, ended_at: &str, task_completed_at: Op
         return false;
     };
     let secs = |t: chrono::NaiveDateTime| t.and_utc().timestamp();
-    // stamps carry minute precision: compare the task's completion minute
-    let done = secs(done) - secs(done) % 60;
+    let minute = |t: chrono::NaiveDateTime| secs(t) - secs(t) % 60;
+    // older stamps carry minute precision: compare whole minutes at the start, so a
+    // task finished in the minute the session started still counts
     match (parse_stamp(started_at), parse_stamp(ended_at)) {
-        (Some(start), Some(end)) => secs(start) <= done && done <= secs(end),
+        (Some(start), Some(end)) => minute(start) <= minute(done) && minute(done) <= secs(end),
         _ => false,
     }
 }

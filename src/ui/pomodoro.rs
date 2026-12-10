@@ -154,7 +154,7 @@ pub fn step(secs: u64, up: bool) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WrapUp {
     Done,
-    /// Skip what is left of the break and focus on the task again now.
+    /// One more round on the task, after the break: nothing starts by itself.
     OneMore,
     /// Not now: leave the task open and stop asking.
     Dismiss,
@@ -226,7 +226,8 @@ impl PomodoroTab {
                     render_target_picker(ui, db, open, active.as_ref(), palette);
                 }
                 ui.add_space(if compact { 6.0 } else { 12.0 });
-                render_controls(ui, pomo, palette, events);
+                let active = self.picker.as_ref().and_then(|(_, _, a)| a.as_ref());
+                render_controls(ui, pomo, db, active, palette, events);
                 ui.add_space(if compact { 5.0 } else { 8.0 });
                 render_stats_footer(ui, palette, stats);
             });
@@ -1032,16 +1033,27 @@ fn set_active_task(db: &Connection, id: Option<i64>) {
     }
 }
 
-fn render_controls(ui: &mut egui::Ui, pomo: &mut Pomodoro, p: &Palette, events: &mut Vec<Event>) {
+fn render_controls(
+    ui: &mut egui::Ui,
+    pomo: &mut Pomodoro,
+    db: &Connection,
+    active: Option<&tasks::Task>,
+    p: &Palette,
+    events: &mut Vec<Event>,
+) {
     let idle = pomo.state() == State::Idle;
+    let extendable = can_extend(pomo);
     let cta_w = 136.0_f32;
     let sec_w = 76.0_f32;
     let gap = 8.0_f32;
-    let total_w = if idle {
+    let mut total_w = if idle {
         cta_w
     } else {
         cta_w + gap * 2.0 + sec_w * 2.0
     };
+    if extendable {
+        total_w += gap + sec_w;
+    }
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -1071,7 +1083,26 @@ fn render_controls(ui: &mut egui::Ui, pomo: &mut Pomodoro, p: &Palette, events: 
                 events.extend(pomo.reset());
             }
         }
+        if extendable && render_secondary_button(ui, p, "+1 round", sec_w).clicked() {
+            extend(pomo, db, active);
+        }
     });
+}
+
+/// Extending makes sense while a cycle is under way: a fresh cycle just has a Start.
+fn can_extend(pomo: &Pomodoro) -> bool {
+    (pomo.state() != State::Idle || pomo.round() > 1) && pomo.rounds() < crate::pomodoro::ROUNDS_MAX
+}
+
+/// One more round for the cycle in progress; on a task, its plan keeps the extra round
+/// so the app re-applying the plan doesn't take it back. Nothing starts by itself.
+pub fn extend(pomo: &mut Pomodoro, db: &Connection, active: Option<&tasks::Task>) {
+    pomo.extend();
+    if let Some(t) = active {
+        if let Err(err) = tasks::set_focus_plan(db, t.id, Some(pomo.rounds()), t.break_secs) {
+            eprintln!("deskbuddy: failed to save the extra round: {err}");
+        }
+    }
 }
 
 fn render_cta_button(ui: &mut egui::Ui, p: &Palette, label: &str, width: f32) -> egui::Response {

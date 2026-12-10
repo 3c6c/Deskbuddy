@@ -196,6 +196,12 @@ impl Pomodoro {
         events
     }
 
+    /// One more round in the cycle in progress, up to [`ROUNDS_MAX`]; nothing starts.
+    /// After a long break the cycle goes on to that round instead of starting over.
+    pub fn extend(&mut self) {
+        self.settings.rounds = (self.settings.rounds + 1).min(ROUNDS_MAX);
+    }
+
     /// Durations apply to phases started from now on; `rounds` is read when a focus ends.
     pub fn set_settings(&mut self, s: Settings) {
         self.settings = sane(s);
@@ -238,10 +244,10 @@ impl Pomodoro {
                 events
             }
             over @ (Phase::ShortBreak | Phase::LongBreak) => {
-                let round = if over == Phase::LongBreak || (self.earned && self.round >= self.settings.rounds) {
+                let round = if self.earned && self.round < self.settings.rounds {
+                    self.round + 1 // extended during a long break included
+                } else if self.earned || over == Phase::LongBreak {
                     1
-                } else if self.earned {
-                    self.round + 1
                 } else {
                     self.round // a skipped focus is done again, not counted
                 };
@@ -482,6 +488,26 @@ mod tests {
         p.select_phase(Phase::ShortBreak);
         p.set_settings(Settings { focus: mins(50), ..Settings::default() });
         assert_eq!((p.phase(), p.remaining()), (Phase::ShortBreak, mins(5)));
+    }
+
+    #[test]
+    fn extending_during_the_long_break_goes_on_to_the_extra_round() {
+        let mut p = running();
+        p.tick(mins(25));
+        p.tick(mins(5));
+        p.start();
+        p.tick(mins(25));
+        assert_eq!(p.phase(), Phase::LongBreak);
+        p.extend();
+        assert!(p.tick(mins(15)).contains(&Event::BreakEnded(Phase::LongBreak)));
+        assert_eq!((p.state(), p.round(), p.rounds()), (State::Idle, 3, 3), "idle, not started");
+    }
+
+    #[test]
+    fn extending_stops_at_the_rounds_cap() {
+        let mut p = Pomodoro::new(Settings { rounds: ROUNDS_MAX, ..Settings::default() });
+        p.extend();
+        assert_eq!(p.rounds(), ROUNDS_MAX);
     }
 
     #[test]

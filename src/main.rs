@@ -516,6 +516,7 @@ impl App {
         }
         self.db_seen = Some(rev);
         self.cached_active = self.active_task();
+        self.follow_focus_target();
         // the picked task's own rounds and break show before Start, not only after
         if self.pomo.state() == State::Idle {
             self.apply_focus_plan();
@@ -723,18 +724,15 @@ impl App {
                     title,
                 }),
             },
-            // the break is given up for focus now: the user asked to keep going
+            // the break stays: the extra round is there to start when the user is ready
             ui::pomodoro::WrapUp::OneMore => {
-                let mut events = Vec::new();
-                if self.pomo.state() != State::Idle && self.pomo.phase() != Phase::Focus {
-                    events = self.pomo.skip();
-                    events.retain(|e| !matches!(e, Event::BreakEnded(_)));
-                }
-                if self.pomo.state() == State::Idle {
-                    self.apply_focus_plan();
-                    events.extend(self.pomo.start());
-                }
-                self.handle(events);
+                let task = self.active_task();
+                ui::pomodoro::extend(&mut self.pomo, &self.db, task.as_ref());
+                self.toasts.push(
+                    format!("One more round for {title} — start it after your break"),
+                    ui::toast::ToastKind::Info,
+                    None,
+                );
             }
         }
     }
@@ -1443,12 +1441,33 @@ impl App {
         }
     }
 
-    /// A new target picked mid-focus: the time so far goes to the old one, the rest to
-    /// `id`, and `id`'s own plan applies from the next phase on.
-    fn switch_focus_credit(&mut self, id: i64) {
-        if self.pomo.state() == State::Idle || self.pomo.phase() != Phase::Focus {
+    /// The focus target changed mid-focus, by any path (Tasks tab, Focus tab picker,
+    /// the task finished or deleted): the time so far goes to the old target, the rest
+    /// to the new one. A target finished mid-focus says what happens next.
+    fn follow_focus_target(&mut self) {
+        let new = self.cached_active.as_ref().map(|t| t.id);
+        let Some(old) = self.focus.as_ref().map(|f| f.0) else {
+            return;
+        };
+        if old == new || self.pomo.state() == State::Idle || self.pomo.phase() != Phase::Focus {
             return;
         }
+        self.switch_focus_credit(new);
+        let finished = old
+            .and_then(|id| tasks::done(&self.db).ok()?.into_iter().find(|t| t.id == id))
+            .filter(|_| new.is_none());
+        if let Some(t) = finished {
+            self.toasts.push(
+                format!("{} done — its time is logged. The timer keeps going; pick the next task below.", t.title),
+                ui::toast::ToastKind::Success,
+                None,
+            );
+        }
+    }
+
+    /// The time so far goes to the current target, the rest to `id`, whose own plan
+    /// applies from the next phase on.
+    fn switch_focus_credit(&mut self, id: Option<i64>) {
         let elapsed = (self.pomo.total() - self.pomo.remaining()).as_secs() as u32;
         let Some((task, started, logged)) = self.focus.take() else {
             return;
@@ -1456,10 +1475,10 @@ impl App {
         let part = elapsed.saturating_sub(logged);
         if pomodoro::loggable(false, part) {
             self.log_session(task, &started, i64::from(part), false);
-            self.focus = Some((Some(id), tasks::now(), elapsed));
+            self.focus = Some((id, tasks::now(), elapsed));
         } else {
             // under a minute on the old target: not worth a row, the new one gets it
-            self.focus = Some((Some(id), started, logged));
+            self.focus = Some((id, started, logged));
         }
         self.apply_focus_plan();
     }
@@ -1507,9 +1526,6 @@ impl App {
                         return;
                     }
                     self.data_epoch = self.data_epoch.wrapping_add(1);
-                    if active_id != Some(id) {
-                        self.switch_focus_credit(id);
-                    }
                     if self.pomo.state() == State::Idle {
                         self.apply_focus_plan();
                         let events = self.pomo.start();
@@ -3236,6 +3252,69 @@ mod tests {
         assert_eq!(n, 1, "only the real session, nothing recovered twice");
     }
 
+    fn secs_on(app: &App, id: i64) -> (i64, i64) {
+        app.db
+            .query_row(
+                "SELECT COALESCE(SUM(seconds), 0), COALESCE(MAX(completed), 0) FROM sessions WHERE task_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn finishing_the_target_mid_focus_logs_it_and_keeps_the_timer_going() {
+        let mut app = test_app();
+        let a = tasks::add(&app.db, "Report", "pomodoro").unwrap().id;
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(a));
+        app.refresh_db_cache();
+        let ev = app.pomo.tick(Duration::from_secs(300));
+        app.handle(ev);
+        let toasts = app.toasts.len();
+        tasks::set_done(&app.db, a, true).unwrap();
+        app.refresh_db_cache();
+        assert_eq!(secs_on(&app, a), (300, 1), "credited, and counted as completed work");
+        assert_eq!(app.pomo.state(), State::Running);
+        assert_eq!(app.focus.as_ref().map(|f| f.0), Some(None), "free focus from here");
+        assert_eq!(app.toasts.len(), toasts + 1, "says what happens next");
+    }
+
+    #[test]
+    fn picking_a_task_on_the_focus_tab_mid_focus_splits_the_credit() {
+        let mut app = test_app();
+        let a = tasks::add(&app.db, "A", "pomodoro").unwrap().id;
+        let b = tasks::add(&app.db, "B", "pomodoro").unwrap().id;
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(a));
+        app.refresh_db_cache();
+        let ev = app.pomo.tick(Duration::from_secs(240));
+        app.handle(ev);
+        tasks::set_active(&app.db, Some(b)).unwrap(); // what the picker does
+        app.refresh_db_cache();
+        assert_eq!(secs_on(&app, a).0, 240);
+        assert_eq!(app.focus.as_ref().map(|f| f.0), Some(Some(b)));
+    }
+
+    #[test]
+    fn one_more_round_adds_a_round_without_starting_anything() {
+        let mut app = test_app();
+        let t = tasks::add(&app.db, "Essay", "pomodoro").unwrap();
+        tasks::set_focus_plan(&app.db, t.id, Some(1), None).unwrap();
+        app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(t.id));
+        app.refresh_db_cache();
+        let total = app.pomo.total();
+        let ev = app.pomo.tick(total);
+        app.handle(ev);
+        assert!(app.wrap_up.is_some(), "the plan ran out: it asks");
+        let phase = app.pomo.phase();
+        app.answer_wrap_up(t.id, ui::pomodoro::WrapUp::OneMore);
+        assert_eq!((app.pomo.phase(), app.pomo.rounds()), (phase, 2), "the break goes on");
+        let plan = tasks::active(&app.db).unwrap().unwrap().rounds;
+        assert_eq!(plan, Some(2), "the task keeps the extra round");
+        let ev = app.pomo.tick(app.pomo.remaining());
+        app.handle(ev);
+        assert_eq!((app.pomo.state(), app.pomo.round()), (State::Idle, 2), "waits for Start");
+    }
+
     #[test]
     fn switching_the_target_mid_focus_splits_the_credit() {
         let mut app = test_app();
@@ -3246,6 +3325,7 @@ mod tests {
         let ev = app.pomo.tick(Duration::from_secs(600));
         app.handle(ev);
         app.handle_tasks_action(ui::tasks::TasksAction::ToggleFocus(b));
+        app.refresh_db_cache();
         assert_eq!(app.pomo.state(), State::Running, "the focus keeps running");
         let ev = app.pomo.tick(total - Duration::from_secs(600));
         app.handle(ev);
