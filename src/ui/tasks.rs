@@ -910,6 +910,8 @@ impl TasksTab {
         };
         render_editor_header(ui, d, today, p);
         ui.add_space(10.0);
+        // a solid bar: the floating one hid until hovered, so clipped fields looked absent
+        ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
         egui::ScrollArea::vertical()
             .id_salt("task-editor-fields-scroll")
             .max_height(fields_max_h.max(120.0))
@@ -1087,7 +1089,7 @@ fn render_editor_title_notes(ui: &mut egui::Ui, d: &mut Draft, title_err: bool, 
             ui.add(
                 egui::TextEdit::multiline(&mut d.notes)
                     .frame(false)
-                    .desired_rows(3)
+                    .desired_rows(2)
                     .font(fonts::sans(400, 12.5))
                     .desired_width(ui.available_width()),
             );
