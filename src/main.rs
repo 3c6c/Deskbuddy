@@ -145,6 +145,9 @@ struct App {
     /// The running focus was auto-paused because the user was away; cleared on resume,
     /// skip, reset, or once the welcome-back notice has been shown.
     away_paused: bool,
+    /// The last buddy line spoken through the voice engine, so a bubble is spoken
+    /// once instead of every frame.
+    spoken_buddy: Option<String>,
     /// The task whose planned rounds just ran out, awaiting "done or one more round?".
     wrap_up: Option<(i64, String)>,
     /// Living mascot personality engine and expression arbitrator.
@@ -235,6 +238,7 @@ impl App {
             }),
             idle_check: now,
             away_paused: false,
+            spoken_buddy: None,
             wrap_up: None,
             buddy,
             wordmark_hovered: false,
@@ -315,7 +319,10 @@ impl App {
                     };
                     match self.wrap_up.as_ref().filter(|_| ask) {
                         Some((id, _)) => self.notify_wrap_up(*id, &head, &notify_body),
-                        None => Self::notify(&head, &notify_body),
+                        None => {
+                            Self::notify(&head, &notify_body);
+                            ui::voice::speak(&self.db, ui::voice::Category::Phase, &head);
+                        }
                     }
                     if self.focus_completed {
                         self.toasts.push(
@@ -330,6 +337,7 @@ impl App {
                 Event::BreakEnded(_) => {
                     let body = break_over_text(self.pomo.round(), self.pomo.rounds());
                     Self::notify("Break over", &body);
+                    ui::voice::speak(&self.db, ui::voice::Category::Phase, "Break over.");
                     self.toasts.push(
                         format!("Break over · {body}"),
                         ui::toast::ToastKind::Info,
@@ -344,6 +352,20 @@ impl App {
             self.active_phase_started_at = None;
         }
         self.tray_phase();
+    }
+
+    /// Speak a buddy bubble line through the voice engine when it changes: the same
+    /// line is never spoken twice in a row, and an expired bubble re-arms the line.
+    fn speak_buddy_line(&mut self, line: Option<&str>) {
+        match line {
+            Some(text) => {
+                if self.spoken_buddy.as_deref() != Some(text) {
+                    self.spoken_buddy = Some(text.to_owned());
+                    ui::voice::speak(&self.db, ui::voice::Category::Buddy, text);
+                }
+            }
+            None => self.spoken_buddy = None,
+        }
     }
 
     /// Fire the reminders whose time has come (checked once a second) and keep a frame
@@ -637,6 +659,7 @@ impl App {
         [first, second]: [&str; 2],
         on_pick: impl FnOnce(&Shared, u32, &str) + Send + 'static,
     ) -> Option<u32> {
+        ui::voice::speak(&self.db, ui::voice::Category::Reminder, &format!("Reminder: {body}"));
         let child = Command::new("notify-send")
             .args([
                 "-a",
@@ -773,6 +796,7 @@ impl App {
             ) {
                 eprintln!("desk-buddy: notify-send not found, skipped");
             }
+            ui::voice::speak(&self.db, ui::voice::Category::Care, message);
         }
     }
 
@@ -791,7 +815,10 @@ impl App {
             eprintln!("desk-buddy: failed to save recap_last: {e}");
         }
         match ui::stats::recap(&self.db, today) {
-            Ok(body) => Self::notify("Today", &body),
+            Ok(body) => {
+                Self::notify("Today", &body);
+                ui::voice::speak(&self.db, ui::voice::Category::Recap, &body);
+            }
             Err(e) => self.db_error = Some(format!("recap not made: {e}")),
         }
     }
@@ -866,6 +893,7 @@ impl App {
                         ui::pomodoro::clock(self.pomo.remaining())
                     ),
                 );
+                ui::voice::speak(&self.db, ui::voice::Category::Phase, "Focus paused. You were away.");
             }
             Some(Away::Greet) => {
                 Self::notify(
@@ -939,6 +967,8 @@ impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui, palette: &Palette, compact: bool) {
         let now = Instant::now();
         let frame = self.sidebar_header(ui, palette, compact, now);
+        // voice the bubble when its line changes (spoken once, not per frame)
+        self.speak_buddy_line(frame.speech.as_deref());
         if compact {
             ui.add_space(10.0);
         } else {
@@ -2964,6 +2994,7 @@ mod tests {
             x: None,
             idle_check: Instant::now(),
             away_paused: false,
+            spoken_buddy: None,
             wrap_up: None,
             buddy: BuddyEngine::new(Instant::now()),
             wordmark_hovered: false,

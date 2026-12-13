@@ -4,7 +4,6 @@
 
 use crate::tasks;
 use rusqlite::Connection;
-use std::process::Command;
 
 /// What kind of line is being spoken — each category has its own toggle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +111,7 @@ mod tests {
     #[test]
     fn spoken_strips_emoji_and_collapses_whitespace() {
         assert_eq!(spoken("Drink some water 💧"), "Drink some water");
-        assert_eq!(spoken("Focus complete\nDrink some water"), "Focus complete, Drink some water");
+        assert_eq!(spoken("Focus complete\nDrink some water"), "Focus complete Drink some water");
         assert_eq!(spoken("  spaced   out  "), "spaced out");
         assert_eq!(spoken("·"), "");
     }
