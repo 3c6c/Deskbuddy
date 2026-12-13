@@ -77,6 +77,7 @@ impl SettingsModal {
                                 render_timing_section(ui, db, pomo, p);
                                 ui.add_space(14.0);
                                 render_behaviour_section(ui, db, p, recap, reduced_motion);
+                                render_voice_section(ui, db, p);
                                 ui.add_space(14.0);
                                 render_secrets_section(ui, db, p);
                             });
@@ -536,6 +537,99 @@ fn format_goal(secs: i64) -> String {
     } else {
         format!("{} h {} m", mins / 60, mins % 60)
     }
+}
+
+/// The Voice section: master toggle, category toggles, engine picker and a test
+/// line, all stored in the settings table.
+fn render_voice_section(ui: &mut egui::Ui, db: &Connection, p: &Palette) {
+    ui.label(fonts::kicker_job("VOICE", p.muted));
+    ui.add_space(6.0);
+
+    let mut on = tasks::get_setting(db, "voice_on").as_deref() != Some("off");
+    let mut engine_custom = tasks::get_setting(db, "voice_engine").as_deref() == Some("custom");
+    let mut command = tasks::get_setting(db, "voice_command").unwrap_or_default();
+    let mut phases = tasks::get_setting(db, "voice_phases").as_deref() != Some("off");
+    let mut care = tasks::get_setting(db, "voice_care").as_deref() != Some("off");
+    let mut buddy = tasks::get_setting(db, "voice_buddy").as_deref() != Some("off");
+    let mut reminders = tasks::get_setting(db, "voice_reminders").as_deref() != Some("off");
+    let mut recap = tasks::get_setting(db, "voice_recap").as_deref() != Some("off");
+
+    render_setting_box(ui, p, |ui| {
+        if render_toggle_row(
+            ui,
+            p,
+            "Speak notifications",
+            "Buddy says its lines out loud through ktts.",
+            &mut on,
+        ) {
+            save_bool(db, "voice_on", on);
+        }
+        if on {
+            ui.add_space(6.0);
+            let touched = |key: &str, value: bool| save_bool(db, key, value);
+            if render_toggle_row(ui, p, "Phase transitions", "Announce focus and break changes.", &mut phases) {
+                touched("voice_phases", phases);
+            }
+            ui.add_space(6.0);
+            if render_toggle_row(ui, p, "Care nudges", "Speak the water, blink and stretch lines.", &mut care) {
+                touched("voice_care", care);
+            }
+            ui.add_space(6.0);
+            if render_toggle_row(ui, p, "Buddy chatter", "Greetings, HELP ME! and other antics.", &mut buddy) {
+                touched("voice_buddy", buddy);
+            }
+            ui.add_space(6.0);
+            if render_toggle_row(ui, p, "Reminders", "Speak a task reminder when it fires.", &mut reminders) {
+                touched("voice_reminders", reminders);
+            }
+            ui.add_space(6.0);
+            if render_toggle_row(ui, p, "Daily recap", "Speak the end-of-day summary.", &mut recap) {
+                touched("voice_recap", recap);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Engine");
+                if crate::ui::switch(ui, &mut engine_custom).changed() {
+                    tasks::set_setting(db, "voice_engine", if engine_custom { "custom" } else { "ktts" }).ok();
+                }
+                ui.label(if engine_custom { "Custom" } else { "ktts" });
+            });
+            if engine_custom {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Command");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut command)
+                                .hint_text("my-tts --voice x {text}")
+                                .desired_width(260.0),
+                        )
+                        .changed()
+                    {
+                        tasks::set_setting(db, "voice_command", &command).ok();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Use {text} where the spoken line goes.")
+                        .size(10.0)
+                        .weak(),
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.small_button("Test voice").clicked() {
+                    crate::ui::voice::speak(db, crate::ui::voice::Category::Buddy, "Hello. It's me, DeskBuddy.");
+                }
+                ui.label(egui::RichText::new(if engine_custom && command.trim().is_empty() {
+                    "Set a command to hear anything."
+                } else {
+                    "Plays a sample line."
+                })
+                .size(10.0)
+                .weak());
+            });
+        }
+    });
 }
 
 fn save_bool(db: &Connection, key: &str, value: bool) {

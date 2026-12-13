@@ -8,6 +8,7 @@ pub mod pomodoro;
 pub mod settings;
 pub mod stats;
 pub mod tasks;
+pub mod voice;
 pub mod theme;
 pub mod themes;
 pub mod toast;
