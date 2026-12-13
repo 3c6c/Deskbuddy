@@ -4,6 +4,8 @@
 
 use crate::tasks;
 use rusqlite::Connection;
+use serde_json;
+use std::process::Command;
 
 /// What kind of line is being spoken — each category has its own toggle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +79,25 @@ impl Settings {
     }
 }
 
+/// Whether the ktts engine is currently speaking anything. When it is, Buddy stays
+/// silent: the daemon queues overlapping lines, and the buddy never talks over the
+/// model. Unknown state (ktts missing, unparsable reply) counts as idle — the speak
+/// spawn fails quietly on its own in that case.
+fn engine_busy() -> bool {
+    let Ok(out) = Command::new("ktts").arg("status").output() else {
+        return false;
+    };
+    status_busy(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `true` when a `ktts status` reply says the engine is mid-speech.
+fn status_busy(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v.get("speaking").and_then(|s| s.as_bool()))
+        .unwrap_or(false)
+}
+
 /// Strip emoji and separators so the line reads cleanly, collapsing whitespace.
 pub fn spoken(text: &str) -> String {
     let clean: String = text
@@ -95,6 +116,10 @@ pub fn speak(db: &Connection, cat: Category, line: &str) -> bool {
     }
     let line = spoken(line);
     if line.is_empty() {
+        return false;
+    }
+    // the Kokoro model is speaking something: Buddy never talks over it
+    if !s.engine_custom && engine_busy() {
         return false;
     }
     let Some((program, args)) = s.command(&line) else {
@@ -151,6 +176,13 @@ mod tests {
         let (program, args) = s.command("good morning").expect("custom builds a command");
         assert_eq!(program, "my-tts");
         assert_eq!(args, vec!["--lang", "en", "say", "good morning"]);
+    }
+
+    #[test]
+    fn status_json_reports_a_busy_engine() {
+        assert!(status_busy(r#"{"error":null,"level":0.0,"speaking":true,"state":"warm"}"#));
+        assert!(!status_busy(r#"{"error":null,"speaking":false,"state":"warm"}"#));
+        assert!(!status_busy("not json at all"));
     }
 
     #[test]
