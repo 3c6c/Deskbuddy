@@ -2,6 +2,7 @@
 //! resident window. See docs/superpowers/specs/.
 
 mod care;
+mod hotkeys;
 mod engine;
 mod pomodoro;
 mod system_sense;
@@ -47,6 +48,10 @@ struct Shared {
     xwin_pos: Mutex<Option<(i32, i32)>>,
     /// The mouse position on the root, in physical pixels.
     pointer_pos: Mutex<Option<(f32, f32)>>,
+    /// Global hotkey grabs parsed from the settings table.
+    hotkeys: Mutex<Vec<crate::hotkeys::Hotkey>>,
+    /// Set by a global hotkey press: skip the current phase.
+    skip_phase: AtomicBool,
 }
 
 impl Shared {
@@ -1390,6 +1395,11 @@ impl App {
         } else if !self.settings_open && !self.tasks_tab.is_editor_open() && key(egui::Key::Space) {
             self.shared.start_pause.store(true, Ordering::Relaxed);
         }
+        // the global skip hotkey fires even while typing: it's an X grab, not a key event
+        if self.shared.skip_phase.swap(false, Ordering::Relaxed) {
+            let events = self.pomo.skip();
+            self.handle(events);
+        }
     }
 
     fn toggle_settings(&mut self) {
@@ -2151,6 +2161,25 @@ impl App {
                 *guard = Some(ctx.clone());
             }
         }
+        // global-hotkey bindings: re-parse the settings and publish when they
+        // change, so the heartbeat re-grabs with the current keys
+        let binds: Vec<hotkeys::Hotkey> = [
+            ("hotkey_pause", hotkeys::HotkeyAction::PauseResume, "Ctrl+Alt+Space"),
+            ("hotkey_skip", hotkeys::HotkeyAction::SkipPhase, "Ctrl+Alt+N"),
+            ("hotkey_window", hotkeys::HotkeyAction::ToggleWindow, "Ctrl+Alt+W"),
+        ]
+        .iter()
+        .copied()
+        .filter_map(|(key, action, default)| {
+            let text = tasks::get_setting(&self.db, key).unwrap_or_else(|| default.to_string());
+            hotkeys::parse_binding(&text).map(|(mods, code)| hotkeys::Hotkey { mods, code, action })
+        })
+        .collect();
+        if let Ok(mut guard) = self.shared.hotkeys.lock() {
+            if *guard != binds {
+                *guard = binds;
+            }
+        }
         self.visible = self.shared.mapped.load(Ordering::Relaxed);
         // eframe shows every window after its first frame, `with_visible(false)` or not:
         // hide it on the second, so it only flashes for one frame
@@ -2580,6 +2609,7 @@ type HeartbeatSeen = (bool, Option<(i16, i16)>, Option<(i16, i16)>);
 
 fn spawn_heartbeat(heartbeat: Arc<Shared>) {
     std::thread::spawn(move || {
+        use x11rb::connection::Connection as _;
         use x11rb::protocol::xproto::{self, ConnectionExt};
         let Ok((conn, screen)) = x11rb::connect(None) else {
             return;
@@ -2589,6 +2619,8 @@ fn spawn_heartbeat(heartbeat: Arc<Shared>) {
         let mut checked = Instant::now() - Duration::from_secs(10);
         // what the UI last saw: a repaint is only worth waking for when one of these moves
         let mut last: Option<HeartbeatSeen> = None;
+        // the bindings currently grabbed on the X server, so a change ungrabs the old ones
+        let mut grabbed: Vec<hotkeys::Hotkey> = Vec::new();
         loop {
             std::thread::sleep(Duration::from_millis(33));
             let do_check = match xwin {
@@ -2610,6 +2642,51 @@ fn spawn_heartbeat(heartbeat: Arc<Shared>) {
             if heartbeat.summon.swap(false, Ordering::Relaxed) {
                 if let Err(e) = summon_here(&conn, root, w) {
                     eprintln!("desk-buddy: bring window to this workspace failed: {e}");
+                }
+            }
+            // global hotkeys: re-grab when the bindings change and poll for their
+            // presses — before the mapped check, so show/hide works while hidden
+            let binds = heartbeat.hotkeys.lock().ok().map(|h| h.clone()).unwrap_or_default();
+            if binds != grabbed {
+                for h in &grabbed {
+                    for extra in [0_u16, 2, 16, 18] {
+                        // CapsLock (2) and NumLock (16) variants, xmonad-style
+                        let _ = conn.ungrab_key(h.code, root, xproto::ModMask::from(h.mods | extra));
+                    }
+                }
+                for h in &binds {
+                    for extra in [0_u16, 2, 16, 18] {
+                        let _ = conn.grab_key(
+                            false,
+                            root,
+                            xproto::ModMask::from(h.mods | extra),
+                            h.code,
+                            xproto::GrabMode::ASYNC,
+                            xproto::GrabMode::ASYNC,
+                        );
+                    }
+                }
+                grabbed = binds;
+            }
+            while let Some(event) = conn.poll_for_event().ok().flatten() {
+                if let x11rb::protocol::Event::KeyPress(press) = event {
+                    for h in &grabbed {
+                        // the lock bits ride along in the state; the grabs covered them
+                        // as extra variants, so strip them back out before matching
+                        if press.detail == h.code && u16::from(press.state) & 0xFF & !(2 | 16) == h.mods {
+                            match h.action {
+                                hotkeys::HotkeyAction::PauseResume => {
+                                    heartbeat.start_pause.store(true, Ordering::Relaxed);
+                                }
+                                hotkeys::HotkeyAction::SkipPhase => {
+                                    heartbeat.skip_phase.store(true, Ordering::Relaxed);
+                                }
+                                hotkeys::HotkeyAction::ToggleWindow => {
+                                    heartbeat.toggle.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let mapped = conn
@@ -2678,6 +2755,8 @@ fn main() -> Result<(), String> {
         mapped: AtomicBool::new(false),
         xwin_pos: Mutex::new(None),
         pointer_pos: Mutex::new(None),
+        hotkeys: Mutex::new(Vec::new()),
+        skip_phase: AtomicBool::new(false),
     });
     spawn_heartbeat(Arc::clone(&shared));
     listen_for_launches(&socket, Arc::clone(&shared));
@@ -2955,6 +3034,8 @@ mod tests {
             mapped: AtomicBool::new(true),
             xwin_pos: Mutex::new(None),
             pointer_pos: Mutex::new(None),
+            hotkeys: Mutex::new(Vec::new()),
+            skip_phase: AtomicBool::new(false),
         });
         let theme_id = ui::themes::ThemeId::SignalMatte;
         let palette = ui::themes::preset(theme_id, None);

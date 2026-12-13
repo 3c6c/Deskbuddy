@@ -356,6 +356,57 @@ fn render_behaviour_section(
         }
         ui.add_space(6.0);
         render_ui_scale_row(ui, db, p);
+        ui.add_space(6.0);
+        render_hotkeys_section(ui, db, p);
+    });
+}
+
+/// The global hotkeys section: one editable field per binding, saved as
+/// "Modifier+Modifier+Key" strings, with a hint when a binding doesn't parse.
+fn render_hotkeys_section(ui: &mut egui::Ui, db: &Connection, p: &Palette) {
+    ui.label(fonts::kicker_job("GLOBAL HOTKEYS", p.muted));
+    ui.add_space(6.0);
+
+    render_setting_box(ui, p, |ui| {
+        for (key, label, default) in [
+            ("hotkey_pause", "Pause / resume focus", "Ctrl+Alt+Space"),
+            ("hotkey_skip", "Skip the current phase", "Ctrl+Alt+N"),
+            ("hotkey_window", "Show or hide the window", "Ctrl+Alt+W"),
+        ] {
+            let mut text = tasks::get_setting(db, key).unwrap_or_else(|| default.to_string());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(label).size(12.0));
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .desired_width(150.0)
+                        .font(egui::FontId::proportional(12.0)),
+                );
+                if response.changed() {
+                    save_setting(db, key, text.trim());
+                }
+                // a ✓ when the text is already canonical, the parsed form
+                // otherwise, and a red hint when the binding doesn't parse
+                match crate::hotkeys::parse_binding(&text) {
+                    Some((mods, code)) => {
+                        let canonical = crate::hotkeys::format_binding(mods, code);
+                        if canonical == text.trim() {
+                            ui.label(egui::RichText::new("✓").size(10.0).weak());
+                        } else {
+                            ui.label(egui::RichText::new(canonical).size(10.0).weak());
+                        }
+                    }
+                    None => {
+                        ui.label(egui::RichText::new(format!("✗ e.g. {default}")).size(10.0).color(p.red));
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+        ui.label(
+            egui::RichText::new("Format: Modifier+Key, e.g. Ctrl+Alt+Space. Takes effect immediately.")
+                .size(10.0)
+                .weak(),
+        );
     });
 }
 
